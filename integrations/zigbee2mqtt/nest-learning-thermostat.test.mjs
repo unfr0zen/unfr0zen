@@ -201,3 +201,15 @@ test("configure reports the battery's charge and reads the power source again", 
   assert.ok(done.includes("report genPowerCfg batteryPercentageRemaining"));
   assert.ok(done.includes("read genBasic powerSource"));
 });
+
+test("motion writes true to the weather cluster's motion attribute with Nest's code", async () => {
+  const writes = [];
+  const thermostat = { write: async (...args) => writes.push(args) };
+  await writer("motion").convertSet(null, "motion", "detected", { device: { getEndpoint: () => thermostat } });
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0][0], 0xfc00);
+  assert.deepEqual(Object.keys(writes[0][1]), ["6"]);
+  assert.equal(writes[0][1][6].type, 0x10);
+  assert.equal(writes[0][1][6].value, 1);
+  assert.equal(writes[0][2].manufacturerCode, 0x10d6);
+});

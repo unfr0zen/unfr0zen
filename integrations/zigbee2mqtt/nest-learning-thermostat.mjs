@@ -98,6 +98,11 @@
 //
 //   zigbee2mqtt/<thermostat>/set  {"external_temperature": 21.5}
 //
+// Motion another sensor saw, for the unit to take as its own motion sensor's
+// (on a gen 3), goes the same way:
+//
+//   zigbee2mqtt/<thermostat>/set  {"motion": "detected"}
+//
 // weather is what Home Assistant's weather blueprint for Zigbee
 // (integrations/home-assistant/weather-zigbee.yaml) sends: a weather entity's
 // condition, sun.sun's next_rising and next_setting, and the lists
@@ -235,6 +240,7 @@ const CONDITION = 0x0002; // string, Home Assistant's condition name
 const NEXT_RISING = 0x0003; // UTCTime
 const NEXT_SETTING = 0x0004; // UTCTime
 const EXTERNAL_TEMPERATURE = 0x0005; // int16, 0.01 °C
+const MOTION = 0x0006; // bool, write true
 const HOURLY = 0x1000;
 const DAILY = 0x2000;
 const HOURS = 24;
@@ -243,6 +249,7 @@ const SLOT_TIME = 0; // UTCTime
 const SLOT_TEMPERATURE = 1; // int16; a day's high
 const SLOT_HUMIDITY = 2; // uint8
 const SLOT_LOW = 3; // int16, days only
+const BOOLEAN = 0x10;
 const INT16 = 0x29;
 const UINT8 = 0x20;
 const STRING = 0x42;
@@ -907,6 +914,12 @@ const set = {
       return { state: { external_temperature: value } };
     },
   },
+  motion: {
+    key: ["motion"],
+    convertSet: async (entity, key, value, meta) => {
+      await writeWeather(meta.device.getEndpoint(THERMOSTAT), { [MOTION]: { type: BOOLEAN, value: 1 } });
+    },
+  },
   switches: {
     key: Object.keys(SWITCHES),
     convertSet: async (entity, key, value, meta) => {
@@ -1003,6 +1016,7 @@ const definition = {
     set.hot_water_boost,
     set.weather,
     set.external_temperature,
+    set.motion,
   ],
   exposes: (device) => {
     // What the unit's wiring can do: cooling only (0), heating only (2), both.
@@ -1236,6 +1250,13 @@ const definition = {
         .withLabel("Wake screen")
         .withHomeAssistant({ icon: "mdi:gesture-tap-button" })
         .withDescription("Lights the display, as a press does"),
+    );
+    result.push(
+      e
+        .enum("motion", ea.SET, ["detected"])
+        .withLabel("Motion")
+        .withHomeAssistant({ icon: "mdi:motion-sensor" })
+        .withDescription("Motion seen elsewhere, taken as the unit's own motion sensor's"),
     );
     result.push(
       e

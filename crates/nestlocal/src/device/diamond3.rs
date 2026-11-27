@@ -23,6 +23,8 @@ pub static DEVICE: Device = Device {
         backplate: "/sys/bus/platform/devices/0.sensor-mcu-gpios/detect#/value",
         usb: "/sys/class/power_supply/imx_usb_charger/online",
     },
+    // The sensor MCU's UART, raw at 115200 Bd.
+    backplate_uart: Some("/dev/ttymxc5"),
 };
 
 pub const RADIO: Radio = Radio {

@@ -22,6 +22,7 @@ mod json;
 mod liveness;
 mod logger;
 mod matter;
+mod motion;
 mod mqtt;
 mod mqtttls;
 mod naming;
@@ -330,6 +331,9 @@ async fn run(config: flags::Config) {
     }
     if let Some(bridge) = &integration {
         occupancy::watch(bridge.occupancy.clone(), occupancy::EVENT_LOG.into());
+        if let Some(uart) = device::current().backplate_uart {
+            let _ = bridge.motion.set(Arc::new(motion::Motion::new(uart)));
+        }
         brightness::watch(bridge.brightness.clone());
         power::watch(bridge.power.clone());
         bridge.wake_for_boost();
