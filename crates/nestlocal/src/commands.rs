@@ -84,6 +84,10 @@ impl Bridge {
         expected: Option<crate::schedule::Kind>,
     ) -> Result<(), String> {
         let _applying = self.applying.lock().unwrap();
+        if name == "theme" {
+            let themes = self.themes().ok_or("themes are not installed (-themes)")?;
+            return themes.pick(arg).inspect_err(|e| logf!("{from}: theme: {e}"));
+        }
         if matches!(name, "schedule_enabled" | "hold" | "hold_duration") {
             return self
                 .control_schedule(name, arg, chrono::Utc::now().timestamp())
