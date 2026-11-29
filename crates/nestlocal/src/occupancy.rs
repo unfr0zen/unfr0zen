@@ -1,12 +1,22 @@
-//! Occupancy, from the unit's motion sensor. nlclient logs each detection
-//! of its PIR sensor to its event log as it happens, a line for each
-//! 30-second slot with motion, when logged then when detected (UTC):
+//! Occupancy, from the unit's motion sensors, as nlclient logs them to its
+//! event log (times UTC). Where the unit reports occupancy to the service,
+//! each 30-second slot with motion is a line, when logged then when detected:
 //!
 //!   2026-11-10T00:40:48 RealTimeOccupancy 2026-11-10T00:40:45
+//!
+//! Every unit also logs its PIR and near PIR readings, a bucket a line, each
+//! type's columns named by a schema line before its first bucket:
+//!
+//!   2026-11-29T12:55:55 %BufferedPassiveInfrared { "fields": [{"name":"bucketTime",...},
+//!       {"name":"threshold",...}, {"name":"max",...}]}
+//!   2026-11-29T12:55:55 BufferedPassiveInfrared 2026-11-29T12:55:55 100 1000
+//!
+//! A bucket whose max is over its threshold is motion at its bucketTime.
 //!
 //! The unit is occupied until HOLD after the last detection. The log is
 //! read where nlclient writes it: its uploads come about every 20 minutes.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek};
 use std::os::unix::fs::MetadataExt;
@@ -22,13 +32,26 @@ pub const EVENT_LOG: &str = "/nestlabs/var/log/nlevent";
 pub const HOLD: i64 = 15 * 60;
 /// How often the log is read for new lines, and the hold checked.
 const POLL: Duration = Duration::from_secs(2);
+/// The buffered motion readings.
+const BUFFERS: [&str; 2] = ["BufferedPassiveInfrared", "BufferedNearPir"];
 
 type Watcher = Box<dyn Fn() + Send + Sync>;
+
+/// Where a buffer line's bucketTime, threshold and max are, counted from
+/// the first word after the type.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Columns {
+    time: usize,
+    threshold: usize,
+    max: usize,
+}
 
 #[derive(Default)]
 pub struct Occupancy {
     /// The last detection, seconds since 1970.
     last: Mutex<Option<i64>>,
+    /// Each buffer type's columns, from its schema line.
+    columns: Mutex<HashMap<String, Columns>>,
     /// What the watchers were last told.
     shown: Mutex<bool>,
     watchers: Mutex<Vec<Watcher>>,
@@ -55,9 +78,14 @@ impl Occupancy {
         self.watchers.lock().unwrap().push(Box::new(f));
     }
 
-    /// Takes an event log line: a detection later than the last moves it.
+    /// Takes an event log line: a schema line names a buffer's columns, and a
+    /// detection later than the last moves it.
     fn line(&self, line: &str) {
-        if let Some(t) = detection(line) {
+        if let Some((kind, columns)) = schema(line) {
+            self.columns.lock().unwrap().insert(kind, columns);
+            return;
+        }
+        if let Some(t) = detection(line, &self.columns.lock().unwrap()) {
             let mut last = self.last.lock().unwrap();
             if last.is_none_or(|l| t > l) {
                 *last = Some(t);
@@ -77,14 +105,37 @@ impl Occupancy {
     }
 }
 
-/// When a RealTimeOccupancy line's motion was detected.
-fn detection(line: &str) -> Option<i64> {
-    let mut words = line.split_whitespace();
-    let _logged = words.next()?;
-    if words.next()? != "RealTimeOccupancy" {
+/// A buffer's schema line: its type and where its columns are.
+fn schema(line: &str) -> Option<(String, Columns)> {
+    let (_logged, rest) = line.split_once(' ')?;
+    let (kind, json) = rest.strip_prefix('%')?.split_once(' ')?;
+    if !BUFFERS.contains(&kind) {
         return None;
     }
-    let t = chrono::NaiveDateTime::parse_from_str(words.next()?, "%Y-%m-%dT%H:%M:%S").ok()?;
+    let json: serde_json::Value = serde_json::from_str(json).ok()?;
+    let names: Vec<&str> = json["fields"].as_array()?.iter().filter_map(|f| f["name"].as_str()).collect();
+    let at = |name| names.iter().position(|&n| n == name);
+    Some((kind.to_string(), Columns { time: at("bucketTime")?, threshold: at("threshold")?, max: at("max")? }))
+}
+
+/// When a line's motion was detected: a RealTimeOccupancy line's, or a
+/// buffer bucket's over its threshold.
+fn detection(line: &str, columns: &HashMap<String, Columns>) -> Option<i64> {
+    let mut words = line.split_whitespace();
+    let _logged = words.next()?;
+    let kind = words.next()?;
+    let values: Vec<&str> = words.collect();
+    let time = if kind == "RealTimeOccupancy" {
+        values.first()?
+    } else {
+        let c = columns.get(kind)?;
+        let number = |i: usize| values.get(i)?.parse::<i64>().ok();
+        if number(c.max)? <= number(c.threshold)? {
+            return None;
+        }
+        values.get(c.time)?
+    };
+    let t = chrono::NaiveDateTime::parse_from_str(time, "%Y-%m-%dT%H:%M:%S").ok()?;
     Some(t.and_utc().timestamp())
 }
 
@@ -152,12 +203,40 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn detections_are_read_from_realtimeoccupancy_lines_only() {
-        assert_eq!(detection("2026-11-10T00:40:48 RealTimeOccupancy 2026-11-10T00:40:45\n"), Some(1_794_271_245));
-        assert_eq!(detection("2026-11-10T00:40:48 %RealTimeOccupancy { \"fields\": [] }"), None);
-        assert_eq!(detection("2026-11-10T00:40:00 BufferedPassiveInfrared 2026-11-10T00:40:00 100 19"), None);
-        assert_eq!(detection("2026-11-10T00:40:48 RealTimeOccupancy garbage"), None);
-        assert_eq!(detection(""), None);
+    fn detections_are_read_from_realtimeoccupancy_lines() {
+        let none = HashMap::new();
+        assert_eq!(
+            detection("2026-11-10T00:40:48 RealTimeOccupancy 2026-11-10T00:40:45\n", &none),
+            Some(1_794_271_245)
+        );
+        assert_eq!(detection("2026-11-10T00:40:48 %RealTimeOccupancy { \"fields\": [] }", &none), None);
+        assert_eq!(detection("2026-11-10T00:40:00 BufferedPassiveInfrared 2026-11-10T00:40:00 100 1000", &none), None);
+        assert_eq!(detection("2026-11-10T00:40:48 RealTimeOccupancy garbage", &none), None);
+        assert_eq!(detection("", &none), None);
+    }
+
+    #[test]
+    fn buffer_buckets_over_their_threshold_are_detections() {
+        // As a gen 3 on 6.4-8 logs them: each type's columns in its own order.
+        let o = Occupancy::default();
+        o.line(r#"2026-11-29T12:55:55 %BufferedPassiveInfrared { "sampleRate": 300000, "fields": [{"name":"bucketTime","summarize":"first","type":"timestamp"},{"name":"threshold","summarize":"first","type":"integer"},{"name":"max","summarize":"max","type":"integer"}]}"#);
+        o.line(r#"2026-11-29T12:55:55 %BufferedNearPir { "sampleRate": 300000, "fields": [{"name":"bucketTime","summarize":"first","type":"timestamp"},{"name":"max","summarize":"max","type":"integer"},{"name":"threshold","summarize":"first","type":"integer"}]}"#);
+        let columns = o.columns.lock().unwrap().clone();
+        let t = 1_796_000_000; // 2026-11-30T00:53:20
+        let at = |s: &str| detection(s, &columns);
+
+        // Quiet: the max at or under the threshold.
+        assert_eq!(at("2026-11-30T00:53:20 BufferedPassiveInfrared 2026-11-30T00:53:20 100 100"), None);
+        assert_eq!(at("2026-11-30T00:53:20 BufferedNearPir 2026-11-30T00:53:20 10 15"), None);
+        // Motion.
+        assert_eq!(at("2026-11-30T00:53:50 BufferedPassiveInfrared 2026-11-30T00:53:20 100 17476"), Some(t));
+        assert_eq!(at("2026-11-30T00:53:50 BufferedNearPir 2026-11-30T00:53:20 100 15"), Some(t));
+        // Other buffers, and buffers whose schema has not been seen.
+        assert_eq!(at("2026-11-30T00:53:20 BufferedProximity 2026-11-30T00:53:20 500 10 30 500 10 30"), None);
+        assert_eq!(detection("2026-11-30T00:53:50 BufferedNearPir 2026-11-30T00:53:20 100 15", &HashMap::new()), None);
+
+        o.line("2026-11-30T00:53:50 BufferedPassiveInfrared 2026-11-30T00:53:20 100 1000");
+        assert!(o.occupied_at(t + HOLD - 1) && !o.occupied_at(t + HOLD));
     }
 
     #[test]
