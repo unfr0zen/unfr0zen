@@ -1166,6 +1166,12 @@ mod tests {
         );
         assert_eq!(theme.current, 1);
         assert_eq!(code(screen.set(THEME, 2)), ErrorCode::ConstraintError);
+        // A theme is picked as MQTT's set/theme picks it: by id or label,
+        // through the settings screen, which the host has none of.
+        assert!(screen.nest.apply("theme", "missing").unwrap_err().contains("no theme \"missing\""));
+        if let Err(e) = screen.nest.apply("theme", "stock") {
+            assert!(!e.contains("unknown command"), "{e}");
+        }
     }
 
     #[test]
