@@ -213,3 +213,49 @@ test("motion writes true to the weather cluster's motion attribute with Nest's c
   assert.equal(writes[0][1][6].value, 1);
   assert.equal(writes[0][2].manufacturerCode, 0x10d6);
 });
+
+test("heat pump lockouts and balance write their endpoints and read back", async () => {
+  const written = [];
+  const meta = {
+    device: { getEndpoint: (id) => ({ write: async (cluster, values) => written.push([id, cluster, { ...values }]) }) },
+  };
+  const set = writer("heat_pump_balance");
+  assert.equal(
+    (await set.convertSet(null, "aux_heat_lockout_temperature", "4.5", meta)).state.aux_heat_lockout_temperature,
+    4.5,
+  );
+  await set.convertSet(null, "compressor_lockout_temperature", -10, meta);
+  assert.equal(
+    (await set.convertSet(null, "heat_pump_balance", "max_savings", meta)).state.heat_pump_balance,
+    "max_savings",
+  );
+  assert.deepEqual(written, [
+    [48, "genAnalogOutput", { presentValue: 4.5 }],
+    [49, "genAnalogOutput", { presentValue: -10 }],
+    [50, "genAnalogOutput", { presentValue: 3 }],
+  ]);
+  await assert.rejects(set.convertSet(null, "heat_pump_balance", "Balanced", meta));
+  await assert.rejects(set.convertSet(null, "aux_heat_lockout_temperature", "warm", meta));
+  assert.equal(written.length, 3);
+
+  const message = (id, value) => ({ endpoint: { ID: id }, data: { presentValue: value } });
+  const converter = definition.fromZigbee.find(
+    (c) => c?.cluster === "genAnalogOutput" && c.convert(null, message(50, 2))?.heat_pump_balance !== undefined,
+  );
+  assert.equal(converter.convert(null, message(50, 2)).heat_pump_balance, "balanced");
+  assert.equal(converter.convert(null, message(48, 2.7799999)).aux_heat_lockout_temperature, 2.78);
+  assert.equal(converter.convert(null, message(49, -31.5)).compressor_lockout_temperature, -31.5);
+  assert.equal(converter.convert(null, message(3, 15)), undefined);
+});
+
+test("Home Assistant's climate shows emergency heating as heat and never offers it", () => {
+  const payload = {
+    mode_command_topic: "zigbee2mqtt/nest/set/system_mode",
+    modes: ["off", "heat", "cool", "auto", "emergency_heating"],
+    preset_modes: ["none", "eco"],
+  };
+  definition.meta.overrideHaDiscoveryPayload(payload);
+  assert.deepEqual([...payload.modes], ["off", "heat", "cool", "heat_cool"]);
+  assert.match(payload.mode_state_template, /'emergency_heating': 'heat'/);
+  assert.match(payload.temperature_state_template, /'emergency_heating'/);
+});

@@ -40,6 +40,14 @@
 //!       Analog Output, whole remaining minutes (partial minutes rounded up),
 //!       0 without one; writing 1-120 boosts that long, 0 ends it.
 //!       Switch 17 stays: on is the shortest boost
+//!   48  the aux heat lockout's outdoor temperature, °C (with a heat pump and
+//!       aux heat): Analog Output; 51, in SWITCHES, turns the lockout on
+//!   49  the compressor lockout's, °C (with a heat pump): Analog Output; 52
+//!       turns it on
+//!   50  Heat Pump Balance (with a heat pump and aux heat): Analog Output,
+//!       0 off, 1 max comfort, 2 balanced, 3 max savings
+//!   53  emergency heat mode (with emergency heat): Binary Output, in
+//!       SWITCHES; SystemMode 0x05 too
 //!
 //! The Thermostat cluster's weekly schedule is the unit's (schedule.rs): Set
 //! Weekly Schedule replaces the days it names, Get Weekly Schedule answers
@@ -145,6 +153,9 @@ const SCREEN_TIMEOUT_ENDPOINT: u8 = 40;
 const SCREEN_BRIGHTNESS_ENDPOINT: u8 = 42;
 const HOT_WATER_BOOST_ENDPOINT: u8 = 44;
 const HOLD_DURATION_ENDPOINT: u8 = 47;
+const AUX_LOCKOUT_ENDPOINT: u8 = 48;
+const COMPRESSOR_LOCKOUT_ENDPOINT: u8 = 49;
+const HEAT_PUMP_BALANCE_ENDPOINT: u8 = 50;
 const STAGE_ENDPOINTS: u8 = 30;
 
 /// The switches, by endpoint: their bucket field and description.
@@ -164,6 +175,9 @@ const SWITCHES: &[(u8, &str, &str)] = &[
     (43, "screen_brightness_auto", "Screen brightness auto"),
     (45, "schedule_enabled", "Schedule enabled"),
     (46, "hold", "Hold"),
+    (51, "heat_pump_aux_threshold_enabled", "Aux heat lockout"),
+    (52, "heat_pump_comp_threshold_enabled", "Compressor lockout"),
+    (53, "emer_heat_enable", "Emergency heat mode"),
 ];
 
 /// The states, by endpoint: their bucket field, description and, past the
@@ -250,6 +264,8 @@ const SECONDS: u16 = 73;
 const MINUTES: u16 = 72;
 const HOURS: u16 = 71;
 const PERCENT: u16 = 98;
+const CELSIUS: u16 = 62;
+const NO_UNITS: u16 = 95;
 
 /// An endpoint: its number, device type and server clusters.
 #[derive(Debug, PartialEq)]
@@ -357,8 +373,20 @@ impl Nest {
                 clusters: vec![ANALOG_OUTPUT],
             });
         }
+        let heat_pump = has("has_heat_pump");
+        let aux = heat_pump && has("has_aux_heat");
+        for (id, present) in
+            [(AUX_LOCKOUT_ENDPOINT, aux), (COMPRESSOR_LOCKOUT_ENDPOINT, heat_pump), (HEAT_PUMP_BALANCE_ENDPOINT, aux)]
+        {
+            if present {
+                endpoints.push(Endpoint { id, device: LEVEL_CONTROLLABLE_OUTPUT, clusters: vec![ANALOG_OUTPUT] });
+            }
+        }
         for &(id, key, _) in SWITCHES {
             let present = match key {
+                "heat_pump_aux_threshold_enabled" => aux,
+                "heat_pump_comp_threshold_enabled" => heat_pump,
+                "emer_heat_enable" => has("has_emer_heat"),
                 "away_temperature_low_enabled" => has("can_heat"),
                 "away_temperature_high_enabled" => has("can_cool"),
                 "target_humidity_enabled" => humidity_control,
@@ -665,6 +693,7 @@ impl Nest {
                 _ => 0x04,
             }),
             0x001C => Value::Enum8(match view.mode() {
+                "heat" if truthy(view.dev.get("emer_heat_enable")) => 0x05,
                 "heat" => 0x04,
                 "cool" => 0x03,
                 "heat_cool" => 0x01,
@@ -718,6 +747,7 @@ impl Nest {
                 0x01 => self.apply("mode", "heat_cool"),
                 0x03 => self.apply("mode", "cool"),
                 0x04 => self.apply("mode", "heat"),
+                0x05 => self.apply("emer_heat_enable", "ON"),
                 _ => status::INVALID_VALUE,
             },
             (0x0023, Value::Enum8(hold)) if hold <= 1 => self.apply("hold", if hold == 1 { "ON" } else { "OFF" }),
@@ -817,6 +847,20 @@ impl Nest {
                 let minutes = bridge::hot_water_boost(&dev).unwrap_or(0);
                 ("Hot water boost length", MINUTES, 0.0, HOT_WATER_BOOST_LONGEST as f32, minutes as f64)
             }
+            AUX_LOCKOUT_ENDPOINT | COMPRESSOR_LOCKOUT_ENDPOINT => {
+                let (description, key, (low, high)) = if endpoint == AUX_LOCKOUT_ENDPOINT {
+                    ("Aux heat lockout temperature", "heat_pump_aux_threshold", crate::commands::AUX_LOCKOUT)
+                } else {
+                    ("Compressor lockout temperature", "heat_pump_comp_threshold", crate::commands::COMPRESSOR_LOCKOUT)
+                };
+                let celsius = number(self.view().state.get(key)).unwrap_or(high);
+                (description, CELSIUS, low as f32, high as f32, celsius)
+            }
+            HEAT_PUMP_BALANCE_ENDPOINT => {
+                let level = dev.get("heatpump_savings").and_then(Json::as_str).unwrap_or("off");
+                let index = crate::commands::HEAT_PUMP_BALANCE.iter().position(|l| *l == level).unwrap_or(0);
+                ("Heat Pump Balance", NO_UNITS, 0.0, 3.0, index as f64)
+            }
             _ => ("Target humidity", PERCENT, 10.0, 60.0, number(dev.get("target_humidity")).unwrap_or(35.0)),
         };
         Some(match attribute {
@@ -824,7 +868,15 @@ impl Nest {
             0x0041 => Value::F32(max),
             0x0045 => Value::F32(min),
             0x0051 => Value::Bool(false), // in service
-            0x006A if matches!(endpoint, HOLD_DURATION_ENDPOINT | HOT_WATER_BOOST_ENDPOINT) => Value::F32(1.0),
+            0x006A
+                if matches!(
+                    endpoint,
+                    HOLD_DURATION_ENDPOINT | HOT_WATER_BOOST_ENDPOINT | HEAT_PUMP_BALANCE_ENDPOINT
+                ) =>
+            {
+                Value::F32(1.0)
+            }
+            0x006A if matches!(endpoint, AUX_LOCKOUT_ENDPOINT | COMPRESSOR_LOCKOUT_ENDPOINT) => Value::F32(0.5),
             0x0055 => Value::F32(value as f32),
             0x006F => Value::Bitmap8(0), // status flags: all well
             0x0075 => Value::Enum16(units),
@@ -868,6 +920,18 @@ impl Nest {
                 }
                 _ => status::INVALID_VALUE,
             },
+            (0x0055, Value::F32(v)) if endpoint == AUX_LOCKOUT_ENDPOINT => {
+                self.apply("heat_pump_aux_threshold", &v.to_string())
+            }
+            (0x0055, Value::F32(v)) if endpoint == COMPRESSOR_LOCKOUT_ENDPOINT => {
+                self.apply("heat_pump_comp_threshold", &v.to_string())
+            }
+            (0x0055, Value::F32(v)) if endpoint == HEAT_PUMP_BALANCE_ENDPOINT => {
+                match crate::commands::HEAT_PUMP_BALANCE.get(v as usize).filter(|_| v.fract() == 0.0 && v >= 0.0) {
+                    Some(level) => self.apply("heatpump_savings", level),
+                    None => status::INVALID_VALUE,
+                }
+            }
             (0x0055, Value::F32(v)) => self.apply("target_humidity", &format!("{}", v.round())),
             _ => status::READ_ONLY,
         }
@@ -1040,7 +1104,16 @@ impl Clusters for Nest {
             THERMOSTAT => THERMOSTAT_ATTRIBUTES,
             FAN | DISPLAY => &[0x0000, 0x0001],
             TEMPERATURE | HUMIDITY => MEASUREMENT_ATTRIBUTES,
-            ANALOG_OUTPUT if matches!(endpoint, HOLD_DURATION_ENDPOINT | HOT_WATER_BOOST_ENDPOINT) => {
+            ANALOG_OUTPUT
+                if matches!(
+                    endpoint,
+                    HOLD_DURATION_ENDPOINT
+                        | HOT_WATER_BOOST_ENDPOINT
+                        | AUX_LOCKOUT_ENDPOINT
+                        | COMPRESSOR_LOCKOUT_ENDPOINT
+                        | HEAT_PUMP_BALANCE_ENDPOINT
+                ) =>
+            {
                 HOLD_DURATION_ATTRIBUTES
             }
             ANALOG_OUTPUT => ANALOG_OUTPUT_ATTRIBUTES,
@@ -1929,6 +2002,64 @@ mod tests {
             text(&["Leaf", "Early-On active", "Sunblock active", "Safety shutoff", "Humidifier"])
         );
         assert!(SWITCHES.iter().all(|(id, _, _)| n.attributes(*id, 0x0006).is_none()), "no On/Off beside them");
+    }
+
+    #[test]
+    fn heat_pump_endpoints_come_with_its_equipment_and_drive_its_fields() {
+        let without = nest(fields! {}, fields! {"can_heat" => true});
+        for id in [48, 49, 50, 51, 52, 53] {
+            assert!(without.attributes(id, ANALOG_OUTPUT).is_none() && without.attributes(id, BINARY_OUTPUT).is_none());
+        }
+        let compressor_only = nest(fields! {"has_heat_pump" => true}, fields! {"can_heat" => true});
+        let ids: Vec<u8> = compressor_only.endpoints.iter().map(|e| e.id).filter(|id| (48..=53).contains(id)).collect();
+        assert_eq!(ids, [49, 52]);
+
+        let n = nest(
+            fields! {"has_heat_pump" => true, "has_aux_heat" => true, "has_emer_heat" => true,
+            "heat_pump_aux_threshold" => 2.77779, "heat_pump_aux_threshold_enabled" => true,
+            "heat_pump_comp_threshold" => -40, "heat_pump_comp_threshold_enabled" => false,
+            "heatpump_savings" => "balanced"},
+            fields! {"can_heat" => true, "can_cool" => true, "target_temperature_type" => "cool"},
+        );
+        assert_eq!(n.read(48, ANALOG_OUTPUT, 0x001C), Some(Value::Str("Aux heat lockout temperature".into())));
+        assert_eq!(n.read(48, ANALOG_OUTPUT, 0x0055), Some(Value::F32(2.78)));
+        assert_eq!(n.read(48, ANALOG_OUTPUT, 0x0045), Some(Value::F32(-17.5)));
+        assert_eq!(n.read(48, ANALOG_OUTPUT, 0x0075), Some(Value::Enum16(CELSIUS)));
+        assert_eq!(n.read(48, ANALOG_OUTPUT, 0x006A), Some(Value::F32(0.5)));
+        assert_eq!(n.read(49, ANALOG_OUTPUT, 0x0055), Some(Value::F32(-31.5)), "a raw -40 at the range's end");
+        assert_eq!(n.read(50, ANALOG_OUTPUT, 0x0055), Some(Value::F32(2.0)));
+        assert_eq!(n.read(51, BINARY_OUTPUT, 0x0055), Some(Value::Bool(true)));
+        assert_eq!(n.read(53, BINARY_OUTPUT, 0x001C), Some(Value::Str("Emergency heat mode".into())));
+
+        assert_eq!(n.write(48, ANALOG_OUTPUT, 0x0055, Value::F32(4.4)), status::SUCCESS);
+        let dev = || n.bridge.store.get("device.S").unwrap().value;
+        assert_eq!(
+            (dev()["heat_pump_aux_threshold"].as_f64(), &dev()["heatpump_savings"]),
+            (Some(4.5), &serde_json::json!("off"))
+        );
+        assert_eq!(n.write(48, ANALOG_OUTPUT, 0x0055, Value::F32(33.0)), status::INVALID_VALUE);
+        assert_eq!(n.write(49, ANALOG_OUTPUT, 0x0055, Value::F32(-10.0)), status::SUCCESS);
+        assert_eq!(dev()["heat_pump_comp_threshold"].as_f64(), Some(-10.0));
+        assert_eq!(n.write(50, ANALOG_OUTPUT, 0x0055, Value::F32(3.0)), status::SUCCESS);
+        assert_eq!(dev()["heatpump_savings"], serde_json::json!("max-savings"));
+        for bad in [4.0, 1.5, -1.0] {
+            assert_eq!(n.write(50, ANALOG_OUTPUT, 0x0055, Value::F32(bad)), status::INVALID_VALUE, "{bad}");
+        }
+        assert_eq!(n.write(52, BINARY_OUTPUT, 0x0055, Value::Bool(true)), status::SUCCESS);
+        assert_eq!(dev()["heat_pump_comp_threshold_enabled"], serde_json::json!(true));
+
+        // Emergency heat: SystemMode 0x05, which heat ends.
+        assert_eq!(n.write(1, THERMOSTAT, 0x001C, Value::Enum8(0x05)), status::SUCCESS);
+        n.bridge.store.merge("shared.S", &fields! {"target_change_pending" => false}, 0, 0, true);
+        crate::bridge::tests::eventually(|| n.read(1, THERMOSTAT, 0x001C) == Some(Value::Enum8(0x05)));
+        assert_eq!(n.read(53, BINARY_OUTPUT, 0x0055), Some(Value::Bool(true)));
+        assert_eq!(n.write(1, THERMOSTAT, 0x001C, Value::Enum8(0x04)), status::SUCCESS);
+        assert_eq!(n.read(1, THERMOSTAT, 0x001C), Some(Value::Enum8(0x04)));
+        assert_eq!(
+            without.write(1, THERMOSTAT, 0x001C, Value::Enum8(0x05)),
+            status::INVALID_VALUE,
+            "no emergency heat wired"
+        );
     }
 
     #[test]
