@@ -19,6 +19,15 @@ const SETPOINT: (f64, f64) = (4.5, 35.0);
 /// Assistant's number entities offer.
 pub const ECO_LOW: (f64, f64) = (4.5, 21.0);
 pub const ECO_HIGH: (f64, f64) = (24.0, 32.0);
+/// A heat pump's outdoor lockouts, °C: the ranges the unit's own Equipment
+/// screen offers (aux heat 0-90 °F, the compressor -25-32 °F), in the
+/// commands' half degrees.
+pub const AUX_LOCKOUT: (f64, f64) = (-17.5, 32.0);
+pub const COMPRESSOR_LOCKOUT: (f64, f64) = (-31.5, 0.0);
+/// How long emergency heat waits for the unit to take the heat mode it needs.
+const EMERGENCY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Heat Pump Balance's levels, the device bucket's heatpump_savings.
+pub const HEAT_PUMP_BALANCE: [&str; 4] = ["off", "max-comfort", "balanced", "max-savings"];
 
 /// What a command does: change a bucket, or nothing more (the outdoor
 /// weather, which is no bucket).
@@ -137,6 +146,26 @@ impl Bridge {
             // Learning off too, or the unit would rebuild the schedule.
             changes.push((format!("device.{}", self.serial), fields! {"learning_mode" => false}));
         }
+        // Emergency heat is a heat mode of its own: it heats, and any other
+        // mode ends it, which the unit leaves to whoever changes the mode.
+        // nlclient takes it only once it heats, and a change to heat ends it
+        // even in the same update: from another mode, heat goes first and
+        // emergency heat follows once nlclient has taken it.
+        let (dev_key, shared_key) = (format!("device.{}", self.serial), format!("shared.{}", self.serial));
+        let mut emergency_after_heat = false;
+        if name == "emer_heat_enable" && changes[0].1.get(name) == Some(&Value::Bool(true)) {
+            let heating = self.store.get(&shared_key).and_then(|o| o.value.get("target_temperature_type").cloned());
+            if heating.as_ref().and_then(Value::as_str) != Some("heat") {
+                changes =
+                    vec![(shared_key, fields! {"target_temperature_type" => "heat", "target_change_pending" => true})];
+                emergency_after_heat = true;
+            }
+        }
+        if name == "mode"
+            && self.store.get(&dev_key).is_some_and(|o| crate::json::truthy(o.value.get("emer_heat_enable")))
+        {
+            changes.push((dev_key, fields! {"emer_heat_enable" => false}));
+        }
         if let Some((key, _)) = changes.iter().find(|(key, _)| self.store.get(key).is_none()) {
             logf!("{from}: {name}: no {key} bucket yet");
             return Err(format!("no {key} bucket yet"));
@@ -163,7 +192,50 @@ impl Bridge {
             logf!("{from}: {name} {arg:?} -> {key} {}", Value::Object(fields.clone()));
             self.store.merge(key, fields, 0, 0, false);
         }
+        if emergency_after_heat {
+            self.emergency_once_heating(from);
+        }
         Ok(())
+    }
+
+    /// The device bucket, if the unit reports each of `flags` (has_heat_pump,
+    /// has_aux_heat, has_emer_heat): a setting for equipment it lacks is
+    /// refused.
+    fn equipped(&self, flags: &[&str]) -> Result<Fields, String> {
+        let dev = self.store.get(&format!("device.{}", self.serial)).map(|o| o.value).unwrap_or_default();
+        match flags.iter().find(|flag| !crate::json::truthy(dev.get(**flag))) {
+            Some(&"has_heat_pump") => Err("no heat pump".into()),
+            Some(&"has_aux_heat") => Err("no aux heat".into()),
+            Some(&"has_emer_heat") => Err("no emergency heat".into()),
+            Some(flag) => Err(format!("no {flag}")),
+            None => Ok(dev),
+        }
+    }
+
+    /// Turns emergency heat on once nlclient has taken the heat mode just
+    /// sent (it clears target_change_pending), unless another mode came
+    /// first; gives up after EMERGENCY_WAIT.
+    fn emergency_once_heating(&self, from: &str) {
+        let Some(bridge) = self.me.upgrade() else {
+            return;
+        };
+        let from = from.to_string();
+        std::thread::spawn(move || {
+            let shared_key = format!("shared.{}", bridge.serial);
+            let deadline = std::time::Instant::now() + EMERGENCY_WAIT;
+            while std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let shared = bridge.store.get(&shared_key).map(|o| o.value).unwrap_or_default();
+                if shared.get("target_temperature_type").and_then(Value::as_str) != Some("heat") {
+                    return;
+                }
+                if !crate::json::truthy(shared.get("target_change_pending")) {
+                    let _ = bridge.apply(&from, "emer_heat_enable", "ON");
+                    return;
+                }
+            }
+            logf!("{from}: emer_heat_enable: the unit didn't take heat in {}s", EMERGENCY_WAIT.as_secs());
+        });
     }
 
     /// Installs the days and the Matter handles naming them as one store change.
@@ -416,6 +488,42 @@ impl Bridge {
 
             "away_temperature_low" => device(fields! {name => num(temperature(arg, ECO_LOW)?)}),
             "away_temperature_high" => device(fields! {name => num(temperature(arg, ECO_HIGH)?)}),
+
+            // While Heat Pump Balance is on the unit sets the aux heat
+            // lockout itself and puts back any other: a lockout of one's
+            // own turns it off, in the same change.
+            "heat_pump_aux_threshold" | "heat_pump_aux_threshold_enabled" => {
+                let dev = self.equipped(&["has_heat_pump", "has_aux_heat"])?;
+                let mut f = if name == "heat_pump_aux_threshold" {
+                    fields! {name => num(temperature(arg, AUX_LOCKOUT)?)}
+                } else {
+                    fields! {name => on_off(arg)?}
+                };
+                if dev.get("heatpump_savings").and_then(Value::as_str).is_some_and(|s| s != "off") {
+                    f.insert("heatpump_savings".into(), "off".into());
+                }
+                device(f)
+            }
+            "heat_pump_comp_threshold" => {
+                self.equipped(&["has_heat_pump"])?;
+                device(fields! {name => num(temperature(arg, COMPRESSOR_LOCKOUT)?)})
+            }
+            "heat_pump_comp_threshold_enabled" => {
+                self.equipped(&["has_heat_pump"])?;
+                device(fields! {name => on_off(arg)?})
+            }
+            "heatpump_savings" => {
+                self.equipped(&["has_heat_pump", "has_aux_heat"])?;
+                match HEAT_PUMP_BALANCE.iter().find(|level| **level == arg) {
+                    Some(level) => device(fields! {name => *level}),
+                    None => Err(format!("expected one of {}", HEAT_PUMP_BALANCE.join(", "))),
+                }
+            }
+            // apply also makes it heat, which emergency heat needs.
+            "emer_heat_enable" => {
+                self.equipped(&["has_emer_heat"])?;
+                device(fields! {name => on_off(arg)?})
+            }
 
             "target_humidity" => match float(arg) {
                 Some(h) if (10.0..=60.0).contains(&h) => device(fields! {"target_humidity" => num(h)}),
@@ -956,6 +1064,93 @@ mod tests {
         // Commands that are no bucket change: nothing merged, no error.
         assert_eq!(b.apply("mqtt", "outdoor_humidity", "50"), Ok(()));
         assert!(changes.try_recv().is_err());
+    }
+
+    #[test]
+    fn heat_pump_lockouts_take_the_units_ranges_and_turn_heat_pump_balance_off() {
+        let b = test_bridge();
+        let field = |name: &str, arg: &str| b.fields(name, arg).map(|c| c.unwrap().1);
+        // Refused for equipment the unit doesn't report.
+        b.store.merge("device.S", &fields! {"has_heat_pump" => false, "has_aux_heat" => true}, 0, 0, true);
+        for (name, arg) in [
+            ("heat_pump_comp_threshold", "-10"),
+            ("heat_pump_comp_threshold_enabled", "ON"),
+            ("heat_pump_aux_threshold", "5"),
+            ("heatpump_savings", "balanced"),
+        ] {
+            assert_eq!(field(name, arg), Err("no heat pump".into()), "{name}");
+        }
+        b.store.merge("device.S", &fields! {"has_heat_pump" => true, "has_aux_heat" => false}, 0, 0, true);
+        assert!(field("heat_pump_comp_threshold", "-10").is_ok(), "the compressor's needs no aux heat");
+        for name in ["heat_pump_aux_threshold_enabled", "heatpump_savings"] {
+            assert_eq!(field(name, "ON"), Err("no aux heat".into()), "{name}");
+        }
+        b.store.merge("device.S", &fields! {"has_aux_heat" => true}, 0, 0, true);
+        for (name, arg, want) in [
+            ("heat_pump_aux_threshold", "-17.5", Some(-17.5)),
+            ("heat_pump_aux_threshold", "32", Some(32.0)),
+            ("heat_pump_aux_threshold", "2.78", Some(3.0)),
+            ("heat_pump_aux_threshold", "-17.6", None),
+            ("heat_pump_aux_threshold", "32.1", None),
+            ("heat_pump_comp_threshold", "-31.5", Some(-31.5)),
+            ("heat_pump_comp_threshold", "0", Some(0.0)),
+            ("heat_pump_comp_threshold", "-31.6", None),
+            ("heat_pump_comp_threshold", "0.1", None),
+        ] {
+            assert_eq!(field(name, arg).ok().map(|f| f[name].clone()), want.map(num), "{name} {arg:?}");
+        }
+        for level in ["off", "max-comfort", "balanced", "max-savings"] {
+            assert_eq!(field("heatpump_savings", level).unwrap(), fields! {"heatpump_savings" => level});
+        }
+        assert!(field("heatpump_savings", "Balanced").is_err() && field("heatpump_savings", "").is_err());
+
+        // Balance off: the lockout alone. On: turned off with it, as the unit
+        // puts back a lockout of anyone else's while it runs.
+        b.store.merge("device.S", &fields! {"heatpump_savings" => "off"}, 0, 0, true);
+        assert_eq!(field("heat_pump_aux_threshold", "5").unwrap(), fields! {"heat_pump_aux_threshold" => num(5.0)});
+        b.store.merge("device.S", &fields! {"heatpump_savings" => "balanced"}, 0, 0, true);
+        assert_eq!(
+            field("heat_pump_aux_threshold_enabled", "OFF").unwrap(),
+            fields! {"heat_pump_aux_threshold_enabled" => false, "heatpump_savings" => "off"}
+        );
+        assert_eq!(
+            field("heat_pump_aux_threshold", "5").unwrap(),
+            fields! {"heat_pump_aux_threshold" => num(5.0), "heatpump_savings" => "off"}
+        );
+        // The compressor's lockout runs beside it.
+        assert_eq!(
+            field("heat_pump_comp_threshold_enabled", "ON").unwrap(),
+            fields! {"heat_pump_comp_threshold_enabled" => true}
+        );
+    }
+
+    #[test]
+    fn emergency_heat_heats_and_any_mode_ends_it() {
+        let b = test_bridge();
+        b.store.merge("shared.S", &fields! {"target_temperature_type" => "cool"}, 0, 0, true);
+        b.store.merge("device.S", &fields! {"emer_heat_enable" => false}, 0, 0, true);
+        assert_eq!(b.apply("mqtt", "emer_heat_enable", "ON"), Err("no emergency heat".into()));
+        b.store.merge("device.S", &fields! {"has_emer_heat" => true}, 0, 0, true);
+        let value = |key: &str, field: &str| b.store.get(key).unwrap().value[field].clone();
+
+        // From cool: heat first; emergency heat once nlclient has taken it.
+        b.apply("mqtt", "emer_heat_enable", "ON").unwrap();
+        assert_eq!(value("shared.S", "target_temperature_type"), json!("heat"));
+        assert_eq!(value("device.S", "emer_heat_enable"), json!(false), "not before the unit heats");
+        b.store.merge("shared.S", &fields! {"target_change_pending" => false}, 0, 0, true);
+        crate::bridge::tests::eventually(|| value("device.S", "emer_heat_enable") == json!(true));
+        b.apply("mqtt", "mode", "heat").unwrap();
+        assert_eq!(value("device.S", "emer_heat_enable"), json!(false), "heat is not emergency heat");
+
+        b.apply("mqtt", "emer_heat_enable", "ON").unwrap();
+        let shared = b.store.get("shared.S").unwrap().revision;
+        b.apply("mqtt", "emer_heat_enable", "OFF").unwrap();
+        assert_eq!(value("device.S", "emer_heat_enable"), json!(false));
+        assert_eq!(b.store.get("shared.S").unwrap().revision, shared, "off leaves the mode as it is");
+        b.apply("mqtt", "emer_heat_enable", "ON").unwrap();
+        b.apply("mqtt", "mode", "off").unwrap();
+        assert_eq!(value("device.S", "emer_heat_enable"), json!(false));
+        assert_eq!(value("shared.S", "target_temperature_type"), json!("off"));
     }
 
     #[test]
