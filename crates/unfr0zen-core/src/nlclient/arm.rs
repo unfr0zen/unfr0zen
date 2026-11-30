@@ -141,9 +141,24 @@ impl<'a, 'b> Arm<'a, 'b> {
         }
         Ok(Self { elf, cs, starts })
     }
+    /// The instructions from `address` up to the end of `data` or the first
+    /// that does not decode. Capstone is given 256 instructions at a time:
+    /// its buffer holds a detail record per instruction, which for a whole
+    /// long method outgrows a 64 MB unit's memory beside the setup's.
     pub fn decode(&self, address: u32, data: &[u8]) -> Result<Vec<Ins>> {
-        let insns = self.cs.disasm_all(data, address as u64).map_err(|e| crate::Error::Device(e.to_string()))?;
+        const CHUNK: usize = 1024;
         let mut result = Vec::new();
+        for (index, chunk) in data.chunks(CHUNK).enumerate() {
+            let start = address + (index * CHUNK) as u32;
+            let decoded = self.decode_chunk(start, chunk, &mut result)?;
+            if decoded * 4 < chunk.len() {
+                break;
+            }
+        }
+        Ok(result)
+    }
+    fn decode_chunk(&self, address: u32, data: &[u8], result: &mut Vec<Ins>) -> Result<usize> {
+        let insns = self.cs.disasm_all(data, address as u64).map_err(|e| crate::Error::Device(e.to_string()))?;
         for i in insns.iter() {
             if i.bytes().len() != 4 {
                 return device("non-ARM instruction");
@@ -183,7 +198,7 @@ impl<'a, 'b> Arm<'a, 'b> {
                 writes,
             });
         }
-        Ok(result)
+        Ok(insns.len())
     }
     /// The unwind entry covering an instruction in the executable.
     pub fn enclosing(&self, address: u32) -> Option<u32> {
