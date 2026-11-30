@@ -243,10 +243,11 @@ def cached_jobs():
 
 def configs_for(parameters):
     """The configs to merge for the parameters set: COMMON and each
-    parameter's; NONE when nothing is set."""
+    parameter's, and NONE for the ci job when neither the app nor a release
+    runs."""
     selected = dict.fromkeys(config for name in CONFIGS if parameters.get(name) is True for config in CONFIGS[name])
-    if not selected:
-        return [NONE, COMMON]
+    if not (parameters.get("app") or parameters.get("release")):
+        return [NONE, COMMON, *selected]
     return [COMMON, *selected]
 
 
@@ -359,6 +360,11 @@ def validate():
         if bool(reference_job) != (not fork and bool(parameters.get("app") or parameters.get("release"))):
             failed = True
             print("FAILED: unexpected apply-reference workflow selection")
+        # GitHub requires ci of every pull request: one entry, whatever runs.
+        gate = re.findall(r"^\s+- ci:?\s*$", merged, re.MULTILINE)
+        if len(gate) != 1:
+            failed = True
+            print(f"FAILED: {len(gate)} ci jobs")
         with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as f:
             f.write(merged)
         values = {**{name: True for name in parameters}, "image": IMAGE + ":000000000000"}

@@ -251,6 +251,16 @@ jobs:
     steps:
       - run: echo "nothing to do, its inputs are those of an earlier run"
 
+  # The one check GitHub requires of a pull request: in the app workflow it
+  # follows the tests and the apps; without that workflow (.circleci/none.yml)
+  # it runs alone, as nothing built changed.
+  ci:
+    docker:
+      - image: cimg/base:current
+    resource_class: small
+    steps:
+      - run: echo "every check this change calls for passed"
+
   # The gate: the build image for this Dockerfile is on Docker Hub. When this
   # push changed utils/ci/Dockerfile, the build-image workflow is publishing it in this
   # same pipeline, so wait for it; otherwise a missing image is an error.

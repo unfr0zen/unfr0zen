@@ -233,3 +233,5 @@ workflows:
           platform: macos
           requires: *modules
           context: docker-hub
+      - ci:
+          requires: [test, app-linux-x86_64, app-windows-x86_64, app-macos]

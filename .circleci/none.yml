@@ -1,17 +1,10 @@
 version: 2.1
 
-# What a pipeline continues with when the push changed nothing that is built:
-# one job saying so, for a status all the same.
-
-jobs:
-  nothing:
-    docker:
-      - image: cimg/base:current
-    resource_class: small
-    steps:
-      - run: echo "nothing to build for this change"
+# What a pipeline continues with besides its workflows when the push changed
+# nothing that is built: the ci job alone (.circleci/common.yml), for the
+# status GitHub requires all the same.
 
 workflows:
   nothing:
     jobs:
-      - nothing
+      - ci

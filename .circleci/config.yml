@@ -12,8 +12,8 @@ version: 2.1
 # module and every check's mark from the cache under the keys of their inputs,
 # and configs.py has the jobs found there, and the modules nothing left to run
 # takes, replaced by the cached job; a release runs them all. The pipeline
-# continues with the merged config and the parameters. With nothing matched it
-# continues with .circleci/none.yml.
+# continues with the merged config and the parameters. Without the app or
+# release workflow it adds .circleci/none.yml, the ci check GitHub requires.
 setup: true
 
 parameters:
