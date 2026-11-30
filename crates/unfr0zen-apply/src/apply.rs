@@ -59,7 +59,7 @@ fn dispatch(args: &[String]) -> Result<()> {
         [bundle, options, root, out] => {
             let generation = args.iter().find_map(|a| a.strip_prefix("--device="));
             let paths = (Path::new(bundle), Path::new(options), Path::new(root), Path::new(out));
-            run(paths, dry_run, live, remove_bundle, generation)
+            run(paths, dry_run, live, remove_bundle, generation, false)
         }
         _ => {
             eprintln!(
@@ -317,19 +317,41 @@ fn run_from_memory<T>(_: Vec<u8>, _: impl FnOnce(&str) -> std::io::Result<T>) ->
 
 /// `generation`: the gen 1 or gen 2 the host read the unit's environment
 /// as, which share one bundle (named for the j49). `remove_bundle`: the
-/// bundle file goes once read, as an initramfs holds it in RAM.
+/// bundle file goes once read, as an initramfs holds it in RAM. `hollow`:
+/// the files the setup only copies are read empty, for a dry run that only
+/// works out nlclient's patch.
 fn run(
-    (bundle_path, options, root, out): (&Path, &Path, &Path, &Path),
+    paths @ (bundle_path, options, root, out): (&Path, &Path, &Path, &Path),
     dry_run: bool,
     live: bool,
     remove_bundle: bool,
     generation: Option<&str>,
+    hollow: bool,
 ) -> Result<()> {
+    // A 64 MB unit updating itself cannot hold the files the setup copies
+    // beside the work on nlclient: a dry run without them does that work
+    // first, and this run takes it (setup::remember_screens). An initramfs
+    // has the unit's memory to itself, and its bundle only once.
+    if !hollow
+        && !remove_bundle
+        && matches!(
+            device(&Bundle::read_manifest(fs::File::open(bundle_path)?)?.device)?,
+            Device::J49 | Device::Diamond
+        )
+    {
+        log::info!("Working out nlclient's patch before reading the files the setup copies");
+        setup::remember_screens();
+        run(paths, true, live, false, generation, true)?;
+    }
     fs::create_dir_all(out)?;
     let mut settings = read_settings(options)?;
     // The overlays this run leaves out are only checked: a 64 MB unit cannot
     // hold them beside the rest.
-    let mut bundle = Bundle::read_some(fs::File::open(bundle_path)?, |name| settings.wants(name))?;
+    let mut bundle = Bundle::read_hollow(
+        fs::File::open(bundle_path)?,
+        |name| settings.wants(name),
+        |name| hollow && Bundle::copied(name),
+    )?;
     if remove_bundle {
         fs::remove_file(bundle_path)?;
     }

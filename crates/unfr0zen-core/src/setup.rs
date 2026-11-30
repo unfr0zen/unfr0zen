@@ -648,6 +648,36 @@ fn fetch(
 pub trait ScreenBuilder: Fn(&[u8], &[crate::nlclient::menu::Section]) -> Result<Vec<u8>> {}
 impl<F: Fn(&[u8], &[crate::nlclient::menu::Section]) -> Result<Vec<u8>>> ScreenBuilder for F {}
 
+std::thread_local! {
+    /// nlclient's journal and theme bindings this thread's setups worked
+    /// out, by what they were worked out from; None: none kept.
+    static SCREENS: std::cell::RefCell<Option<BTreeMap<String, Vec<u8>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Has this thread's setups keep the nlclient journal and theme bindings
+/// they work out, for a later setup of the same stock nlclient, options and
+/// screen builder to take: a 64 MB unit works them out in a dry run before
+/// it holds the bundle's files, which leave no room for the work.
+pub fn remember_screens() {
+    SCREENS.with(|screens| {
+        screens.borrow_mut().get_or_insert_with(BTreeMap::new);
+    });
+}
+
+/// What `work` gives for `key`, kept while this thread remembers screens.
+fn remembered(key: impl FnOnce() -> String, work: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+    if SCREENS.with(|screens| screens.borrow().is_none()) {
+        return work();
+    }
+    let key = key();
+    if let Some(found) = SCREENS.with(|screens| screens.borrow().as_ref().and_then(|s| s.get(&key).cloned())) {
+        return Ok(found);
+    }
+    let made = work()?;
+    SCREENS.with(|screens| screens.borrow_mut().as_mut().map(|s| s.insert(key, made.clone())));
+    Ok(made)
+}
+
 /// Sets up host copies of the device's files in patch_root0.py's order, with
 /// every option it takes, then (unless dry_run) applies the differences on
 /// the unit and verifies them on flash. The host never parses UBIFS.
@@ -1033,9 +1063,16 @@ pub fn set_up_owned(
                     return device("nlclient original backup does not match this firmware; leaving it untouched");
                 }
             }
+            let key = || {
+                format!(
+                    "{} {sections:?} {external_temperature} {dark_theme} {block_cloud} {}",
+                    sha256_hex(&source),
+                    sha256_hex(&temperature_screen)
+                )
+            };
             let journal = match rebuilt {
                 Some(journal) => journal,
-                None => build_screen(&source)?,
+                None => remembered(|| format!("journal {}", key()), || build_screen(&source))?,
             };
             // The theme preload's bindings, for this stock nlclient; none
             // without themes. After the screen's build, which keeps a stock
@@ -1044,7 +1081,13 @@ pub fn set_up_owned(
             if options.theme.is_some() {
                 tree.insert(
                     crate::nlclient::theme::BINDINGS.into(),
-                    (crate::nlclient::theme::bindings(&source)?, 0o644),
+                    (
+                        remembered(
+                            || format!("bindings {}", sha256_hex(&source)),
+                            || crate::nlclient::theme::bindings(&source),
+                        )?,
+                        0o644,
+                    ),
                 );
             } else {
                 tree.remove(crate::nlclient::theme::BINDINGS);
