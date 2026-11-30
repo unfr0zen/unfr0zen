@@ -70,6 +70,9 @@ pub struct Bridge {
     updates: OnceLock<Arc<crate::update::Updates>>,
     /// Motion seen lately, from nlclient's event log (occupancy.rs).
     pub occupancy: Arc<Occupancy>,
+    /// Motion seen elsewhere, handed to nlclient, where the unit has a
+    /// backplate UART for it (motion.rs).
+    pub motion: OnceLock<Arc<crate::motion::Motion>>,
     /// The screen brightness the unit shows (brightness.rs).
     pub brightness: Arc<crate::brightness::Watch>,
     /// Whether the unit has outside power (power.rs).
@@ -125,6 +128,7 @@ impl Bridge {
             themes: OnceLock::new(),
             updates: OnceLock::new(),
             occupancy: Arc::new(Occupancy::default()),
+            motion: OnceLock::new(),
             brightness: Arc::new(crate::brightness::Watch::default()),
             power: Arc::new(crate::power::Watch::default()),
             mqtt: OnceLock::new(),
@@ -1052,6 +1056,17 @@ impl Bridge {
                 "icon" => "mdi:gesture-tap-button",
             },
         );
+        if self.motion.get().is_some() {
+            add(
+                "button",
+                "motion",
+                "Motion",
+                fields! {
+                    "command_topic" => format!("{set}motion"),
+                    "icon" => "mdi:motion-sensor",
+                },
+            );
+        }
         add(
             "button",
             "clear_schedule",
@@ -1834,7 +1849,7 @@ pub mod tests {
                         "temperature_scale" => "F",
                         "target_humidity" => "40",
                         "screen_timeout" | "screen_brightness" => "60",
-                        "clear_schedule" | "wake_screen" => "PRESS",
+                        "clear_schedule" | "wake_screen" | "motion" => "PRESS",
                         n if n.ends_with("_enabled") => "ON",
                         "away_temperature_high" => "28",
                         n if n.starts_with("target") || n.starts_with("away_temperature_") => "20",

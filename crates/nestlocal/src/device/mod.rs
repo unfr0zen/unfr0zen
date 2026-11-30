@@ -100,6 +100,9 @@ pub struct Device {
     /// images are drawn for.
     pub display: usize,
     pub power: Power,
+    /// The UART nlclient reads the backplate's reports from, where nestlocal
+    /// hands it motion seen elsewhere (motion.rs).
+    pub backplate_uart: Option<&'static str>,
 }
 
 impl Device {

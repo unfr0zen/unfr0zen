@@ -45,6 +45,8 @@ pub const SCREEN_TIMEOUT: u16 = 48;
 pub const SCREEN_BRIGHTNESS: u16 = 49;
 /// The home screen theme, with -themes.
 pub const THEME: u16 = 50;
+/// Motion seen elsewhere, where the unit has a backplate UART for it.
+pub const MOTION: u16 = 51;
 
 /// The screen timeout's choices, seconds: presets of MQTT's number.
 const SCREEN_SECONDS: [i64; 8] = [10, 15, 30, 45, 60, 120, 300, 600];
@@ -105,6 +107,10 @@ pub fn switches(nest: &Nest) -> Vec<Switch> {
         Switch { endpoint: SCREEN_ALWAYS_ON, key: "screen_always_on", name: "Screen always on" },
         Switch { endpoint: SCREEN_BRIGHTNESS_AUTO, key: "screen_brightness_auto", name: "Screen brightness auto" },
     ]);
+    // Reads off: turning it on reports motion to the unit (motion.rs).
+    if nest.bridge.motion.get().is_some() {
+        switches.push(Switch { endpoint: MOTION, key: "motion", name: "Motion" });
+    }
     switches
 }
 
@@ -1276,6 +1282,22 @@ mod tests {
         assert!(!s.on_off(ctx(15)).unwrap());
         s.handle_on(ctx(14)).unwrap();
         assert_eq!(field(&unit, "device", "filter_reminder_enabled"), Value::Bool(true));
+    }
+
+    #[test]
+    fn the_motion_switch_reads_off_and_reports_motion_when_turned_on() {
+        use std::sync::atomic::Ordering;
+        let unit = nest(fields! {}, fields! {});
+        assert!(switches(&unit).iter().all(|s| s.key != "motion"), "no backplate UART");
+        let (motion, sent) = crate::motion::counting();
+        let _ = unit.bridge.motion.set(motion);
+        let s = Switches { dataver: Dataver::new(0), nest: unit.clone(), all: switches(&unit) };
+        assert_eq!(s.all.last(), Some(&Switch { endpoint: MOTION, key: "motion", name: "Motion" }));
+        s.handle_off(ctx(MOTION)).unwrap();
+        assert_eq!(sent.load(Ordering::Relaxed), 0);
+        s.handle_on(ctx(MOTION)).unwrap();
+        assert_eq!(sent.load(Ordering::Relaxed), 1);
+        assert!(!s.on_off(ctx(MOTION)).unwrap());
     }
 
     #[test]

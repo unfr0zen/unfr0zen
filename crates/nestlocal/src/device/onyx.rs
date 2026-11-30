@@ -74,6 +74,7 @@ pub static DEVICE: Device = Device {
         backplate: "/sys/bus/platform/devices/0.sensor-mcu-gpios/detect#/value",
         usb: "/sys/class/power_supply/imx_usb_charger/online",
     },
+    backplate_uart: Some("/dev/ttymxc2"),
 };
 
 #[cfg(test)]

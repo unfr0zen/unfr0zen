@@ -28,4 +28,5 @@ pub static DEVICE: Device = Device {
     ble: None,
     display: 320,
     power: OMAP_POWER,
+    backplate_uart: Some("/dev/ttyO2"),
 };

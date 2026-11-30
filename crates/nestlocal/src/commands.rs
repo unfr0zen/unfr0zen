@@ -462,6 +462,19 @@ impl Bridge {
                 Ok(None)
             }
 
+            // Not a bucket: a motion report on the backplate UART (motion.rs).
+            // OFF does nothing, for On/Off endpoints.
+            "motion" => {
+                if arg.eq_ignore_ascii_case("OFF") {
+                    return Ok(None);
+                }
+                let Some(motion) = self.motion.get() else {
+                    return Err("not on this unit".into());
+                };
+                motion.report()?;
+                Ok(None)
+            }
+
             "outdoor_humidity" => match float(arg) {
                 Some(v) if (0.0..=100.0).contains(&v) => {
                     self.outdoor.set(None, Some(v));
@@ -593,6 +606,21 @@ mod tests {
             assert!(b.fields("external_temperature", bad).is_err(), "{bad}");
         }
         assert_eq!(sensor.reading(), Some(21.5));
+    }
+
+    #[test]
+    fn motion_is_reported_where_the_unit_has_a_backplate_uart_and_off_does_nothing() {
+        use std::sync::atomic::Ordering;
+        let b = test_bridge();
+        assert_eq!(b.fields("motion", "OFF"), Ok(None));
+        assert!(b.fields("motion", "PRESS").is_err(), "no backplate UART");
+        let (motion, sent) = crate::motion::counting();
+        let _ = b.motion.set(motion);
+        assert_eq!(b.fields("motion", "off"), Ok(None));
+        assert_eq!(sent.load(Ordering::Relaxed), 0);
+        assert_eq!(b.fields("motion", "PRESS"), Ok(None));
+        assert_eq!(b.fields("motion", ""), Ok(None), "within the spacing: taken, and dropped");
+        assert_eq!(sent.load(Ordering::Relaxed), 1);
     }
 
     #[test]

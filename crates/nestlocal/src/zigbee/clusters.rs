@@ -86,6 +86,9 @@ pub const TIME: u16 = 0x000A;
 ///   0x0004  next sunset          UTCTime, as sun.sun's next_setting
 ///   0x0005  external temperature int16, 0.01 °C: the stand-in sensor's
 ///           reading (sensor/), as MQTT's set/external_temperature
+///   0x0006  motion               bool: writing true reports motion seen
+///           elsewhere to nlclient (motion.rs), as MQTT's set/motion; reads
+///           false
 ///   0x1hhf  hourly forecast, hour hh (0-23): f = 0 its time (UTCTime; none
 ///           leaves the hour out), 1 temperature (int16), 2 humidity (uint8)
 ///   0x2ddf  daily forecast, day dd (0-5): as hourly, and f = 3 the low
@@ -104,6 +107,7 @@ const CONDITION: u16 = 0x0002;
 const NEXT_RISING: u16 = 0x0003;
 const NEXT_SETTING: u16 = 0x0004;
 const EXTERNAL_TEMPERATURE: u16 = 0x0005;
+const MOTION: u16 = 0x0006;
 const HOURLY: u16 = 0x1000;
 const DAILY: u16 = 0x2000;
 const HOURLY_SLOTS: u16 = 24;
@@ -116,7 +120,7 @@ const SLOT_LOW: u16 = 3;
 /// The weather cluster's attributes, ascending.
 static WEATHER_ATTRIBUTES: LazyLock<Vec<u16>> = LazyLock::new(|| {
     let mut ids =
-        vec![OUTDOOR_TEMPERATURE, OUTDOOR_HUMIDITY, CONDITION, NEXT_RISING, NEXT_SETTING, EXTERNAL_TEMPERATURE];
+        vec![OUTDOOR_TEMPERATURE, OUTDOOR_HUMIDITY, CONDITION, NEXT_RISING, NEXT_SETTING, EXTERNAL_TEMPERATURE, MOTION];
     ids.extend((0..HOURLY_SLOTS).flat_map(|h| (SLOT_TIME..=SLOT_HUMIDITY).map(move |f| HOURLY | h << 4 | f)));
     ids.extend((0..DAILY_SLOTS).flat_map(|d| (SLOT_TIME..=SLOT_LOW).map(move |f| DAILY | d << 4 | f)));
     ids
@@ -918,6 +922,9 @@ impl Nest {
             let reading = self.bridge.sensor.get().and_then(|sensor| sensor.reading());
             return Some(Value::I16(reading.map_or(NONE, centi)));
         }
+        if attribute == MOTION {
+            return Some(Value::Bool(false));
+        }
         if let Some(value) = self.weather.lock().unwrap().get(&attribute) {
             return Some(value.clone());
         }
@@ -947,6 +954,13 @@ impl Nest {
                 return status::INVALID_VALUE;
             };
             return self.apply("external_temperature", &(f64::from(t) / 100.0).to_string());
+        }
+        if attribute == MOTION {
+            return match value {
+                Value::Bool(true) => self.apply("motion", "ON"),
+                Value::Bool(false) => status::SUCCESS,
+                _ => status::INVALID_VALUE,
+            };
         }
         let mut weather = self.weather.lock().unwrap();
         weather.insert(attribute, value);
@@ -2051,6 +2065,22 @@ mod tests {
         assert_eq!(heating(&n), Some(Value::I16(MIN)));
         assert_eq!(n.command(1, THERMOSTAT, 0x00, &[0x03, 20]), status::INVALID_FIELD.into());
         assert_eq!(heating(&n), Some(Value::I16(MIN)));
+    }
+
+    #[test]
+    fn motion_written_over_zigbee_is_reported_to_nlclient() {
+        use std::sync::atomic::Ordering;
+        let n = nest(fields! {}, fields! {});
+        assert_eq!(n.read(1, WEATHER, MOTION), Some(Value::Bool(false)));
+        assert_ne!(n.write(1, WEATHER, MOTION, Value::Bool(true)), status::SUCCESS, "no backplate UART");
+        let (motion, sent) = crate::motion::counting();
+        let _ = n.bridge.motion.set(motion);
+        assert_eq!(n.write(1, WEATHER, MOTION, Value::Bool(false)), status::SUCCESS);
+        assert_eq!(sent.load(Ordering::Relaxed), 0, "false reports nothing");
+        assert_eq!(n.write(1, WEATHER, MOTION, Value::Bool(true)), status::SUCCESS);
+        assert_eq!(sent.load(Ordering::Relaxed), 1);
+        assert_eq!(n.read(1, WEATHER, MOTION), Some(Value::Bool(false)), "it reads false after");
+        assert_eq!(n.write(1, WEATHER, MOTION, Value::U8(1)), status::INVALID_VALUE);
     }
 
     #[test]
