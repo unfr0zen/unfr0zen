@@ -1230,10 +1230,10 @@ pub fn set_up_owned(
             new: Some(screen_patch.as_ref().unwrap().output_sha.clone()),
         });
     }
-    // Match the write order: files, staged nlclient, undo journal; the root
-    // volume's and scratch's apart.
+    // Match the write order: files, staged nlclient, then WRITTEN_LAST; the
+    // root volume's and scratch's apart.
     let (mut sizes, mut scratch_sizes) = (Vec::new(), Vec::new());
-    for write in writes.iter().filter(|write| write.name != crate::nlclient::JOURNAL) {
+    for write in writes.iter().filter(|write| !WRITTEN_LAST.contains(&write.name.as_str())) {
         let name = &write.name;
         let old = if originals.get(name).is_some_and(Option::is_some) { volume.file_size(name)? } else { 0 };
         if scratch::holds(name) { &mut scratch_sizes } else { &mut sizes }.push((write.len, old));
@@ -1242,7 +1242,7 @@ pub fn set_up_owned(
         let patch = screen_patch.as_ref().unwrap();
         sizes.push((patch.stock_len.max(patch.output_len) as u64, patch.stock_len as u64));
     }
-    for write in writes.iter().filter(|write| write.name == crate::nlclient::JOURNAL) {
+    for write in WRITTEN_LAST.iter().flat_map(|last| writes.iter().filter(move |write| write.name == *last)) {
         let old =
             if originals.get(&write.name).is_some_and(Option::is_some) { volume.file_size(&write.name)? } else { 0 };
         sizes.push((write.len, old));
@@ -1269,7 +1269,7 @@ pub fn set_up_owned(
         volume.make_directory(name, *mode)?;
     }
     log::info!("Writing {} files", writes.len());
-    for write in writes.iter_mut().filter(|write| write.name != crate::nlclient::JOURNAL) {
+    for write in writes.iter_mut().filter(|write| !WRITTEN_LAST.contains(&write.name.as_str())) {
         let Write { name, data, sha, owner, mode, .. } = write;
         check_staging_space(volume, name, data.len() as u64)?;
         volume.write(name, data, owner, *mode)?;
@@ -1293,11 +1293,12 @@ pub fn set_up_owned(
         check_staging_space(volume, crate::nlclient::BINARY, patch.stock_len.max(patch.output_len) as u64)?;
         volume.patch_nlclient(patch)?;
     }
-    // Keep the prior undo journal until the binary replacement succeeds.
-    for write in writes.iter_mut().filter(|write| write.name == crate::nlclient::JOURNAL) {
-        check_staging_space(volume, &write.name, write.len)?;
-        volume.write(&write.name, &write.data, &write.owner, write.mode)?;
-        write.data = Vec::new();
+    for last in WRITTEN_LAST {
+        for write in writes.iter_mut().filter(|write| write.name == last) {
+            check_staging_space(volume, &write.name, write.len)?;
+            volume.write(&write.name, &write.data, &write.owner, write.mode)?;
+            write.data = Vec::new();
+        }
     }
     volume.remount(false)?;
     if patch_screen {
@@ -1334,6 +1335,13 @@ pub fn set_up_owned(
     log::info!("Verified {} changes on flash", changes.len());
     Ok(changes)
 }
+
+/// The files a setup writes after all the others, in this order. The undo
+/// journal waits for nlclient's replacement to succeed, keeping the prior one
+/// until then. The version goes last: a run cut short (a 64 MB unit's
+/// out-of-memory panic, a power cut) still names the version before it, so
+/// the unit is offered the update again instead of claiming one it lacks.
+const WRITTEN_LAST: [&str; 2] = [crate::nlclient::JOURNAL, crate::nlclient::VERSION];
 
 /// A file the setup writes. Its bytes are freed once on flash; its SHA-256
 /// stays for the readback.
@@ -3063,6 +3071,20 @@ esac
     }
 
     #[test]
+    fn the_version_is_written_after_every_other_file() {
+        use crate::nlclient::{BINARY, JOURNAL, VERSION};
+        let build = FakeBuild::new();
+        build.makes(&[&build.stock()[..], b"settings screens"].concat());
+        let mut volume = with_nlclient(build.stock());
+        build.set_up(&mut volume, &options(), false).unwrap();
+        let writes: Vec<&str> = volume.commands.iter().filter_map(|c| c.strip_prefix("write ")).collect();
+        let at = |name: &str| writes.iter().position(|w| w.starts_with(&format!("{name} "))).unwrap();
+        assert!(writes.iter().any(|w| w.split(' ').next().unwrap() > VERSION), "a file sorting after it: {writes:?}");
+        assert_eq!(at(VERSION), writes.len() - 1, "{writes:?}");
+        assert!(at(BINARY) < at(JOURNAL) && at(JOURNAL) < at(VERSION), "{writes:?}");
+    }
+
+    #[test]
     fn block_cloud_moves_the_internet_check_to_cloudflare_and_back() {
         use crate::nlclient::{Patch, BINARY, JOURNAL};
         let (google, cloudflare) = CHECK_URLS;
@@ -3140,7 +3162,8 @@ esac
         volume.failing = None;
         volume.commands.clear();
         let changes = build.set_up(&mut volume, &options(), false).unwrap();
-        assert_eq!(names(&changes), BTreeSet::from([JOURNAL]));
+        // The failed run stopped before the version, which follows the journal.
+        assert_eq!(names(&changes), BTreeSet::from([JOURNAL, crate::nlclient::VERSION]));
         assert_eq!(volume.files[JOURNAL].2, first_journal);
         // The same after an upgrade whose new journal did not reach flash.
         let second = [&build.stock()[..], b"second"].concat();
