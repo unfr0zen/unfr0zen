@@ -86,38 +86,45 @@ for Zigbee. Back or completion stops those notifications and restores normal ina
 
 ## The settings menu
 
-On 5.6-7, Matter takes `proinfoscreen` and Schedule takes `update`, which is
-registered but absent from the stock menu. System Info stays stock. The
-27-name array permits Schedule and up to two optional tiles: Zigbee, Matter
-or Doom. The compact ABI has no compatible theme dial; enabling Doom
-alongside both Zigbee and Matter is refused before writes.
+ZIGBEE, MATTER, THEMES, SCHEDULE MODE and DOOM are screens of their own on
+every build: Legal Info's factory (`legalinfo`) builds UNFR0ZEN's screen
+instead, and with it the others, which it adds to nlclient's screen table
+under names no stock screen has (`custom_screen_name` in `src/custom_flow.h`)
+through nlclient's own table addition, the function beside the screen lookup
+that loads the same table and calls `PL_HashTableAdd` (called at its first
+instruction: frame-pointer builds start it with `mov r12, sp`). No other
+stock screen is replaced, so stock code that opens one by name finds the
+stock screen: the Lock page's Add opens Nest app's. Nest app (`account`),
+Software (`update`), Nest Pro (`proinfoscreen`), Nest Protect (`topaz`) and
+Rush Hour Rewards (`utility`), which need Nest's service, leave the menu;
+Lock (`templock`), System Info and the other stock entries stay. The compact
+ABI (5.6-7) has no compatible theme dial, so THEMES is refused there before
+writes.
 
-Each entry on the modern ABI is a stock screen whose factory builds unfr0zen's screen instead
-(`custom_root` in `src/custom_flow.h`): Nest app (`account`) is ZIGBEE,
-Software (`update`) MATTER, Nest Pro (`proinfoscreen`) THEMES, Lock
-(`templock`) DOOM and Legal Info (`legalinfo`) UNFR0ZEN. Those stock screens
-leave the menu; a unit whose Lock was on before setup no longer has the Lock
-entry. The menu is a static list of screen names between two `temperature`
+The menu is a static list of screen names between two `temperature`
 entries, which nlclient reads in a loop of fixed length. The setup rewrites
-the list from the chosen options and shortens the loop's bound to match
-(`crates/unfr0zen-core/src/nlclient/menu.rs`); the stock entries keep their
-order, and the slots past the bound keep valid names for nlclient's lookup of
-a screen by name. Where more than one loop walks the list (6.0-6 also asks each
-listed screen in turn), the bound shortened is the one of the loop that builds
-the menu, which holds the insertion below; the others walk the whole list.
+the list without the entries it leaves out and shortens the loop's bound to
+match (`crates/unfr0zen-core/src/nlclient/menu.rs`); the stock entries keep
+their order, and the slots past the bound keep valid names for nlclient's
+lookup of a screen by name. Where more than one loop walks the list (6.0-6
+also asks each listed screen in turn), the bound shortened is the one of the
+loop that builds the menu, which holds the insertion below; the others walk
+the whole list.
 
-SCHEDULE MODE uses the unused cloud-setup child registration (`appsetup`). The
-native menu's screen lookup is wrapped at its validated construction-loop call:
-at the first entry listed after the Temperature sentinel and the optional
-sections (Doom, or the first stock entry the unit lists, which varies), the
-wrapper inserts SCHEDULE MODE before returning the original screen. All original list slots and
-both temperature sentinels stay.
+The native menu's screen lookup is wrapped at its validated construction-loop
+call: at the first entry listed after the leading Temperature sentinel (the
+first stock entry the unit shows, which varies), the wrapper inserts the
+entries' own screens before returning the original screen. All original list
+slots and both temperature sentinels stay.
 Modern clients use a non-owning screen-pointer vector, grown through the native
 vector helper: inserting at the end, or on the older libstdc++ of 6.0-6 and the gen E's 6.1-9 appending
 (`_M_emplace_back_aux`, `MENU_GROW_APPENDS`); older clients use fixed name and screen arrays with checked
-capacity and live counter invariants. Unknown insertion, lookup or growth shapes
-are refused before patching. No ELF data relocations or additional writable
-payload segments are needed.
+capacity and live counter invariants: 32 names on 5.9, 27 on 5.6-7. The
+entries left out make room for the rest of the list, SCHEDULE MODE and every
+optional entry, whichever stock entries the unit shows; a menu that would not
+fit is refused before writes. Unknown insertion, lookup, growth or
+table-addition shapes are refused before patching. No ELF data relocations or
+additional writable payload segments are needed.
 
 ## Screen hand-over
 

@@ -1,9 +1,10 @@
 /* unfr0zen's settings screens, linked into the unit's stock nlclient: the
- * Zigbee, Matter, Themes, Doom and UNFR0ZEN entries of the settings menu,
- * one screen each (custom_root) built by one factory. It draws through stock text layout, selection and image APIs, no
- * framebuffer drawing of its own. Native API addresses and object layouts
- * are discovered from the input ELF; they are build-specific and still need
- * validating on a unit.
+ * Zigbee, Matter, Themes, Schedule, Doom and UNFR0ZEN entries of the
+ * settings menu, one screen each (custom_root). UNFR0ZEN's takes Legal
+ * Info's factory, which also builds and adds the others. It draws through
+ * stock text layout, selection and image APIs, no framebuffer drawing of its
+ * own. Native API addresses and object layouts are discovered from the input
+ * ELF; they are build-specific and still need validating on a unit.
  *
  * The payload has no writable data: all state lives in the layer object
  * (struct custom_state, after the stock layer's PRIMARY_SIZE bytes), and
@@ -96,8 +97,10 @@ DECLARE_LAYOUT(MENU_NEXT_REGISTER);
 #define MENU_NEXT_REGISTER LAYOUT(MENU_NEXT_REGISTER)
 DECLARE_LAYOUT(MENU_GROW_APPENDS);
 #define MENU_GROW_APPENDS LAYOUT(MENU_GROW_APPENDS)
+DECLARE_LAYOUT(SECTIONS);
+#define SECTIONS   LAYOUT(SECTIONS)
 /* Room for the copied vtables; the build refuses larger discovered ones. */
-#define VTABLE_MAX        0x400
+#define VTABLE_MAX 0x400
 
 /* --- Fixed layouts ----------------------------------------------------------
  * Each compiled variant uses its audited native ABI. */
@@ -307,6 +310,8 @@ extern void *native_menu_lookup(void *, const char *);
  * older libstdc++'s) appending, the one native bound to both. */
 extern void native_menu_grow(void *, void *, void *);
 extern void native_menu_append(void *, void *);
+/* Adds a screen to the table native_menu_lookup reads, under its name. */
+extern int native_screen_add(void *, void *);
 extern int native_attach(void *, void *);
 extern void native_string_ctor(nl_string *);
 extern void native_string_copy(nl_string *, const char *);
@@ -1772,36 +1777,10 @@ static int screen_event(void *screen, void *event, void *target) {
     return native_screen_event(screen, event, target);
 }
 
-/* Insert a borrowed Schedule screen after the optional integration entries,
- * before Doom or the first stock entry, without changing the stock
- * menu table or its sentinels. The caller's insertion and lookup own no
- * screen references; its native vector helper owns its buffer allocation. */
-__attribute__((used, noinline)) static void custom_menu_insert(u32 *registers) {
-    void *menu = (void *)registers[MENU_OBJECT_REGISTER];
-    /* The entry listed before this lookup's: the legacy name array holds the
-     * current name already; the vector's last screen is the previous one. */
-    int after_lead = 0;
-    if (MENU_NAMES_REGISTER) {
-        u32 n = registers[MENU_NAMES_REGISTER];
-        if (n >= 2)
-            after_lead = custom_menu_lead(((const char **)((u8 *)menu + MENU_NAMES_OFFSET))[n - 2]);
-    } else {
-        u32 begin = WORD(menu, 0x70), end = WORD(menu, 0x74);
-        if (custom_menu_vector_valid(begin, end, WORD(menu, 0x78)) && end > begin) {
-            void *last = *(void **)(end - 4);
-            void *table = (void *)registers[0];
-            after_lead = last == native_menu_lookup(table, "temperature") ||
-                         last == native_menu_lookup(table, "account") || last == native_menu_lookup(table, "update") ||
-                         last == native_menu_lookup(table, "proinfoscreen");
-        }
-    }
-    if (!custom_schedule_insert_before((const char *)registers[1], after_lead))
-        return;
-#ifdef CUSTOM_LEGACY_ABI
-    void *screen = native_menu_lookup((void *)registers[0], "update");
-#else
-    void *screen = native_menu_lookup((void *)registers[0], "appsetup");
-#endif
+/* Insert `name`'s screen before the entry being looked up, if it is in
+ * nlclient's table. */
+static void menu_insert(u32 *registers, void *menu, const char *name) {
+    void *screen = native_menu_lookup((void *)registers[0], name);
     if (!screen)
         return;
     if (MENU_NAMES_REGISTER) {
@@ -1812,21 +1791,46 @@ __attribute__((used, noinline)) static void custom_menu_insert(u32 *registers) {
 #endif
         custom_insert_legacy((const char **)((u8 *)menu + MENU_NAMES_OFFSET),
                              (void **)((u8 *)menu + MENU_SCREENS_OFFSET), &registers[MENU_NAMES_REGISTER],
-                             &registers[MENU_SCREENS_REGISTER], &registers[MENU_NEXT_REGISTER], screen);
-    } else {
-        u32 begin = WORD(menu, 0x70), end = WORD(menu, 0x74), capacity = WORD(menu, 0x78);
-        if (!custom_menu_vector_valid(begin, end, capacity))
-            return;
-        if (end == capacity) {
-            if (MENU_GROW_APPENDS)
-                native_menu_append((u8 *)menu + 0x70, &screen);
-            else
-                native_menu_grow((u8 *)menu + 0x70, (void *)end, &screen);
-        } else {
-            *(void **)end = screen;
-            WORD(menu, 0x74) = end + 4;
-        }
+                             &registers[MENU_SCREENS_REGISTER], &registers[MENU_NEXT_REGISTER], name, screen);
+        return;
     }
+    u32 begin = WORD(menu, 0x70), end = WORD(menu, 0x74), capacity = WORD(menu, 0x78);
+    if (!custom_menu_vector_valid(begin, end, capacity))
+        return;
+    if (end == capacity) {
+        if (MENU_GROW_APPENDS)
+            native_menu_append((u8 *)menu + 0x70, &screen);
+        else
+            native_menu_grow((u8 *)menu + 0x70, (void *)end, &screen);
+    } else {
+        *(void **)end = screen;
+        WORD(menu, 0x74) = end + 4;
+    }
+}
+
+/* Insert the menu's own screens after the leading Temperature entry, before
+ * the first stock entry, without changing the stock menu table or its
+ * sentinels. The caller's insertion and lookup own no screen references;
+ * its native vector helper owns its buffer allocation. */
+__attribute__((used, noinline)) static void custom_menu_insert(u32 *registers) {
+    void *menu = (void *)registers[MENU_OBJECT_REGISTER];
+    /* The entry listed before this lookup's: the legacy name array holds the
+     * current name already; the vector's last screen is the previous one. */
+    int after_temperature = 0;
+    if (MENU_NAMES_REGISTER) {
+        u32 n = registers[MENU_NAMES_REGISTER];
+        if (n >= 2)
+            after_temperature = custom_same(((const char **)((u8 *)menu + MENU_NAMES_OFFSET))[n - 2], "temperature");
+    } else {
+        u32 begin = WORD(menu, 0x70), end = WORD(menu, 0x74);
+        if (custom_menu_vector_valid(begin, end, WORD(menu, 0x78)) && end > begin)
+            after_temperature = *(void **)(end - 4) == native_menu_lookup((void *)registers[0], "temperature");
+    }
+    if (!custom_menu_insert_before((const char *)registers[1], after_temperature))
+        return;
+    for (unsigned int i = 0; i < CUSTOM_SCREENS; i++)
+        if ((SECTIONS | SECTION_SCHEDULE) & custom_screen_section(i))
+            menu_insert(registers, menu, custom_screen_name(i));
 }
 /* Preserve the lookup arguments and caller's live registers. The legacy
  * menu's validated counters are adjusted in the saved register frame. */
@@ -1839,10 +1843,9 @@ __attribute__((naked)) void custom_menu_lookup(void) {
 }
 
 /* --- The factory -------------------------------------------------------- */
-/* Replaces the factories of the stock screens the entries take the names
- * of (custom_root): builds the screen and its layer, their vtables copies of
- * stock ones with our methods in. */
-void *custom_factory(void *globals, void *handler, const char *name) {
+/* Builds an entry's screen (custom_root) and its layer, their vtables
+ * copies of stock ones with our methods in. */
+static void *build_screen(void *globals, void *handler, const char *name) {
     if (attempt_pending())
         return 0;
     attempt_begin();
@@ -1872,13 +1875,7 @@ void *custom_factory(void *globals, void *handler, const char *name) {
     native_layer_ctor(raw);
     struct custom_state *s = state(raw);
     s->screen = screen;
-#ifdef CUSTOM_LEGACY_ABI
-    s->flow.root = custom_same(name, "proinfoscreen") ? CUSTOM_MATTER
-                   : custom_same(name, "update")      ? CUSTOM_SCHEDULE_HOME
-                                                      : custom_root(name);
-#else
     s->flow.root = custom_root(name);
-#endif
     s->flow.hold_minutes = 120;
     s->display = display_width();
     s->gen_e = gen_e_board();
@@ -1929,5 +1926,22 @@ void *custom_factory(void *globals, void *handler, const char *name) {
     PTR(PTR(screen, SCREEN_THIRD_THIS), SCREEN_THIRD_TITLE_SLOT) = title_thunk;
     title(screen);
     attempt_end();
+    return screen;
+}
+/* Builds a screen with no stock registration and adds it to the table
+ * nlclient finds screens in. */
+static void add_screen(void *globals, void *handler, const char *name) {
+    void *screen = build_screen(globals, handler, name);
+    if (screen)
+        native_screen_add(globals, screen);
+}
+/* Replaces Legal Info's factory: builds UNFR0ZEN's screen, and with it the
+ * menu's own screens. */
+void *custom_factory(void *globals, void *handler, const char *name) {
+    void *screen = build_screen(globals, handler, name);
+    if (screen)
+        for (unsigned int i = 0; i < CUSTOM_SCREENS; i++)
+            if ((SECTIONS | SECTION_SCHEDULE) & custom_screen_section(i))
+                add_screen(globals, handler, custom_screen_name(i));
     return screen;
 }

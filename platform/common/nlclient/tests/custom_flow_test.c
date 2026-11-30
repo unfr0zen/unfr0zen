@@ -133,42 +133,41 @@ static void duration_wheel_test(void) {
     assert(f.page == CUSTOM_HOLD_DURATION && !f.hold_fraction);
 }
 static void menu_insertion_test(void) {
-    /* After Themes: before Doom, or before the first stock entry listed. */
-    assert(custom_schedule_insert_before("templock", custom_menu_lead("proinfoscreen")));
-    assert(custom_schedule_insert_before("homeawayassist", custom_menu_lead("proinfoscreen")));
-    assert(custom_schedule_insert_before("slideshow", custom_menu_lead("temperature")));
-    /* Never between the sentinel and the optional sections, nor later. */
-    assert(!custom_schedule_insert_before("proinfoscreen", custom_menu_lead("temperature")));
-    assert(!custom_schedule_insert_before("update", custom_menu_lead("account")));
-    assert(!custom_schedule_insert_before("homeawayassist", custom_menu_lead("templock")));
-    assert(!custom_schedule_insert_before("temperature", custom_menu_lead("reset")));
+    /* Right after the leading Temperature sentinel, before the first stock
+     * entry listed, whichever it is; never later, nor before the trailing
+     * sentinel. */
+    assert(custom_menu_insert_before("slideshow", 1));
+    assert(custom_menu_insert_before("homeawayassist", 1));
+    assert(!custom_menu_insert_before("homeawayassist", 0));
+    assert(!custom_menu_insert_before("temperature", 1));
     int existing, schedule, legal;
     const char *names[32] = {"wifi", "legalinfo"};
     void *screens[36] = {0, 0, &existing};
     unsigned int n = 2, s = 3, next = 4;
-    assert(custom_insert_legacy(names, screens, &n, &s, &next, &schedule));
+    assert(custom_insert_legacy(names, screens, &n, &s, &next, "unfr0zenschedule", &schedule));
     screens[s] = &legal;
     assert(n == 3 && s == 4 && next == 5);
-    assert(custom_same(names[0], "wifi") && custom_same(names[1], "appsetup") && custom_same(names[2], "legalinfo"));
+    assert(custom_same(names[0], "wifi") && custom_same(names[1], "unfr0zenschedule") &&
+           custom_same(names[2], "legalinfo"));
     assert(screens[2] == &existing && screens[3] == &schedule && screens[4] == &legal);
     n = 32;
     s = 33;
     next = 34;
-    assert(!custom_insert_legacy(names, screens, &n, &s, &next, &schedule));
+    assert(!custom_insert_legacy(names, screens, &n, &s, &next, "unfr0zenschedule", &schedule));
     assert(n == 32 && s == 33 && next == 34 && screens[4] == &legal);
     n = 2;
-    assert(!custom_insert_legacy(names, screens, &n, &s, &next, &schedule));
+    assert(!custom_insert_legacy(names, screens, &n, &s, &next, "unfr0zenschedule", &schedule));
     assert(n == 2 && s == 33 && next == 34);
     n = 30;
     s = 31;
     next = 32;
-    assert(!custom_insert_legacy(names, screens, &n, &s, &next, &schedule));
+    assert(!custom_insert_legacy(names, screens, &n, &s, &next, "unfr0zenschedule", &schedule));
     assert(n == 30 && s == 31 && next == 32 && !names[30] && !screens[31]);
     n = 29;
     s = 30;
     next = 31;
     names[28] = "legalinfo";
-    assert(custom_insert_legacy(names, screens, &n, &s, &next, &schedule));
+    assert(custom_insert_legacy(names, screens, &n, &s, &next, "unfr0zenschedule", &schedule));
     assert(n == 30 && s == 31 && next == 32 && custom_same(names[29], "legalinfo"));
     assert(custom_menu_vector_valid(0, 0, 0));
     assert(custom_menu_vector_valid(16, 32, 32));
@@ -184,15 +183,25 @@ int main(void) {
     duration_wheel_test();
     schedule_test();
     matter_refresh_test();
-    /* Each entry's stock screen name opens its page; Legal Info's is UNFR0ZEN's. */
-    assert(custom_root("account") == CUSTOM_ZIGBEE && custom_root("update") == CUSTOM_MATTER);
-    assert(custom_root("proinfoscreen") == CUSTOM_THEMES && custom_root("templock") == CUSTOM_DOOM);
-    assert(custom_root("legalinfo") == CUSTOM_HOME && custom_root("accounts") == CUSTOM_HOME);
+    /* Each entry's screen name opens its page; Legal Info's is UNFR0ZEN's,
+     * and stock screens keep their own. */
+    unsigned int sections = 0;
+    for (unsigned int i = 0; i < CUSTOM_SCREENS; i++) {
+        enum custom_page want = custom_screen_section(i) == SECTION_ZIGBEE   ? CUSTOM_ZIGBEE
+                                : custom_screen_section(i) == SECTION_MATTER ? CUSTOM_MATTER
+                                : custom_screen_section(i) == SECTION_THEMES ? CUSTOM_THEMES
+                                : custom_screen_section(i) == SECTION_DOOM   ? CUSTOM_DOOM
+                                                                             : CUSTOM_SCHEDULE_HOME;
+        assert(custom_root(custom_screen_name(i)) == want && !(sections & custom_screen_section(i)));
+        sections |= custom_screen_section(i);
+    }
+    assert(sections == 31);
+    assert(custom_root("account") == CUSTOM_HOME && custom_root("templock") == CUSTOM_HOME);
+    assert(custom_root("legalinfo") == CUSTOM_HOME && custom_root("appsetup") == CUSTOM_HOME);
     /* UNFR0ZEN: Done leaves; Back has no page to go to. */
     struct custom_flow f = {.page = CUSTOM_HOME, .root = CUSTOM_HOME};
     assert(custom_choose(&f, 0, request, 0) == 2);
     assert(!custom_back(&f));
-    assert(custom_root("appsetup") == CUSTOM_SCHEDULE_HOME);
     last = 99;
     for (int choice = 1; choice < CHOICE_ROWS; choice++)
         assert(custom_choose(&f, choice, request, 0) == CHOOSE_STAY && f.page == CUSTOM_HOME && last == 99);

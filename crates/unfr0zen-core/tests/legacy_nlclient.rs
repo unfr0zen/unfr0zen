@@ -63,26 +63,19 @@ fn compact_discovery_accepts_changed_metadata_and_rejects_a_changed_getter() {
 }
 
 #[test]
-fn legacy_tiles_keep_system_info_and_respect_the_name_array_capacity() {
+fn legacy_tiles_keep_system_info_and_fit_the_name_array() {
     let (Some(stock), Some(object)) = (stock(), object()) else { return };
-    for sections in [
-        vec![],
-        vec![Section::Zigbee, Section::Matter],
-        vec![Section::Zigbee, Section::Doom],
-        vec![Section::Matter, Section::Doom],
-    ] {
+    for sections in [vec![], vec![Section::Zigbee, Section::Matter], Section::LEGACY.to_vec()] {
         let built = builder::build(&stock, &object, &sections).unwrap();
         let names = built.manifest["settings_menu"]["names"].as_array().unwrap();
-        assert!(names.len() < 27, "room for Schedule");
+        // The list, SCHEDULE and every optional entry fit the 27 name slots.
+        assert!(names.len() + 1 + Section::LEGACY.len() <= 27);
         assert_eq!(names.first().unwrap(), "temperature");
         assert_eq!(names.last().unwrap(), "temperature");
         assert!(names.iter().any(|name| name == "systeminfo"));
-        assert!(!names.iter().any(|name| name == "update"));
-        assert!(built.manifest["factories"].get("update").is_some());
-        assert!(built.manifest["factories"].get("systeminfo").is_none());
+        assert!(names.iter().any(|name| name == "templock"));
+        assert!(built.manifest["factories"].get("legalinfo").is_some());
+        assert_eq!(built.manifest["factories"].as_object().unwrap().len(), 1);
     }
-    let error =
-        builder::build(&stock, &object, &[Section::Zigbee, Section::Matter, Section::Doom]).err().unwrap().to_string();
-    assert!(error.contains("name capacity"), "{error}");
     assert!(builder::build(&stock, &object, &[Section::Themes]).is_err());
 }

@@ -19,9 +19,6 @@ enum custom_page {
     CUSTOM_SCHEDULE_HOME,
 };
 
-/* The settings menu's entries, each a stock screen whose factory builds
- * this one, and the page it opens on: the Zigbee, Matter, Themes and Doom
- * pages, and the UNFR0ZEN page (the icon and version) in Legal Info's place. */
 static inline int custom_same(const char *a, const char *b) {
     while (*a && *a == *b) {
         a++;
@@ -29,25 +26,51 @@ static inline int custom_same(const char *a, const char *b) {
     }
     return *a == *b;
 }
-/* The entries SCHEDULE MODE follows: the menu's leading Temperature sentinel
- * and the optional sections' hosts. */
-static inline int custom_menu_lead(const char *name) {
-    return custom_same(name, "temperature") || custom_same(name, "account") || custom_same(name, "update") ||
-           custom_same(name, "proinfoscreen");
+/* The settings menu's own screens go before `name` when the entry listed
+ * just before it is the leading Temperature sentinel (`after_temperature`)
+ * and `name` is not that sentinel: before the first stock entry the unit
+ * lists, which varies. */
+static inline int custom_menu_insert_before(const char *name, int after_temperature) {
+    return after_temperature && !custom_same(name, "temperature");
 }
-/* SCHEDULE MODE goes before `name` when the entry listed just before it is a
- * lead one (`after_lead`) and `name` is not: after the optional sections,
- * before Doom or the first stock entry the unit lists, whichever it is. */
-static inline int custom_schedule_insert_before(const char *name, int after_lead) {
-    return after_lead && !custom_menu_lead(name);
+
+/* The settings menu's own screens, in the menu's order: added to
+ * nlclient's screen table under names no stock screen has, each only with
+ * its feature on (the SECTIONS layout's bits), SCHEDULE MODE always. */
+enum {
+    SECTION_ZIGBEE = 1,
+    SECTION_MATTER = 2,
+    SECTION_THEMES = 4,
+    SECTION_DOOM = 8,
+    SECTION_SCHEDULE = 16,
+};
+#define CUSTOM_SCREENS 5
+/* The `i`th own screen's section bit and name. A function rather than a
+ * table: the payload has no data relocations. */
+static inline unsigned int custom_screen_section(unsigned int i) {
+    return i == 0   ? SECTION_ZIGBEE
+           : i == 1 ? SECTION_MATTER
+           : i == 2 ? SECTION_THEMES
+           : i == 3 ? SECTION_SCHEDULE
+                    : SECTION_DOOM;
 }
+static inline const char *custom_screen_name(unsigned int i) {
+    return i == 0   ? "unfr0zenzigbee"
+           : i == 1 ? "unfr0zenmatter"
+           : i == 2 ? "unfr0zenthemes"
+           : i == 3 ? "unfr0zenschedule"
+                    : "unfr0zendoom";
+}
+
+/* The page an entry opens on, by its screen's name: the UNFR0ZEN page (the
+ * icon and version) in Legal Info's place. */
 static inline enum custom_page custom_root(const char *name) {
-    return custom_same(name, "account")         ? CUSTOM_ZIGBEE
-           : custom_same(name, "update")        ? CUSTOM_MATTER
-           : custom_same(name, "proinfoscreen") ? CUSTOM_THEMES
-           : custom_same(name, "templock")      ? CUSTOM_DOOM
-           : custom_same(name, "appsetup")      ? CUSTOM_SCHEDULE_HOME
-                                                : CUSTOM_HOME;
+    return custom_same(name, "unfr0zenzigbee")     ? CUSTOM_ZIGBEE
+           : custom_same(name, "unfr0zenmatter")   ? CUSTOM_MATTER
+           : custom_same(name, "unfr0zenthemes")   ? CUSTOM_THEMES
+           : custom_same(name, "unfr0zendoom")     ? CUSTOM_DOOM
+           : custom_same(name, "unfr0zenschedule") ? CUSTOM_SCHEDULE_HOME
+                                                   : CUSTOM_HOME;
 }
 
 /* What the screen asks nestlocal for: Matter's pairing, Zigbee's, Doom's
@@ -86,20 +109,17 @@ struct custom_flow {
     int hold_fraction;
 };
 
-/* Insert before the current entry in the legacy menu's bounded arrays.
- * Its original name is present, but its screen pointer is not stored yet.
- * The builder bounds the entire menu to fit its ABI's name slots. */
+/* Insert `name`'s screen before the current entry in the legacy menu's
+ * bounded arrays. Its original name is present, but its screen pointer is
+ * not stored yet. The builder bounds the entire menu to fit its ABI's name
+ * slots. */
 static inline int custom_insert_legacy(const char **names, void **screens, unsigned int *name_count,
-                                       unsigned int *screen_count, unsigned int *next, void *screen) {
+                                       unsigned int *screen_count, unsigned int *next, const char *name, void *screen) {
     unsigned int n = *name_count, s = *screen_count;
     if (!n || n > 29 || s != n + 1 || *next != s + 1)
         return 0;
     names[n] = names[n - 1];
-#ifdef CUSTOM_LEGACY_ABI
-    names[n - 1] = "update";
-#else
-    names[n - 1] = "appsetup";
-#endif
+    names[n - 1] = name;
     screens[s] = screen;
     ++*name_count;
     ++*screen_count;

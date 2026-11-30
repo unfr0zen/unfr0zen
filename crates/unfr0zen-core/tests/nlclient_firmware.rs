@@ -407,28 +407,40 @@ fn natives_of_another_shape_are_refused() {
     let error = nlclient::discovery::discover(&changed).unwrap_err().to_string();
     assert!(error.contains("native_screen_ctor requires"), "{error}");
 }
+const HIDDEN: [&str; 5] = ["account", "update", "proinfoscreen", "topaz", "utility"];
+
 #[test]
-fn without_features_the_settings_menu_and_its_loop_are_four_entries_shorter() {
-    let Some(object) = object() else { return };
+fn every_build_shows_the_same_menu_and_replaces_only_legal_info() {
     for path in samples() {
         let stock = std::fs::read(&path).unwrap();
-        if nlclient::legacy_abi(&stock) {
-            continue;
-        }
-        let all = nlclient::builder::build(&stock, &object, &nlclient::menu::Section::ALL).unwrap();
+        let (object, sections) = if nlclient::legacy_abi(&stock) {
+            (payload("NLCLIENT_LEGACY_OBJECT", "custom-screen-legacy.o"), Section::LEGACY.as_slice())
+        } else {
+            (object(), Section::ALL.as_slice())
+        };
+        let Some(object) = object else { continue };
+        let all = nlclient::builder::build(&stock, &object, sections).unwrap();
         let none = nlclient::builder::build(&stock, &object, &[]).unwrap();
-        let (all, none) = (&all.manifest["settings_menu"], (&none.manifest["settings_menu"], &none.output));
         let names = |menu: &Value| {
             menu["names"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_owned()).collect::<Vec<_>>()
         };
-        let shown = names(none.0);
-        assert_eq!(shown.len() + 4, names(all).len(), "{}", path.display());
-        assert!(!shown.iter().any(|n| ["account", "update", "proinfoscreen", "templock"].contains(&n.as_str())));
+        let shown = names(&none.manifest["settings_menu"]);
+        // The optional entries are inserted at runtime: the list is the same.
+        assert_eq!(shown, names(&all.manifest["settings_menu"]), "{}", path.display());
+        assert!(!shown.iter().any(|n| HIDDEN.contains(&n.as_str())), "{}", path.display());
+        assert!(shown.iter().any(|n| n == "templock"), "{}: Lock stays", path.display());
         assert_eq!(shown[shown.len() - 3..], ["legalinfo", "reset", "temperature"]);
-        let bound = none.0["bound"].as_u64().unwrap() as u32;
+        let bound = none.manifest["settings_menu"]["bound"].as_u64().unwrap() as u32;
         let at = file_offset(&stock, bound);
-        let add = u32::from_le_bytes(none.1[at..at + 4].try_into().unwrap());
-        assert_eq!(add & 0xfff, shown.len() as u32 * 4, "{}", path.display());
+        assert_eq!(w(&none.output, at) & 0xfff, shown.len() as u32 * 4, "{}", path.display());
+        let factories: Vec<_> = all.manifest["factories"].as_object().unwrap().keys().cloned().collect();
+        assert_eq!(factories, ["legalinfo"], "{}", path.display());
+        // The table addition is called at its first instruction: a frame
+        // pointer build's `mov r12, sp`, or the push.
+        let add = all.manifest["settings_menu"]["insertion"]["add"].as_u64().unwrap() as u32;
+        let first = w(&stock, file_offset(&stock, add));
+        assert!(first == 0xe1a0c00d || first >> 16 == 0xe92d, "{}: {first:#x}", path.display());
+        assert_ne!(w(&stock, file_offset(&stock, add - 4)), 0xe1a0c00d, "{}", path.display());
     }
 }
 
@@ -444,21 +456,23 @@ fn schedule_insertion_preserves_every_stock_slot_and_rejects_unknown_menu_abis()
         let menu = &built.manifest["settings_menu"];
         let names = menu["names"].as_array().unwrap();
         let table = file_offset(&stock, menu["address"].as_u64().unwrap() as u32);
+        // The stock list, as long as its loop's stock bound says.
+        let bound = file_offset(&stock, menu["bound"].as_u64().unwrap() as u32);
         let mut original = Vec::new();
-        for i in 0..names.len() {
+        for i in 0..(w(&stock, bound) & 0xfff) as usize / 4 {
             let at = file_offset(&stock, w(&stock, table + i * 4));
             let end = stock[at..].iter().position(|b| *b == 0).unwrap() + at;
             original.push(std::str::from_utf8(&stock[at..end]).unwrap().to_owned());
         }
         let mut arranged: Vec<_> = names.iter().map(|n| n.as_str().unwrap().to_owned()).collect();
+        original.retain(|n| !HIDDEN.contains(&n.as_str()));
         original.sort();
         arranged.sort();
-        assert_eq!(arranged, original, "{}: original slots retained", path.display());
+        assert_eq!(arranged, original, "{}: the stock entries but Nest's service's", path.display());
         assert_eq!(names.first().unwrap(), "temperature");
         assert_eq!(names.last().unwrap(), "temperature");
         assert_eq!(names.iter().filter(|n| *n == "legalinfo").count(), 1);
         assert_eq!(names.iter().filter(|n| *n == "appsetup").count(), 0);
-        assert!(built.manifest["factories"].get("appsetup").is_some());
         let call = menu["insertion"]["call"].as_u64().unwrap() as u32;
         let hook = built.manifest["symbols"]["custom_menu_lookup"].as_u64().unwrap() as u32;
         let at = file_offset(&stock, call);

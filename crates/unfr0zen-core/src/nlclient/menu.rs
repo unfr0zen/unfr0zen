@@ -1,18 +1,18 @@
-//! The settings menu's entries: Zigbee, Matter, Themes and Doom after its
-//! first entry, each only with its feature on, and UNFR0ZEN in Legal Info's
-//! place. Each takes the name of a stock screen whose factory the screen
-//! object replaces (custom_root in platform/common/nlclient/src/custom_flow.h);
-//! those stock screens (Nest app, Software, Nest Pro, Lock) leave the menu.
+//! The settings menu's entries: Zigbee, Matter, Themes, SCHEDULE and Doom
+//! after its first entry, each but SCHEDULE only with its feature on, and
+//! UNFR0ZEN in Legal Info's place. UNFR0ZEN takes Legal Info's factory,
+//! which builds the other entries' screens too and adds them to nlclient's
+//! screen table under names of their own; a validated native insertion
+//! puts them in the menu at runtime. No other stock screen is replaced. The
+//! entries that need Nest's service leave the menu ([`HIDDEN`]).
 //!
 //! The menu is a static list of screen names, between two "temperature"
 //! entries, that nlclient reads in a loop of fixed length: the list is
 //! rewritten in place and the loop's bound, an `add Rend, Rbase, #4*count`
 //! after the list's address is loaded, shortened to match. The slots past the
 //! bound keep valid names, since nlclient's lookup of a screen by name walks
-//! the whole list. SCHEDULE uses the unused cloud-setup child registration;
-//! a validated native insertion adds it before Doom or the first stock
-//! entry at runtime, retaining every stock slot and both sentinels without
-//! relocating the pointer table.
+//! the whole list. The runtime insertion retains every stock slot and both
+//! sentinels without relocating the pointer table.
 use super::{
     arm::Arm,
     discovery,
@@ -20,29 +20,14 @@ use super::{
 };
 use crate::{device, Result};
 
-/// The stock screens the entries take the place of, in the order of
-/// [`Section`], then UNFR0ZEN's.
-pub const HOSTS: [&str; 5] = ["account", "update", "proinfoscreen", "templock", "legalinfo"];
-const LEGACY_HOSTS: [&str; 4] = ["account", "proinfoscreen", "templock", "legalinfo"];
+/// The stock entries the menu leaves out, those of them a build lists:
+/// Nest app, Software, Nest Pro, Nest Protect and Rush Hour Rewards, which
+/// need Nest's service. They leave room in the fixed name arrays of older
+/// builds for every entry.
+const HIDDEN: [&str; 5] = ["account", "update", "proinfoscreen", "topaz", "utility"];
 
-pub(super) fn hosts(source: &[u8]) -> &'static [&'static str] {
-    if super::legacy_abi(source) {
-        &LEGACY_HOSTS
-    } else {
-        &HOSTS
-    }
-}
-
-/// The unused cloud-setup child supplies SCHEDULE's distinct registration.
-pub const SCHEDULE_HOST: &str = "appsetup";
-
-pub(super) fn schedule_host(source: &[u8]) -> &'static str {
-    if super::legacy_abi(source) {
-        "update"
-    } else {
-        SCHEDULE_HOST
-    }
-}
+/// The stock factory the screen object replaces: Legal Info's, UNFR0ZEN's.
+pub(super) const HOST: &str = "legalinfo";
 
 /// A native menu insertion site. Modern clients use a non-owning pointer
 /// vector; older ones use bounded inline name and screen arrays.
@@ -55,6 +40,10 @@ pub(super) struct Insertion {
     pub names_register: u32,
     pub screens_register: u32,
     pub next_register: u32,
+    /// The function that adds a screen to the table `lookup` reads.
+    pub add: u32,
+    /// The optional entries shown: [`Section::bit`]s.
+    pub sections: u32,
     /// Whether `grow` appends (an older libstdc++'s `_M_emplace_back_aux`,
     /// taking the value's address) rather than inserting at a position.
     pub appends: bool,
@@ -70,13 +59,17 @@ pub(super) fn insertion(elf: &Elf, sections: &[Section]) -> Result<Insertion> {
     if found.len() != 1 {
         return device(format!("settings menu insertion: expected one safe shape, found {}", found.len()));
     }
-    let found = found.pop().unwrap();
-    let arranged = arranged_with_abi(&names, sections, super::legacy_abi(elf.data))?;
-    if super::legacy_abi(elf.data) && arranged.len() + 1 > 27 {
-        return device("5.6-7 settings name capacity: choose at most two of Zigbee, Matter and Doom");
+    let mut found = found.pop().unwrap();
+    let legacy = super::legacy_abi(elf.data);
+    if legacy && sections.contains(&Section::Themes) {
+        return device("5.6-7 has no reviewed theme preload");
     }
-    if found.grow == 0 && arranged.len() > 32 {
-        return device("settings menu insertion exceeds legacy name capacity");
+    found.sections = sections.iter().fold(0, |bits, s| bits | s.bit());
+    // The fixed arrays' names: the list, SCHEDULE and the optional entries.
+    let capacity = if legacy { 27 } else { 32 };
+    let shown = arranged(&names)?.len() + 1 + found.sections.count_ones() as usize;
+    if found.grow == 0 && shown > capacity {
+        return device(format!("settings menu of {shown} entries exceeds its {capacity} name slots"));
     }
     if !(4..12).contains(&found.object_register) {
         return device("settings menu object is not in a preserved register");
@@ -96,6 +89,7 @@ pub(super) fn insertion(elf: &Elf, sections: &[Section]) -> Result<Insertion> {
     {
         return device("settings menu lookup does not return a borrowed screen");
     }
+    found.add = screen_add(&arm, &imports, &lookup[..first])?;
     if found.grow != 0 {
         let grow = arm.code(found.grow, None)?;
         let calls = arm.calls(found.grow)?;
@@ -118,6 +112,47 @@ pub(super) fn insertion(elf: &Elf, sections: &[Section]) -> Result<Insertion> {
         }
     }
     Ok(found)
+}
+
+/// The function that adds a screen to the table the lookup reads: the one
+/// short function that loads that table from its first argument, as the
+/// lookup does, and passes it to PL_HashTableAdd.
+fn screen_add(arm: &Arm, imports: &std::collections::BTreeMap<String, u32>, lookup: &[super::arm::Ins]) -> Result<u32> {
+    let table = lookup
+        .iter()
+        .find(|i| i.word & 0xffff_f000 == 0xe590_0000)
+        .map(|i| i.word & 0xfff)
+        .ok_or_else(|| crate::Error::Device("menu lookup does not read its table from the globals".into()))?;
+    let add = *imports
+        .get("PL_HashTableAdd")
+        .ok_or_else(|| crate::Error::Device("nlclient does not import PL_HashTableAdd".into()))?;
+    let mut found = std::collections::BTreeSet::new();
+    for section in arm.elf.sections.iter().filter(|s| s.kind == 1 && s.flags & 4 != 0) {
+        let words: Vec<u32> =
+            arm.elf.contents(section).as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+        for (i, &w) in words.iter().enumerate() {
+            let address = section.address + i as u32 * 4;
+            // bl PL_HashTableAdd
+            if w >> 24 != 0xeb || address.wrapping_add(8).wrapping_add(((w << 8) as i32 >> 6) as u32) != add {
+                continue;
+            }
+            // Back to the function's push, a few instructions before.
+            let Some(push) = (i.saturating_sub(10)..i).rev().find(|&j| words[j] >> 16 == 0xe92d) else {
+                continue;
+            };
+            // ldr Rt, [r0, #table], Rt not r0
+            if words[push..i].iter().any(|w| w & 0xffff_0fff == 0xe590_0000 | table && (w >> 12) & 15 != 0) {
+                // A frame-pointer build's function starts at the `mov r12, sp`
+                // its push saves.
+                let start = if push > 0 && words[push - 1] == 0xe1a0_c00d { push - 1 } else { push };
+                found.insert(section.address + start as u32 * 4);
+            }
+        }
+    }
+    if found.len() != 1 {
+        return device(format!("screen table addition: expected one function, found {}", found.len()));
+    }
+    Ok(found.pop_first().unwrap())
 }
 
 /// The native insertion sites in the code at `at`: the menu's loop calls
@@ -161,6 +196,8 @@ fn sites(arm: &Arm, at: u32) -> Result<Vec<Insertion>> {
                 names_register: 0,
                 screens_register: 0,
                 next_register: 0,
+                add: 0,
+                sections: 0,
                 appends: false,
             });
         } else if after.len() >= 12
@@ -201,6 +238,8 @@ fn sites(arm: &Arm, at: u32) -> Result<Vec<Insertion>> {
                 names_register: 0,
                 screens_register: 0,
                 next_register: 0,
+                add: 0,
+                sections: 0,
                 appends: true,
             });
         } else {
@@ -238,6 +277,8 @@ fn sites(arm: &Arm, at: u32) -> Result<Vec<Insertion>> {
                         names_register: names,
                         screens_register: screens,
                         next_register: next,
+                        add: 0,
+                        sections: 0,
                         appends: false,
                     });
                 }
@@ -277,51 +318,41 @@ impl Section {
     /// Every section, in the menu's order.
     pub const ALL: [Section; 4] = [Section::Zigbee, Section::Matter, Section::Themes, Section::Doom];
 
-    /// The 5.6-7 ABI has no reviewed theme preload and holds two optional tiles.
-    pub const LEGACY: [Section; 2] = [Section::Zigbee, Section::Matter];
+    /// The 5.6-7 ABI has no reviewed theme preload.
+    pub const LEGACY: [Section; 3] = [Section::Zigbee, Section::Matter, Section::Doom];
 
-    fn host(self) -> &'static str {
-        HOSTS[self as usize]
+    /// Its bit in the screen object's SECTIONS (custom_flow.h).
+    fn bit(self) -> u32 {
+        1 << self as u32
     }
 }
 
 /// The menu's names as nlclient reads them: the stock list without the
-/// screens the entries replace, the sections in order after its first
-/// entry, and Legal Info's name (UNFR0ZEN) where it was.
-pub fn arranged(stock: &[String], sections: &[Section]) -> Result<Vec<String>> {
-    arranged_with_abi(stock, sections, false)
-}
-
-fn arranged_with_abi(stock: &[String], sections: &[Section], legacy: bool) -> Result<Vec<String>> {
-    if legacy && sections.contains(&Section::Themes) {
-        return device("5.6-7 has no reviewed theme preload");
-    }
-    let hosts: &[&str] = if legacy { &LEGACY_HOSTS } else { &HOSTS };
+/// entries it leaves out ([`HIDDEN`]), Legal Info's name (UNFR0ZEN) where it
+/// was. The entries' own screens are inserted at runtime.
+pub fn arranged(stock: &[String]) -> Result<Vec<String>> {
     if stock.first().map(String::as_str) != Some("temperature")
         || stock.last().map(String::as_str) != Some("temperature")
     {
         return device("settings menu does not run between temperature entries");
     }
-    for &host in hosts {
-        if stock.iter().filter(|n| *n == host).count() != 1 {
-            return device(format!("settings menu does not hold {host} once"));
+    if stock.iter().filter(|n| *n == HOST).count() != 1 {
+        return device(format!("settings menu does not hold {HOST} once"));
+    }
+    for name in HIDDEN {
+        if stock.iter().filter(|n| *n == name).count() > 1 {
+            return device(format!("settings menu holds {name} more than once"));
         }
     }
-    let mut names: Vec<String> =
-        stock.iter().filter(|n| !hosts[..hosts.len() - 1].contains(&n.as_str())).cloned().collect();
-    for (at, section) in Section::ALL.iter().filter(|s| sections.contains(s)).enumerate() {
-        let name = if legacy && *section == Section::Matter { "proinfoscreen" } else { section.host() };
-        names.insert(1 + at, name.to_string());
-    }
-    Ok(names)
+    Ok(stock.iter().filter(|n| !HIDDEN.contains(&n.as_str())).cloned().collect())
 }
 
-/// Rewrites `output`'s settings menu, read from `source`, to show
-/// `sections`: the list's address, its loop bound's and the names it shows.
-pub fn arrange(source: &[u8], output: &mut [u8], sections: &[Section]) -> Result<serde_json::Value> {
+/// Rewrites `output`'s settings menu, read from `source`: the list's
+/// address, its loop bound's and the names it shows.
+pub fn arrange(source: &[u8], output: &mut [u8]) -> Result<serde_json::Value> {
     let elf = Elf::parse(source)?;
     let (address, stock) = discovery::settings(&elf)?;
-    let names = arranged_with_abi(&stock, sections, super::legacy_abi(source))?;
+    let names = arranged(&stock)?;
     let at = elf.offset(address)?;
     let words: Vec<u32> = (0..stock.len()).map(|i| word(source, at + i * 4)).collect::<Result<_>>()?;
     let (bound, _) = menu_loop(&elf, &Arm::new(&elf)?, address, stock.len())?;
@@ -398,44 +429,36 @@ mod tests {
     }
 
     #[test]
-    fn the_sections_follow_the_first_entry_and_unfr0zen_takes_legal_infos_place() {
+    fn the_menu_leaves_out_the_nest_service_entries() {
         let stock = names(&[
             "temperature",
             "schedule",
             "account",
             "wifi",
             "templock",
+            "topaz",
             "proinfoscreen",
             "update",
+            "utility",
             "systeminfo",
             "legalinfo",
             "reset",
             "temperature",
         ]);
         assert_eq!(
-            arranged(&stock, &[Section::Doom, Section::Zigbee]).unwrap(),
-            names(&[
-                "temperature",
-                "account",
-                "templock",
-                "schedule",
-                "wifi",
-                "systeminfo",
-                "legalinfo",
-                "reset",
-                "temperature"
-            ])
-        );
-        assert_eq!(
-            arranged(&stock, &[]).unwrap(),
-            names(&["temperature", "schedule", "wifi", "systeminfo", "legalinfo", "reset", "temperature"])
-        );
-        assert_eq!(
-            arranged(&stock, &[Section::Matter, Section::Themes, Section::Doom, Section::Zigbee]).unwrap()[1..5],
-            names(&["account", "update", "proinfoscreen", "templock"])
+            arranged(&stock).unwrap(),
+            names(&["temperature", "schedule", "wifi", "templock", "systeminfo", "legalinfo", "reset", "temperature"])
         );
         let mut missing = stock.clone();
-        missing.retain(|n| n != "templock");
-        assert!(arranged(&missing, &[]).is_err());
+        missing.retain(|n| n != "update");
+        assert_eq!(arranged(&missing).unwrap(), arranged(&stock).unwrap());
+        missing.retain(|n| n != "legalinfo");
+        assert!(arranged(&missing).is_err());
+    }
+
+    #[test]
+    fn section_bits_match_the_screen_objects() {
+        let bits: Vec<_> = Section::ALL.iter().map(|s| s.bit()).collect();
+        assert_eq!(bits, [1, 2, 4, 8]);
     }
 }

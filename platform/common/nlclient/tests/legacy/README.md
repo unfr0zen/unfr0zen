@@ -19,7 +19,7 @@ All writes stay in memory. If the extractor omits permissions,
 `NLCLIENT_LEGACY_MODES` names a JSON map of relative file names to the original
 UBIFS inode modes, as integer permission bits.
 
-The 27-slot name array permits Schedule and up to two optional settings
-tiles: Zigbee, Matter, or Doom. Themes have no reviewed preload for this
-firmware. Matter uses Nest Pro's registration; Schedule uses the Software
-registration, absent from the stock menu. System Info stays stock.
+The 27-slot name array holds the menu with Schedule, Zigbee, Matter and Doom,
+as nlclient's own screens added to its table, once Nest app, Nest Pro, Nest
+Protect and Rush Hour Rewards leave it. Themes have no reviewed preload for
+this firmware. Lock and System Info stay stock.
