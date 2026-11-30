@@ -841,7 +841,9 @@ impl ClusterHandler for Thermostat {
     }
 
     fn system_mode(&self, _ctx: impl ReadContext) -> Result<SystemModeEnum, Error> {
-        Ok(match self.nest.view().mode() {
+        let view = self.nest.view();
+        Ok(match view.mode() {
+            "heat" if view.device_flag("emer_heat_enable") => SystemModeEnum::EmergencyHeat,
             "heat" => SystemModeEnum::Heat,
             "cool" => SystemModeEnum::Cool,
             "heat_cool" => SystemModeEnum::Auto,
@@ -937,6 +939,9 @@ impl ClusterHandler for Thermostat {
     fn set_system_mode(&self, _ctx: impl WriteContext, value: SystemModeEnum) -> Result<(), Error> {
         // Only the modes the equipment has.
         let mode = match value {
+            SystemModeEnum::EmergencyHeat if self.nest.view().device_flag("has_emer_heat") => {
+                return self.set("emer_heat_enable", "ON");
+            }
             SystemModeEnum::Off => "off",
             SystemModeEnum::Heat if self.equipment.heats() => "heat",
             SystemModeEnum::Cool if self.equipment.cools() => "cool",
@@ -1379,6 +1384,19 @@ mod tests {
         assert_eq!(t.occupied_cooling_setpoint(ctx(1)).unwrap(), 2400);
         assert_eq!(t.unoccupied_heating_setpoint(ctx(1)).unwrap(), MIN);
         assert_eq!(t.unoccupied_cooling_setpoint(ctx(1)).unwrap(), MAX);
+    }
+
+    #[test]
+    fn emergency_heat_is_a_system_mode_with_its_wire() {
+        let t = thermostat(fields! {"has_emer_heat" => true}, fields! {"target_temperature_type" => "cool"});
+        t.set_system_mode(ctx(1), SystemModeEnum::EmergencyHeat).unwrap();
+        assert_eq!(field(&t.nest, "shared", "target_temperature_type"), json!("heat"));
+        // nlclient takes heat, then emergency heat follows.
+        t.nest.bridge.store.merge("shared.S", &fields! {"target_change_pending" => false}, 0, 0, true);
+        crate::bridge::tests::eventually(|| t.system_mode(ctx(1)).unwrap() == SystemModeEnum::EmergencyHeat);
+        t.set_system_mode(ctx(1), SystemModeEnum::Heat).unwrap();
+        assert_eq!(t.system_mode(ctx(1)).unwrap(), SystemModeEnum::Heat);
+        assert_eq!(field(&t.nest, "device", "emer_heat_enable"), json!(false));
     }
 
     #[test]

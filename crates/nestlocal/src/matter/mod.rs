@@ -90,8 +90,8 @@ use crate::json::{number, sprint, truthy, Fields};
 use crate::logf;
 
 use extras::{
-    Backplate, Battery, Display, ExternalTemperature, Fan, FanSchedule, FanTimer, HoldDuration, HotWaterBoost,
-    Humidity, Labels, Screen, Switch, Switches, TemperatureSource,
+    Backplate, Battery, Display, ExternalTemperature, Fan, FanSchedule, FanTimer, HeatPump, HeatPumpSettings,
+    HoldDuration, HotWaterBoost, Humidity, Labels, Screen, Switch, Switches, TemperatureSource,
 };
 use thermostat::{Equipment, Thermostat};
 
@@ -343,13 +343,22 @@ struct Shape {
     hot_water: bool,
     switches: Vec<Switch>,
     themes: bool,
+    heat_pump: HeatPump,
 }
 
 impl Shape {
     /// The endpoints it builds.
     fn endpoints(&self, thread: bool, external: bool) -> Vec<u16> {
-        let all =
-            endpoints_for(self.has_fan, self.equipment, self.hot_water, &self.switches, self.themes, thread, external);
+        let all = endpoints_for(
+            self.has_fan,
+            self.equipment,
+            self.hot_water,
+            &self.switches,
+            self.themes,
+            self.heat_pump,
+            thread,
+            external,
+        );
         all.iter().map(|e| e.id).collect()
     }
 
@@ -370,6 +379,7 @@ impl Shape {
             hot_water: view.device_flag("has_hot_water_control"),
             switches: extras::switches(nest),
             themes: nest.bridge.themes().is_some(),
+            heat_pump: HeatPump::of(nest),
         }
     }
 }
@@ -503,6 +513,7 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
         shape.hot_water,
         &shape.switches,
         shape.themes,
+        shape.heat_pump,
         settings.thread,
         external,
     );
@@ -807,29 +818,33 @@ const THERMOSTAT_ENDPOINT: Endpoint<'static> = thermostat_endpoint!(Equipment::B
 /// its switches).
 #[cfg(test)]
 fn node(has_fan: bool, switches: &[Switch]) -> Node<'static> {
-    node_for_network(has_fan, Equipment::Both, false, switches, false, false, false)
+    node_for_network(has_fan, Equipment::Both, false, switches, false, HeatPump::default(), false, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn node_for_network(
     has_fan: bool,
     equipment: Equipment,
     hot_water: bool,
     switches: &[Switch],
     themes: bool,
+    heat_pump: HeatPump,
     thread: bool,
     external: bool,
 ) -> Node<'static> {
-    let endpoints = endpoints_for(has_fan, equipment, hot_water, switches, themes, thread, external);
+    let endpoints = endpoints_for(has_fan, equipment, hot_water, switches, themes, heat_pump, thread, external);
     Node { endpoints: Box::leak(endpoints.into_boxed_slice()) }
 }
 
 /// The node's endpoints, ascending.
+#[allow(clippy::too_many_arguments)]
 fn endpoints_for(
     has_fan: bool,
     equipment: Equipment,
     hot_water: bool,
     switches: &[Switch],
     themes: bool,
+    heat_pump: HeatPump,
     thread: bool,
     external: bool,
 ) -> Vec<Endpoint<'static>> {
@@ -926,6 +941,13 @@ fn endpoints_for(
             clusters!(desc::DescHandler::CLUSTER, Screen::CLUSTER, Labels::CLUSTER),
         ));
     }
+    for id in heat_pump.endpoints() {
+        endpoints.push(Endpoint::new(
+            id,
+            devices!(DEV_TYPE_MODE_SELECT),
+            clusters!(desc::DescHandler::CLUSTER, HeatPumpSettings::CLUSTER, Labels::CLUSTER),
+        ));
+    }
     endpoints.sort_by_key(|e| e.id);
     endpoints
 }
@@ -975,6 +997,9 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag>(
         (extras::SCREEN_TIMEOUT, "Screen timeout"),
         (extras::SCREEN_BRIGHTNESS, "Screen brightness"),
         (extras::THEME, "Home screen theme"),
+        (extras::HEAT_PUMP_BALANCE, "Heat Pump Balance"),
+        (extras::AUX_LOCKOUT, "Aux heat lockout"),
+        (extras::COMPRESSOR_LOCKOUT, "Compressor lockout"),
     ];
     names.extend(switches.iter().map(|s| (s.endpoint, s.name)));
     (
@@ -1104,6 +1129,16 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag>(
                         && c == Screen::CLUSTER.id
                 },
                 Async(mode_select::HandlerAdaptor(Screen {
+                    dataver: Dataver::new_rand(&mut rand),
+                    nest: nest.clone(),
+                })),
+            )
+            .chain(
+                |e, c| {
+                    matches!(e, extras::HEAT_PUMP_BALANCE | extras::AUX_LOCKOUT | extras::COMPRESSOR_LOCKOUT)
+                        && c == HeatPumpSettings::CLUSTER.id
+                },
+                Async(mode_select::HandlerAdaptor(HeatPumpSettings {
                     dataver: Dataver::new_rand(&mut rand),
                     nest: nest.clone(),
                 })),

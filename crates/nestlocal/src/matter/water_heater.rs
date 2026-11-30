@@ -915,6 +915,7 @@ mod tests {
                 hot_water,
                 &switches,
                 false,
+                crate::matter::extras::HeatPump::default(),
                 false,
                 true,
             )

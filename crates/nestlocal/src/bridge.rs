@@ -36,7 +36,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, Notify};
 
 use crate::clock;
-use crate::commands::{ECO_HIGH, ECO_LOW};
+use crate::commands::{AUX_LOCKOUT, COMPRESSOR_LOCKOUT, ECO_HIGH, ECO_LOW, HEAT_PUMP_BALANCE};
 use crate::fields;
 use crate::json::{num, number, sprint, truthy, Fields};
 use crate::liveness::Liveness;
@@ -52,7 +52,7 @@ use crate::weather::Outdoor;
 const RENAME_WAIT: Duration = Duration::from_secs(2);
 
 pub struct Bridge {
-    me: Weak<Bridge>,
+    pub(crate) me: Weak<Bridge>,
     pub serial: String,
     pub base: String,
     discovery: String,
@@ -947,6 +947,58 @@ impl Bridge {
                 "temperature",
             );
         }
+        // A heat pump's outdoor lockouts and Heat Pump Balance, as its
+        // Equipment settings and Nest Sense offer them.
+        if truthy(dev.get("has_heat_pump")) {
+            sw(&mut add, "heat_pump_comp_threshold_enabled", "Compressor lockout", "mdi:heat-pump-outline");
+            number_entity(
+                &mut add,
+                "heat_pump_comp_threshold",
+                "Compressor lockout temperature",
+                COMPRESSOR_LOCKOUT.0,
+                COMPRESSOR_LOCKOUT.1,
+                step,
+                "°C",
+                "temperature",
+            );
+            if truthy(dev.get("has_aux_heat")) {
+                sw(&mut add, "heat_pump_aux_threshold_enabled", "Aux heat lockout", "mdi:radiator-disabled");
+                number_entity(
+                    &mut add,
+                    "heat_pump_aux_threshold",
+                    "Aux heat lockout temperature",
+                    AUX_LOCKOUT.0,
+                    AUX_LOCKOUT.1,
+                    step,
+                    "°C",
+                    "temperature",
+                );
+                add(
+                    "select",
+                    "heatpump_savings",
+                    "Heat Pump Balance",
+                    fields! {
+                        "value_template" => tmpl("heatpump_savings"),
+                        "command_topic" => format!("{set}heatpump_savings"),
+                        "options" => HEAT_PUMP_BALANCE.to_vec(),
+                        "entity_category" => "config",
+                        "icon" => "mdi:scale-balance",
+                    },
+                );
+            }
+        }
+        if truthy(dev.get("has_emer_heat")) {
+            add(
+                "switch",
+                "emer_heat_enable",
+                "Emergency heat mode",
+                fields! {
+                    "value_template" => on_off("emer_heat_enable"),
+                    "command_topic" => format!("{set}emer_heat_enable"),
+                    "icon" => "mdi:fire-alert",
+                },
+            );
+        }
         if truthy(dev.get("has_humidifier")) || truthy(dev.get("has_dehumidifier")) {
             number_entity(&mut add, "target_humidity", "Target humidity", 10.0, 60.0, 5.0, "%", "");
             sw(&mut add, "target_humidity_enabled", "Humidity control", "mdi:water-percent");
@@ -1284,11 +1336,13 @@ pub fn shown(v: Option<&Value>) -> Value {
     num((c * 100.0).round() / 100.0)
 }
 
-/// An eco temperature as `shown`, within the range its number entity offers.
-/// Home Assistant refuses a state outside that range, and the unit's limits
-/// in Fahrenheit (40, 70 and 90 °F) fall just outside its Celsius bounds; the
-/// bound itself still shows the same whole degree on the unit's screen.
-fn shown_eco(v: Option<&Value>, (low, high): (f64, f64)) -> Value {
+/// A temperature as `shown`, within the range its number entity offers.
+/// Home Assistant refuses a state outside that range, and the unit's eco
+/// limits in Fahrenheit (40, 70 and 90 °F) fall just outside its Celsius
+/// bounds; the bound itself still shows the same whole degree on the unit's
+/// screen. A heat pump's lockout keeps its temperature while turned off,
+/// which can be any.
+fn shown_within(v: Option<&Value>, (low, high): (f64, f64)) -> Value {
     let t = shown(v);
     number(Some(&t)).map_or(t, |c| num(c.clamp(low, high)))
 }
@@ -1404,8 +1458,11 @@ pub fn state(dev: &Fields, sh: &Fields) -> Fields {
     }
     let battery = number(dev.get("battery_level")).map(crate::power::percent);
     s.insert("battery".into(), battery.map_or(Value::Null, Value::from));
-    s.insert("away_temperature_low".into(), shown_eco(dev.get("away_temperature_low"), ECO_LOW));
-    s.insert("away_temperature_high".into(), shown_eco(dev.get("away_temperature_high"), ECO_HIGH));
+    s.insert("away_temperature_low".into(), shown_within(dev.get("away_temperature_low"), ECO_LOW));
+    s.insert("away_temperature_high".into(), shown_within(dev.get("away_temperature_high"), ECO_HIGH));
+    s.insert("heat_pump_aux_threshold".into(), shown_within(dev.get("heat_pump_aux_threshold"), AUX_LOCKOUT));
+    s.insert("heat_pump_comp_threshold".into(), shown_within(dev.get("heat_pump_comp_threshold"), COMPRESSOR_LOCKOUT));
+    s.insert("heatpump_savings".into(), dev.get("heatpump_savings").cloned().unwrap_or(Value::Null));
     for k in [
         "leaf",
         "hot_water_active",
@@ -1425,6 +1482,10 @@ pub fn state(dev: &Fields, sh: &Fields) -> Fields {
         "filter_reminder_enabled",
         "hot_water_boiling_state",
         "heatpump_ready",
+        "heatpump_setback_active",
+        "heat_pump_aux_threshold_enabled",
+        "heat_pump_comp_threshold_enabled",
+        "emer_heat_enable",
     ] {
         s.insert(k.into(), truthy(dev.get(k)).into());
     }
@@ -1450,6 +1511,15 @@ pub mod tests {
     /// The names of a unit never named: nothing saved, nothing given.
     fn defaults() -> Naming {
         Naming::load("/nonexistent/nestlocal-ha.json", "S", None, None)
+    }
+
+    /// Waits up to 5 s for `done`, which a thread of the bridge's brings about.
+    pub fn eventually(done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "not done in 5 s");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     pub fn test_bridge() -> Arc<Bridge> {
@@ -1618,6 +1688,31 @@ pub mod tests {
         }
         let s = state(&obj(json!({"temperature_scale": "F"})), &obj(json!({})));
         assert_eq!(s["away_temperature_low"], Value::Null);
+    }
+
+    #[test]
+    fn heat_pump_state_stays_within_its_number_entities() {
+        // As the unit's Equipment screen wrote them: 37 °F and 32 °F.
+        let s = state(
+            &obj(json!({"heat_pump_aux_threshold": 2.77779, "heat_pump_aux_threshold_enabled": true,
+                "heat_pump_comp_threshold": 0, "heat_pump_comp_threshold_enabled": true,
+                "heatpump_savings": "max-savings", "emer_heat_enable": true})),
+            &obj(json!({})),
+        );
+        for (k, want) in [
+            ("heat_pump_aux_threshold", num(2.78)),
+            ("heat_pump_comp_threshold", num(0.0)),
+            ("heat_pump_aux_threshold_enabled", json!(true)),
+            ("heatpump_savings", json!("max-savings")),
+            ("emer_heat_enable", json!(true)),
+        ] {
+            assert_eq!(s[k], want, "{k}");
+        }
+        // A raw write past the screen's range reads as the nearest bound.
+        let s = state(&obj(json!({"heat_pump_aux_threshold": -40, "heat_pump_comp_threshold": 7})), &obj(json!({})));
+        assert_eq!((&s["heat_pump_aux_threshold"], &s["heat_pump_comp_threshold"]), (&num(-17.5), &num(0.0)));
+        let s = state(&Fields::new(), &Fields::new());
+        assert_eq!((&s["heatpump_savings"], &s["emer_heat_enable"]), (&Value::Null, &json!(false)));
     }
 
     #[test]
@@ -1792,7 +1887,10 @@ pub mod tests {
                     "has_alt_heat": true, "has_x2_alt_heat": true, "has_emer_heat": true, "has_x2_cool": true,
                     "has_x3_cool": true, "fan_timer_duration": 900, "filter_runtime_sec": 7200,
                     "fan_mode": "duty-cycle", "fan_duty_cycle": 1800, "fan_duty_start_time": 0,
-                    "fan_duty_end_time": 82800, "temperature_scale": "C"})),
+                    "fan_duty_end_time": 82800, "temperature_scale": "C", "has_heat_pump": true,
+                    "heat_pump_aux_threshold": 4.5, "heat_pump_aux_threshold_enabled": true,
+                    "heat_pump_comp_threshold": -31.5, "heat_pump_comp_threshold_enabled": false,
+                    "heatpump_savings": "balanced", "emer_heat_enable": false})),
             obj(json!({"can_heat": true, "can_cool": true, "target_temperature_type": "range"})),
         )
     }
@@ -1852,6 +1950,9 @@ pub mod tests {
                         "clear_schedule" | "wake_screen" | "motion" => "PRESS",
                         n if n.ends_with("_enabled") => "ON",
                         "away_temperature_high" => "28",
+                        "heat_pump_aux_threshold" => "5",
+                        "heat_pump_comp_threshold" => "-10",
+                        "heatpump_savings" => "max-savings",
                         n if n.starts_with("target") || n.starts_with("away_temperature_") => "20",
                         _ => "ON",
                     };
@@ -1978,7 +2079,7 @@ pub mod tests {
             .filter(|(topic, _)| topic.starts_with("homeassistant/number/"))
             .map(|(_, c)| serde_json::from_str(c).unwrap())
             .collect();
-        assert_eq!(numbers.len(), 7);
+        assert_eq!(numbers.len(), 9);
         for c in numbers {
             let name = c["command_topic"].as_str().unwrap().strip_prefix("nestlocal/S/set/").unwrap();
             let (min, max) = (c["min"].as_f64().unwrap(), c["max"].as_f64().unwrap());

@@ -55,6 +55,14 @@
 //   43  screen brightness auto  Binary Output
 //   44  hot water boost length  Analog Output, minutes (with hot water control): 30, 60 or 120 while a boost runs,
 //                               0 without; writing 1-120 boosts that long, 0 ends it
+//   48  aux heat lockout temp   Analog Output, °C, -17.5-32 (with a heat pump and aux heat); writing it turns
+//                               Heat Pump Balance off
+//   49  compressor lockout temp Analog Output, °C, -31.5-0 (with a heat pump)
+//   50  Heat Pump Balance       Analog Output, 0 off, 1 max comfort, 2 balanced, 3 max savings (with a heat pump
+//                               and aux heat)
+//   51  aux heat lockout        Binary Output (with a heat pump and aux heat)
+//   52  compressor lockout      Binary Output (with a heat pump)
+//   53  emergency heat mode     Binary Output (emergency heat wired); systemMode emergency_heating too
 //
 // The Thermostat cluster's running state also sets heat stage 2 (0x0008) and
 // cool stage 2 (0x0010) beside heat or cool.
@@ -83,7 +91,9 @@
 //
 // Home Assistant gets the entities unfr0zen's MQTT relay announces, under
 // the same names: the climate has one target in heat or cool and the range
-// in heat_cool (ZCL's auto), eco its one preset.
+// in heat_cool (ZCL's auto), eco its one preset. Emergency heating shows
+// there as heat, as Home Assistant has no such mode: the emergency heat mode
+// switch turns it on.
 //
 // The unit asks the coordinator for the time (Time cluster), which
 // Zigbee2MQTT answers by itself. The weather it used to get from Google is
@@ -149,7 +159,14 @@ const SWITCHES = {
   fan_schedule: 29,
   screen_always_on: 41,
   screen_brightness_auto: 43,
+  aux_heat_lockout: 51,
+  compressor_lockout: 52,
+  emergency_heat_mode: 53,
 };
+// A heat pump's outdoor lockouts, °C, and Heat Pump Balance.
+const LOCKOUTS = { aux_heat_lockout_temperature: 48, compressor_lockout_temperature: 49 };
+const HEAT_PUMP_BALANCE = 50;
+const BALANCE_LEVELS = ["off", "max_comfort", "balanced", "max_savings"];
 // Label, icon, description.
 const SWITCH_LABELS = {
   auto_schedule: ["Auto-Schedule", "mdi:school", "The thermostat learns the schedule"],
@@ -171,6 +188,21 @@ const SWITCH_LABELS = {
     "Screen brightness auto",
     "mdi:brightness-auto",
     "The screen's brightness follows the room's light; off goes back to screen_brightness",
+  ],
+  aux_heat_lockout: [
+    "Aux heat lockout",
+    "mdi:radiator-disabled",
+    "Aux heat runs only below the aux heat lockout temperature; off: at any outdoor temperature. Turns Heat Pump Balance off",
+  ],
+  compressor_lockout: [
+    "Compressor lockout",
+    "mdi:heat-pump-outline",
+    "The compressor heats only above the compressor lockout temperature; off: at any outdoor temperature",
+  ],
+  emergency_heat_mode: [
+    "Emergency heat mode",
+    "mdi:fire-alert",
+    "Heats with the emergency heat alone; any other system mode ends it",
   ],
 };
 const STATES = {
@@ -346,7 +378,7 @@ function readDays(entity, days) {
 
 // The thermostat reports systemMode before it switches weekly schedules.
 async function readModeSchedule(endpoint, systemMode) {
-  const mode = { 1: "range", 3: "cool", 4: "heat" }[systemMode];
+  const mode = { 1: "range", 3: "cool", 4: "heat", 5: "heat" }[systemMode];
   const previous = scheduleReads.get(endpoint);
   if (previous?.mode === mode && mode) {
     return;
@@ -528,6 +560,23 @@ const nest = {
       }
     },
   },
+  heat_pump: {
+    cluster: "genAnalogOutput",
+    type: ["attributeReport", "readResponse"],
+    convert: (model, msg) => {
+      const value = msg.data.presentValue;
+      if (value === undefined) {
+        return;
+      }
+      if (msg.endpoint.ID === HEAT_PUMP_BALANCE) {
+        return { heat_pump_balance: BALANCE_LEVELS[Math.round(value)] };
+      }
+      const name = byEndpoint(LOCKOUTS, msg.endpoint.ID);
+      if (name) {
+        return { [name]: Math.round(value * 100) / 100 };
+      }
+    },
+  },
   inputs: {
     cluster: "genAnalogInput",
     type: ["attributeReport", "readResponse"],
@@ -686,6 +735,24 @@ const set = {
       await meta.device.getEndpoint(OUTPUTS[key]).read("genAnalogOutput", ["presentValue"]);
     },
   },
+  heat_pump: {
+    key: [...Object.keys(LOCKOUTS), "heat_pump_balance"],
+    convertSet: async (entity, key, value, meta) => {
+      const balance = key === "heat_pump_balance";
+      const presentValue = balance ? BALANCE_LEVELS.indexOf(value) : Number(value);
+      if (balance ? presentValue < 0 : !Number.isFinite(presentValue)) {
+        throw new Error(`${key}: expected ${balance ? BALANCE_LEVELS.join(", ") : "a temperature, °C"}`);
+      }
+      await meta.device
+        .getEndpoint(balance ? HEAT_PUMP_BALANCE : LOCKOUTS[key])
+        .write("genAnalogOutput", { presentValue });
+      return { state: { [key]: balance ? value : presentValue } };
+    },
+    convertGet: async (entity, key, meta) => {
+      const id = key === "heat_pump_balance" ? HEAT_PUMP_BALANCE : LOCKOUTS[key];
+      await meta.device.getEndpoint(id).read("genAnalogOutput", ["presentValue"]);
+    },
+  },
   clear_schedule: {
     key: ["clear_schedule"],
     convertSet: async (entity) => {
@@ -720,7 +787,7 @@ const set = {
       // The thermostat reports its mode before it switches schedules, and a
       // range's mask passes on a heat or cool schedule: an edit of the week
       // read for another mode waits for the mode's own.
-      const running = { heat: "heat", cool: "cool", auto: "range" }[meta.state?.system_mode];
+      const running = { heat: "heat", emergency_heating: "heat", cool: "cool", auto: "range" }[meta.state?.system_mode];
       if (mode && running && running !== mode) {
         await readDays(entity, 0x7f).catch((error) => logger.debug(`Weekly schedule read: ${error}`, "zhc:nest"));
         throw new Error(
@@ -985,6 +1052,7 @@ const definition = {
     nest.running,
     nest.backplate,
     nest.outputs,
+    nest.heat_pump,
     nest.inputs,
     nest.states,
     nest.switches,
@@ -1006,6 +1074,7 @@ const definition = {
     set.hold,
     set.hold_until,
     set.outputs,
+    set.heat_pump,
     set.clear_schedule,
     set.heating_times,
     set.weekly_schedule,
@@ -1029,6 +1098,7 @@ const definition = {
       ...(canHeat ? ["heat"] : []),
       ...(canCool ? ["cool"] : []),
       ...(canHeat && canCool ? ["auto"] : []),
+      ...(has(device, SWITCHES.emergency_heat_mode) ? ["emergency_heating"] : []),
     ];
     const climate = e
       .climate()
@@ -1302,6 +1372,45 @@ const definition = {
           .withDescription("Whole minutes remaining; set 1-120 to start a boost, or 0 to stop it"),
       );
     }
+    for (const [name, id] of Object.entries(LOCKOUTS)) {
+      if (has(device, id)) {
+        const [label, low, high, description] = name.startsWith("aux")
+          ? [
+              "Aux heat lockout temperature",
+              -17.5,
+              32,
+              "With the aux heat lockout on, aux heat runs only below this outdoor temperature; setting it turns Heat Pump Balance off",
+            ]
+          : [
+              "Compressor lockout temperature",
+              -31.5,
+              0,
+              "With the compressor lockout on, the compressor heats only above this outdoor temperature",
+            ];
+        result.push(
+          e
+            .numeric(name, ea.ALL)
+            .withLabel(label)
+            .withUnit("°C")
+            .withValueMin(low)
+            .withValueMax(high)
+            .withValueStep(0.5)
+            .withCategory("config")
+            .withHomeAssistant({ icon: "mdi:thermometer-chevron-down" })
+            .withDescription(description),
+        );
+      }
+    }
+    if (has(device, HEAT_PUMP_BALANCE)) {
+      result.push(
+        e
+          .enum("heat_pump_balance", ea.ALL, BALANCE_LEVELS)
+          .withLabel("Heat Pump Balance")
+          .withCategory("config")
+          .withHomeAssistant({ icon: "mdi:scale-balance" })
+          .withDescription("Nest Sense Heat Pump Balance: on, the thermostat sets the aux heat lockout itself"),
+      );
+    }
     for (const [name, id] of Object.entries(SWITCHES)) {
       if (has(device, id)) {
         const [label, icon, description] = SWITCH_LABELS[name];
@@ -1327,13 +1436,16 @@ const definition = {
         return;
       }
       const range = payload.modes.includes("auto");
-      payload.modes = payload.modes.map((mode) => (mode === "auto" ? "heat_cool" : mode));
-      payload.mode_state_template = "{{ 'heat_cool' if value_json.system_mode == 'auto' else value_json.system_mode }}";
+      payload.modes = payload.modes
+        .filter((mode) => mode !== "emergency_heating")
+        .map((mode) => (mode === "auto" ? "heat_cool" : mode));
+      payload.mode_state_template =
+        "{{ {'auto': 'heat_cool', 'emergency_heating': 'heat'}.get(value_json.system_mode, value_json.system_mode) }}";
       payload.mode_command_template = "{{ 'auto' if value == 'heat_cool' else value }}";
       payload.temperature_command_topic = payload.temperature_low_command_topic;
       payload.temperature_state_topic = payload.temperature_low_state_topic;
       payload.temperature_state_template =
-        "{{ value_json.occupied_heating_setpoint if value_json.system_mode in ['heat', 'cool'] else None }}";
+        "{{ value_json.occupied_heating_setpoint if value_json.system_mode in ['heat', 'emergency_heating', 'cool'] else None }}";
       if (range) {
         payload.temperature_low_state_template =
           "{{ value_json.occupied_heating_setpoint if value_json.system_mode == 'auto' else None }}";
@@ -1433,7 +1545,9 @@ const definition = {
       if (
         name.startsWith("hot_water") ||
         name.startsWith("screen_") ||
-        ["filter_reminder", "fan_schedule"].includes(name)
+        ["filter_reminder", "fan_schedule", "aux_heat_lockout", "compressor_lockout", "emergency_heat_mode"].includes(
+          name,
+        )
       ) {
         await read(id, "genBinaryOutput");
       } else {
@@ -1441,6 +1555,9 @@ const definition = {
       }
     }
     await read(HOT_WATER_BOOST, "genAnalogOutput");
+    for (const id of [...Object.values(LOCKOUTS), HEAT_PUMP_BALANCE]) {
+      await read(id, "genAnalogOutput");
+    }
     for (const id of Object.values(INPUTS)) {
       await read(id, "genAnalogInput");
     }
