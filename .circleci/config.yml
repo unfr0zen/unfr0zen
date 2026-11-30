@@ -105,9 +105,7 @@ jobs:
             - passed-app-macos-v2-{{ checksum ".work/keys/app-macos" }}
       - run:
           name: The configs to merge
-          environment:
-            FORK: << parameters.fork >>
-          command: python3 utils/ci/configs.py setup /tmp/pipeline-parameters.json /tmp/filtered-config-list
+          command: FORK=<< parameters.fork >> python3 utils/ci/configs.py setup /tmp/pipeline-parameters.json /tmp/filtered-config-list
       - path-filtering/generate-config:
           config-list-path: /tmp/filtered-config-list
           generated-config-path: /tmp/generated-config.yml
