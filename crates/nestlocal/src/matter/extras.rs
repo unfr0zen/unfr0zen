@@ -47,6 +47,13 @@ pub const SCREEN_BRIGHTNESS: u16 = 49;
 pub const THEME: u16 = 50;
 /// Motion seen elsewhere, where the unit has a backplate UART for it.
 pub const MOTION: u16 = 51;
+/// A heat pump's settings: Heat Pump Balance, the aux heat lockout (with
+/// aux heat) and the compressor lockout, as choices; emergency heat mode,
+/// wired, a switch.
+pub const HEAT_PUMP_BALANCE: u16 = 52;
+pub const AUX_LOCKOUT: u16 = 53;
+pub const COMPRESSOR_LOCKOUT: u16 = 54;
+pub const EMERGENCY_HEAT: u16 = 55;
 
 /// The screen timeout's choices, seconds: presets of MQTT's number.
 const SCREEN_SECONDS: [i64; 8] = [10, 15, 30, 45, 60, 120, 300, 600];
@@ -110,6 +117,9 @@ pub fn switches(nest: &Nest) -> Vec<Switch> {
     // Reads off: turning it on reports motion to the unit (motion.rs).
     if nest.bridge.motion.get().is_some() {
         switches.push(Switch { endpoint: MOTION, key: "motion", name: "Motion" });
+    }
+    if view.device_flag("has_emer_heat") {
+        switches.push(Switch { endpoint: EMERGENCY_HEAT, key: "emer_heat_enable", name: "Emergency heat mode" });
     }
     switches
 }
@@ -1021,6 +1031,159 @@ impl mode_select::ClusterHandler for Screen {
     }
 }
 
+/// Which of a heat pump's settings the unit has: the compressor lockout with
+/// a heat pump, Heat Pump Balance and the aux heat lockout with aux heat too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeatPump {
+    pub compressor: bool,
+    pub aux: bool,
+}
+
+impl HeatPump {
+    pub fn of(nest: &Nest) -> Self {
+        let view = nest.view();
+        let compressor = view.device_flag("has_heat_pump");
+        HeatPump { compressor, aux: compressor && view.device_flag("has_aux_heat") }
+    }
+
+    /// Its endpoints, ascending.
+    pub fn endpoints(self) -> Vec<u16> {
+        let mut out = Vec::new();
+        if self.aux {
+            out.extend([HEAT_PUMP_BALANCE, AUX_LOCKOUT]);
+        }
+        if self.compressor {
+            out.push(COMPRESSOR_LOCKOUT);
+        }
+        out
+    }
+}
+
+/// A lockout's choices, whole °C: none first, then its range.
+const AUX_LOCKOUT_DEGREES: std::ops::RangeInclusive<i16> = -17..=32;
+const COMPRESSOR_LOCKOUT_DEGREES: std::ops::RangeInclusive<i16> = -31..=0;
+const BALANCE_LABELS: [&str; 4] = ["Off", "Max comfort", "Balanced", "Max savings"];
+
+/// Heat Pump Balance and the two outdoor lockouts as choices. A lockout's
+/// first choice turns it off (the unit's Equipment screen's "always"); the
+/// others set its temperature and turn it on. The unit's own temperature
+/// reads as the nearest choice.
+pub struct HeatPumpSettings {
+    pub dataver: Dataver,
+    pub nest: Arc<Nest>,
+}
+
+/// One of them: its name, its choices' labels, and the one current.
+struct HeatPumpSetting {
+    name: &'static str,
+    labels: Vec<String>,
+    current: usize,
+}
+
+impl HeatPumpSettings {
+    fn lockout(endpoint: u16) -> Option<(&'static str, std::ops::RangeInclusive<i16>)> {
+        match endpoint {
+            AUX_LOCKOUT => Some(("heat_pump_aux_threshold", AUX_LOCKOUT_DEGREES)),
+            COMPRESSOR_LOCKOUT => Some(("heat_pump_comp_threshold", COMPRESSOR_LOCKOUT_DEGREES)),
+            _ => None,
+        }
+    }
+
+    fn setting(&self, endpoint: u16) -> Result<HeatPumpSetting, Error> {
+        let view = self.nest.view();
+        if endpoint == HEAT_PUMP_BALANCE {
+            let level = view.state_str("heatpump_savings");
+            let current = crate::commands::HEAT_PUMP_BALANCE.iter().position(|l| *l == level).unwrap_or(0);
+            let labels = BALANCE_LABELS.iter().map(|l| l.to_string()).collect();
+            return Ok(HeatPumpSetting { name: "Heat Pump Balance", labels, current });
+        }
+        let (key, degrees) = Self::lockout(endpoint).ok_or(ErrorCode::NotFound)?;
+        let name = if endpoint == AUX_LOCKOUT { "Aux heat lockout" } else { "Compressor lockout" };
+        let mut labels = vec!["No lockout".to_string()];
+        labels.extend(degrees.clone().map(|c| format!("{c} °C")));
+        let current = if view.state_flag(&format!("{key}_enabled")) {
+            let celsius = view.shown_centi(key).map_or(0.0, |c| f64::from(c) / 100.0);
+            let nearest = (celsius.round() as i16).clamp(*degrees.start(), *degrees.end());
+            usize::try_from(nearest - degrees.start()).unwrap_or(0) + 1
+        } else {
+            0
+        };
+        Ok(HeatPumpSetting { name, labels, current })
+    }
+
+    fn set(&self, endpoint: u16, mode: u8) -> Result<(), Error> {
+        let mode = usize::from(mode);
+        if endpoint == HEAT_PUMP_BALANCE {
+            let level = crate::commands::HEAT_PUMP_BALANCE.get(mode).ok_or(ErrorCode::ConstraintError)?;
+            return self.nest.apply("heatpump_savings", level).map_err(failed);
+        }
+        let (key, degrees) = Self::lockout(endpoint).ok_or(ErrorCode::NotFound)?;
+        let enabled = format!("{key}_enabled");
+        if mode == 0 {
+            return self.nest.apply(&enabled, "OFF").map_err(failed);
+        }
+        let celsius = degrees.clone().nth(mode - 1).ok_or(ErrorCode::ConstraintError)?;
+        self.nest.apply(key, &celsius.to_string()).map_err(failed)?;
+        self.nest.apply(&enabled, "ON").map_err(failed)
+    }
+}
+
+impl mode_select::ClusterHandler for HeatPumpSettings {
+    const CLUSTER: Cluster<'static> =
+        mode_select::FULL_CLUSTER.with_attrs(with!(required)).with_cmds(with!(mode_select::CommandId::ChangeToMode));
+
+    dataver!();
+
+    fn description<P: TLVBuilderParent>(&self, ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
+        builder.set(self.setting(ctx.attr().endpoint_id)?.name)
+    }
+
+    fn standard_namespace(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
+        Ok(Nullable::none())
+    }
+
+    fn supported_modes<P: TLVBuilderParent>(
+        &self,
+        ctx: impl ReadContext,
+        builder: ArrayAttributeRead<
+            mode_select::ModeOptionStructArrayBuilder<P>,
+            mode_select::ModeOptionStructBuilder<P>,
+        >,
+    ) -> Result<P, Error> {
+        let labels = self.setting(ctx.attr().endpoint_id)?.labels;
+        macro_rules! option {
+            ($b:expr, $mode:expr, $label:expr) => {
+                $b.label($label)?.mode($mode as u8)?.semantic_tags()?.end()?.end()
+            };
+        }
+        match builder {
+            ArrayAttributeRead::ReadAll(mut array) => {
+                for (mode, label) in labels.iter().enumerate() {
+                    array = option!(array.push()?, mode, label)?;
+                }
+                array.end()
+            }
+            ArrayAttributeRead::ReadOne(i, item) => match labels.get(usize::from(i)) {
+                Some(label) => option!(item, i, label),
+                None => Err(ErrorCode::ConstraintError.into()),
+            },
+            ArrayAttributeRead::ReadNone(array) => array.end(),
+        }
+    }
+
+    fn current_mode(&self, ctx: impl ReadContext) -> Result<u8, Error> {
+        Ok(self.setting(ctx.attr().endpoint_id)?.current as u8)
+    }
+
+    fn handle_change_to_mode(
+        &self,
+        ctx: impl InvokeContext,
+        request: mode_select::ChangeToModeRequest<'_>,
+    ) -> Result<(), Error> {
+        self.set(ctx.cmd().endpoint_id, request.new_mode()?)
+    }
+}
+
 /// The unit's on/off settings, a switch each.
 pub struct Switches {
     pub dataver: Dataver,
@@ -1155,6 +1318,47 @@ mod tests {
         assert_eq!(field(&unit, "device", crate::brightness::PERCENT), Value::from(30));
         assert_eq!(screen.setting(SCREEN_BRIGHTNESS).unwrap().current, 3);
         assert_eq!(code(screen.set(THEME, 0)), ErrorCode::NotFound, "no themes without -themes");
+    }
+
+    #[test]
+    fn heat_pump_lockouts_and_balance_are_choices() {
+        let dev = fields! {"has_heat_pump" => true, "has_aux_heat" => true, "has_emer_heat" => true,
+        "heat_pump_aux_threshold" => 2.77779, "heat_pump_aux_threshold_enabled" => true,
+        "heat_pump_comp_threshold" => -31.5, "heat_pump_comp_threshold_enabled" => false,
+        "heatpump_savings" => "balanced"};
+        let unit = nest(dev, fields! {"can_heat" => true});
+        assert_eq!(HeatPump::of(&unit).endpoints(), [HEAT_PUMP_BALANCE, AUX_LOCKOUT, COMPRESSOR_LOCKOUT]);
+        assert_eq!(switches(&unit).last().map(|s| (s.endpoint, s.key)), Some((EMERGENCY_HEAT, "emer_heat_enable")));
+        let hp = HeatPumpSettings { dataver: Dataver::new(0), nest: unit.clone() };
+
+        let balance = hp.setting(HEAT_PUMP_BALANCE).unwrap();
+        assert_eq!((balance.labels.len(), balance.current), (4, 2));
+        let aux = hp.setting(AUX_LOCKOUT).unwrap();
+        assert_eq!((aux.labels[0].as_str(), aux.labels[1].as_str(), aux.labels.len()), ("No lockout", "-17 °C", 51));
+        assert_eq!(aux.labels[aux.current], "3 °C", "the unit's 37 °F, nearest");
+        let compressor = hp.setting(COMPRESSOR_LOCKOUT).unwrap();
+        assert_eq!((compressor.labels[1].as_str(), compressor.labels.len(), compressor.current), ("-31 °C", 33, 0));
+
+        // A temperature turns its lockout on, and Balance off with the aux one.
+        hp.set(AUX_LOCKOUT, 22).unwrap();
+        assert_eq!(field(&unit, "device", "heat_pump_aux_threshold").as_f64(), Some(4.0));
+        assert_eq!(field(&unit, "device", "heatpump_savings"), Value::from("off"));
+        hp.set(COMPRESSOR_LOCKOUT, 32).unwrap();
+        assert_eq!(field(&unit, "device", "heat_pump_comp_threshold").as_f64(), Some(0.0));
+        assert_eq!(field(&unit, "device", "heat_pump_comp_threshold_enabled"), Value::from(true));
+        assert_eq!(hp.setting(COMPRESSOR_LOCKOUT).unwrap().current, 32);
+        hp.set(AUX_LOCKOUT, 0).unwrap();
+        assert_eq!(field(&unit, "device", "heat_pump_aux_threshold_enabled"), Value::from(false));
+        assert_eq!(hp.setting(AUX_LOCKOUT).unwrap().current, 0);
+        hp.set(HEAT_PUMP_BALANCE, 3).unwrap();
+        assert_eq!(field(&unit, "device", "heatpump_savings"), Value::from("max-savings"));
+        assert_eq!(code(hp.set(COMPRESSOR_LOCKOUT, 33)), ErrorCode::ConstraintError);
+        assert_eq!(code(hp.set(HEAT_PUMP_BALANCE, 4)), ErrorCode::ConstraintError);
+
+        // A heat pump without aux heat has the compressor's lockout alone.
+        let unit = nest(fields! {"has_heat_pump" => true}, fields! {"can_heat" => true});
+        assert_eq!(HeatPump::of(&unit).endpoints(), [COMPRESSOR_LOCKOUT]);
+        assert_eq!(HeatPump::of(&nest(fields! {}, fields! {})).endpoints(), Vec::<u16>::new());
     }
 
     #[test]
