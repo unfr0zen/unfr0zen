@@ -989,6 +989,7 @@ mod tests {
             ("night-rain", "heat", true, false, 2.0, weather("pouring", 5.0)),
             ("dawn", "heat", false, false, 7.4, weather("sunny", 2.0)),
             ("no-weather", "heat", false, false, 12.0, serde_json::json!({})),
+            ("locked", "heat", false, false, 12.0, weather("sunny", 14.0)),
         ];
         for name in names.split(',') {
             let theme = Theme::load(&themes.join(name)).unwrap();
@@ -999,7 +1000,8 @@ mod tests {
             for (scale, &(label, mode, heating, cooling, hour, ref weather)) in
                 ["C", "F"].into_iter().flat_map(|u| scenes.iter().map(move |s| (u, s)))
             {
-                let data = serde_json::json!({"dev": {"temperature_scale": scale, "current_humidity": 41},
+                let data = serde_json::json!({"dev": {"temperature_scale": scale, "current_humidity": 41,
+                        "temperature_lock": label == "locked"},
                     "shared": {"target_temperature_type": mode, "target_temperature": 21.5, "target_temperature_low": 19.5,
                         "target_temperature_high": 24.0, "current_temperature": 20.0, "hvac_heater_state": heating,
                         "hvac_ac_state": cooling, "can_heat": true, "can_cool": true},

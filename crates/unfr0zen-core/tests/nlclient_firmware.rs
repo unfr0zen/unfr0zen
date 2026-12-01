@@ -525,3 +525,30 @@ fn file_offset(elf: &[u8], address: u32) -> usize {
         .map(|h| (address - word(h + 8) + word(h + 4)) as usize)
         .unwrap()
 }
+
+#[test]
+fn every_build_offers_to_lock_without_nests_service() {
+    for path in samples() {
+        let stock = std::fs::read(&path).unwrap();
+        let (object, sections) = if nlclient::legacy_abi(&stock) {
+            (payload("NLCLIENT_LEGACY_OBJECT", "custom-screen-legacy.o"), Section::LEGACY.as_slice())
+        } else {
+            (object(), Section::ALL.as_slice())
+        };
+        let Some(object) = object else { continue };
+        let built = nlclient::builder::build(&stock, &object, sections).unwrap();
+        let gate = built.manifest["lock_gate"].as_array().unwrap();
+        // Two refusals or more, each a `mov r0|r1, #page` now setting the
+        // lock question's page.
+        assert!(gate.len() >= 2, "{}", path.display());
+        for exit in gate {
+            let (address, word) = (exit[0].as_u64().unwrap() as u32, exit[1].as_u64().unwrap() as u32);
+            let at = file_offset(&stock, address);
+            let old = w(&stock, at);
+            assert_eq!(old & 0xffff_ef00, 0xe3a0_0000, "{}: {old:#x}", path.display());
+            assert_eq!(word & 0xffff_ff00, old & 0xffff_ff00, "{}", path.display());
+            assert_ne!(word, old, "{}", path.display());
+            assert_eq!(w(&built.output, at), word);
+        }
+    }
+}

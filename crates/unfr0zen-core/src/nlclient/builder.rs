@@ -97,6 +97,12 @@ pub fn build(source: &[u8], object: &[u8], sections: &[super::menu::Section]) ->
     let at = elf.offset(insertion.call)?;
     output[at..at + 4].copy_from_slice(&(0xeb000000 | ((delta >> 2) as u32 & 0xffffff)).to_le_bytes());
     settings_menu["insertion"] = serde_json::json!(&insertion);
+    // The Lock page offers to lock without Nest's service.
+    let lock_gate = super::lock::exits(&elf)?;
+    for &(address, word) in &lock_gate {
+        let at = elf.offset(address)?;
+        output[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
     settings_menu["bindings"] = serde_json::json!(&menu_bindings);
     for bucket in ["device", "shared", "schedule"] {
         let slot = elf.offset(discovery.anchors[&format!("{bucket}_commit_slot")])?;
@@ -149,7 +155,8 @@ pub fn build(source: &[u8], object: &[u8], sections: &[super::menu::Section]) ->
         "payload_address":address,"payload_offset":offset,"payload_size":linked.bytes.len(),"entry":linked.entry,
         "symbols":linked.symbols,"native_api":discovery.native_api,"discovery":discovery,
         "image":"/nestlabs/share/images/G_unfr0zen_192px.png","runtime_directory":"/var/run/unfr0zen","wheel_trace":false,
-        "handover":handover,"dial":discovery.dial,"swap_call":discovery.anchors.get("swap_call_slot"),"settings_menu":settings_menu
+        "handover":handover,"dial":discovery.dial,"swap_call":discovery.anchors.get("swap_call_slot"),"settings_menu":settings_menu,
+        "lock_gate":lock_gate
     });
     let journal = Patch::journal(source, &output)?;
     if !Patch::parse(&journal)?.reproduces(source, &output) {

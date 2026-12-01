@@ -259,3 +259,66 @@ test("Home Assistant's climate shows emergency heating as heat and never offers 
   assert.match(payload.mode_state_template, /'emergency_heating': 'heat'/);
   assert.match(payload.temperature_state_template, /'emergency_heating'/);
 });
+
+test("the temperature lock writes its keypad lockout, range and PIN and reads them back", async () => {
+  const written = [];
+  const meta = {
+    device: {
+      getEndpoint: (id) => ({
+        write: async (cluster, values, options) => written.push([id, cluster, { ...values }, options]),
+      }),
+    },
+  };
+  assert.equal(
+    (await writer("temperature_lock").convertSet(null, "temperature_lock", "on", meta)).state.temperature_lock,
+    "ON",
+  );
+  await writer("temperature_lock").convertSet(null, "temperature_lock", "OFF", meta);
+  await assert.rejects(writer("temperature_lock").convertSet(null, "temperature_lock", "locked", meta));
+  const range = writer("temperature_lock_low");
+  assert.equal((await range.convertSet(null, "temperature_lock_low", "19.5", meta)).state.temperature_lock_low, 19.5);
+  await range.convertSet(null, "temperature_lock_high", 23, meta);
+  await assert.rejects(range.convertSet(null, "temperature_lock_high", "warm", meta));
+  // Both bounds in one message, the high first past the unit's; the unit's half degrees.
+  const both = {
+    message: { temperature_lock_low: 25.2, temperature_lock_high: 27 },
+    state: { temperature_lock_high: 23 },
+  };
+  assert.deepEqual(
+    JSON.parse(
+      JSON.stringify((await range.convertSet(null, "temperature_lock_low", 25.2, { ...meta, ...both })).state),
+    ),
+    { temperature_lock_low: 25, temperature_lock_high: 27 },
+  );
+  const pin = writer("temperature_lock_pin");
+  // The PIN is never kept in the state.
+  assert.equal(await pin.convertSet(null, "temperature_lock_pin", "0421", meta), undefined);
+  await assert.rejects(pin.convertSet(null, "temperature_lock_pin", "421", meta));
+  await assert.rejects(pin.convertSet(null, "temperature_lock_pin", "04a1", meta));
+  // Through JSON: the PIN's value object comes from the converter's own context.
+  assert.deepEqual(JSON.parse(JSON.stringify(written)), [
+    [1, "hvacUserInterfaceCfg", { keypadLockout: 1 }, null],
+    [1, "hvacUserInterfaceCfg", { keypadLockout: 0 }, null],
+    [54, "genAnalogOutput", { presentValue: 19.5 }, null],
+    [55, "genAnalogOutput", { presentValue: 23 }, null],
+    [55, "genAnalogOutput", { presentValue: 27 }, null],
+    [54, "genAnalogOutput", { presentValue: 25 }, null],
+    [1, 0xfc02, { 0: { value: "0421", type: 0x42 } }, { manufacturerCode: 0x10d6 }],
+  ]);
+
+  const text = { command_topic: "zigbee2mqtt/nest/set/temperature_lock_pin", name: "Temperature lock PIN" };
+  definition.meta.overrideHaDiscoveryPayload(text);
+  assert.deepEqual([text.state_topic, text.value_template, text.mode], ["zigbee2mqtt/nest", "{{ '' }}", "password"]);
+
+  const lockout = definition.fromZigbee.find(
+    (c) => c?.cluster === "hvacUserInterfaceCfg" && c.convert(null, { data: { keypadLockout: 1 } }),
+  );
+  assert.equal(lockout.convert(null, { data: { keypadLockout: 1 } }).temperature_lock, "ON");
+  assert.equal(lockout.convert(null, { data: { keypadLockout: 0 } }).temperature_lock, "OFF");
+  const message = (id, value) => ({ endpoint: { ID: id }, data: { presentValue: value } });
+  const ranges = definition.fromZigbee.find(
+    (c) => c?.cluster === "genAnalogOutput" && c.convert(null, message(54, 20))?.temperature_lock_low !== undefined,
+  );
+  assert.equal(ranges.convert(null, message(55, 22.2222)).temperature_lock_high, 22.22);
+  assert.equal(ranges.convert(null, message(48, 5)), undefined);
+});

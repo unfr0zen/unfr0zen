@@ -36,7 +36,10 @@ use serde_json::Value;
 use tokio::sync::{mpsc, Notify};
 
 use crate::clock;
-use crate::commands::{AUX_LOCKOUT, COMPRESSOR_LOCKOUT, ECO_HIGH, ECO_LOW, HEAT_PUMP_BALANCE};
+use crate::commands::{
+    AUX_LOCKOUT, COMPRESSOR_LOCKOUT, ECO_HIGH, ECO_LOW, HEAT_PUMP_BALANCE, LOCK, LOCK_HIGH, LOCK_LOW, LOCK_ON,
+    LOCK_PIN_HASH,
+};
 use crate::fields;
 use crate::json::{num, number, sprint, truthy, Fields};
 use crate::liveness::Liveness;
@@ -480,7 +483,10 @@ impl Bridge {
 
     fn publish_raw(&self, o: &Object) {
         let typ = o.key.split_once('.').map_or(o.key.as_str(), |(t, _)| t);
-        self.publish(&format!("{}/raw/{typ}", self.base), true, Value::Object(o.value.clone()).to_string().as_bytes());
+        // The lock PIN's hash stays on the unit: four digits are soon guessed from it.
+        let mut value = o.value.clone();
+        value.remove(LOCK_PIN_HASH);
+        self.publish(&format!("{}/raw/{typ}", self.base), true, Value::Object(value).to_string().as_bytes());
         if o.key == format!("schedule.{}", self.serial) {
             let configured = self.configured_schedule();
             let o = configured.as_ref().unwrap_or(o);
@@ -947,6 +953,31 @@ impl Bridge {
                 "temperature",
             );
         }
+        // The temperature lock: on once a PIN is set, and the range it keeps
+        // the setpoint in (low and high the same keep one temperature).
+        sw(&mut add, "temperature_lock", "Temperature lock", "mdi:lock");
+        for (key, name) in
+            [("temperature_lock_low", "Temperature lock low"), ("temperature_lock_high", "Temperature lock high")]
+        {
+            number_entity(&mut add, key, name, LOCK.0, LOCK.1, step, "°C", "temperature");
+        }
+        add(
+            "text",
+            "temperature_lock_pin",
+            "Temperature lock PIN",
+            // Never read back: its state stays empty, so the PIN sent isn't
+            // kept as the entity's state.
+            fields! {
+                "value_template" => "{{ '' }}",
+                "command_topic" => format!("{set}temperature_lock_pin"),
+                "mode" => "password",
+                "pattern" => "^([0-9]{4})?$",
+                "min" => 0,
+                "max" => 4,
+                "entity_category" => "config",
+                "icon" => "mdi:dialpad",
+            },
+        );
         // A heat pump's outdoor lockouts and Heat Pump Balance, as its
         // Equipment settings and Nest Sense offer them.
         if truthy(dev.get("has_heat_pump")) {
@@ -1463,6 +1494,12 @@ pub fn state(dev: &Fields, sh: &Fields) -> Fields {
     s.insert("heat_pump_aux_threshold".into(), shown_within(dev.get("heat_pump_aux_threshold"), AUX_LOCKOUT));
     s.insert("heat_pump_comp_threshold".into(), shown_within(dev.get("heat_pump_comp_threshold"), COMPRESSOR_LOCKOUT));
     s.insert("heatpump_savings".into(), dev.get("heatpump_savings").cloned().unwrap_or(Value::Null));
+    // The temperature lock: whether a PIN is set, never the PIN's hash.
+    s.insert("temperature_lock".into(), truthy(dev.get(LOCK_ON)).into());
+    s.insert("temperature_lock_low".into(), shown_within(dev.get(LOCK_LOW), LOCK));
+    s.insert("temperature_lock_high".into(), shown_within(dev.get(LOCK_HIGH), LOCK));
+    let pin = dev.get(LOCK_PIN_HASH).and_then(Value::as_str).is_some_and(|h| !h.is_empty());
+    s.insert("temperature_lock_pin_set".into(), pin.into());
     for k in [
         "leaf",
         "hot_water_active",
@@ -1716,6 +1753,28 @@ pub mod tests {
     }
 
     #[test]
+    fn the_temperature_lock_state_tells_whether_a_pin_is_set_but_never_its_hash() {
+        // As the gen E's unit reported its lock: 20-22.2 °C, then locked.
+        let s = state(
+            &obj(json!({"temperature_lock": true, "temperature_lock_low_temp": 20,
+                "temperature_lock_high_temp": 22.22223, "temperature_lock_pin_hash": "4C2oWRVhVsTtM2/oVVcM5IffYAM="})),
+            &obj(json!({})),
+        );
+        for (k, want) in [
+            ("temperature_lock", json!(true)),
+            ("temperature_lock_low", num(20.0)),
+            ("temperature_lock_high", num(22.22)),
+            ("temperature_lock_pin_set", json!(true)),
+        ] {
+            assert_eq!(s[k], want, "{k}");
+        }
+        assert!(!s.values().any(|v| v.as_str() == Some("4C2oWRVhVsTtM2/oVVcM5IffYAM=")));
+        let s = state(&obj(json!({"temperature_lock_pin_hash": ""})), &Fields::new());
+        assert_eq!((&s["temperature_lock"], &s["temperature_lock_pin_set"]), (&json!(false), &json!(false)));
+        assert_eq!(s["temperature_lock_low"], Value::Null);
+    }
+
+    #[test]
     fn time_answers() {
         let b = test_bridge();
         let mut answered = b.time_ok_rx.lock().unwrap().take().unwrap();
@@ -1953,7 +2012,15 @@ pub mod tests {
                         "heat_pump_aux_threshold" => "5",
                         "heat_pump_comp_threshold" => "-10",
                         "heatpump_savings" => "max-savings",
-                        n if n.starts_with("target") || n.starts_with("away_temperature_") => "20",
+                        // Locking takes a PIN set first.
+                        "temperature_lock" => "OFF",
+                        "temperature_lock_pin" => "1234",
+                        n if n.starts_with("target")
+                            || n.starts_with("away_temperature_")
+                            || n.starts_with("temperature_lock_") =>
+                        {
+                            "20"
+                        }
                         _ => "ON",
                     };
                     if matches!(name, "hold" | "hold_duration" | "schedule_enabled") {
@@ -2079,7 +2146,7 @@ pub mod tests {
             .filter(|(topic, _)| topic.starts_with("homeassistant/number/"))
             .map(|(_, c)| serde_json::from_str(c).unwrap())
             .collect();
-        assert_eq!(numbers.len(), 9);
+        assert_eq!(numbers.len(), 11);
         for c in numbers {
             let name = c["command_topic"].as_str().unwrap().strip_prefix("nestlocal/S/set/").unwrap();
             let (min, max) = (c["min"].as_f64().unwrap(), c["max"].as_f64().unwrap());

@@ -3,8 +3,8 @@
 -- while it runs; a faint track open at the bottom, temperatures rising
 -- clockwise along it, with dots for the room and the target; the room's
 -- number and the mode's symbol inside the target's dot; the target in
--- large type, the status under it, and a leaf for a setpoint that saves
--- energy.
+-- large type, the status under it, a leaf for a setpoint that saves
+-- energy, and a padlock while the temperature lock is on.
 --
 -- Motion:
 --   * changed digits of the number roll, up as it rises, down as it falls;
@@ -23,7 +23,7 @@ local geom = require("common:geom")
 local palette = require("palette")
 
 local colors, ring, ticks, glow, number = palette.colors, palette.ring, palette.ticks, palette.glow, palette.number
-local status_style, leaf_style, motion = palette.status, palette.leaf, palette.motion
+local status_style, leaf_style, lock_style, motion = palette.status, palette.leaf, palette.lock, palette.motion
 local polar, alpha = geom.polar, color.alpha
 
 local WHITE = "#ffffff"
@@ -84,6 +84,12 @@ local function celsius(t, value)
     return (value - 32) * 5 / 9
   end
   return value
+end
+
+-- Whether the temperature lock is on: changing the target takes the PIN.
+local function locked(ui)
+  local device = ui.nest and ui.nest.device
+  return type(device) == "table" and device.temperature_lock == true
 end
 
 -- Whether the target saves energy, earning the leaf.
@@ -231,6 +237,22 @@ local function leaf_symbol(g, x, y, s, fill)
   local x1, y1 = on_axis(half * 0.75)
   local x2, y2 = on_axis(-half * 0.45)
   g:line(x1, y1, x2, y2, s * 0.08, colors.bg, true)
+end
+
+-- The padlock: a shackle over a rounded body with a keyhole cut out in
+-- the background colour, `s` units high, centred on (x, y).
+local function lock_symbol(g, x, y, s, fill)
+  local stroke, r = s * 0.11, s * 0.24
+  local cy = y - s * 0.47 + stroke / 2 + r
+  local w, h = s * 0.74, s * 0.58
+  local top = cy + s * 0.12
+  g:arc(x, cy, r, -90, 90, stroke, fill)
+  g:line(x - r, cy, x - r, top + stroke, stroke, fill)
+  g:line(x + r, cy, x + r, top + stroke, stroke, fill)
+  g:rect(x - w / 2, top, w, h, fill, s * 0.1)
+  local hole = top + h * 0.42
+  g:circle(x, hole, s * 0.075, colors.bg)
+  g:line(x, hole, x, hole + h * 0.28, s * 0.07, colors.bg, true)
 end
 
 ---------------------------------------------------------------------------
@@ -803,8 +825,9 @@ end
 -- The screen
 ---------------------------------------------------------------------------
 
--- The status words and the leaf.
-local function draw_words(g, c, t)
+-- The status words, and under them the leaf and the padlock, side by side
+-- when both show.
+local function draw_words(g, c, t, is_locked)
   local text, text_color = status(t)
   g:text(
     tr(text),
@@ -812,8 +835,13 @@ local function draw_words(g, c, t)
     status_style.y,
     { font = "figtree_medium", size = status_style.size, color = text_color, align = "center" }
   )
-  if eco(t) then
-    leaf_symbol(g, c, leaf_style.y, leaf_style.size, colors.leaf)
+  local leaf_on = eco(t)
+  local apart = leaf_on and is_locked and lock_style.gap or 0
+  if leaf_on then
+    leaf_symbol(g, c - apart, leaf_style.y, leaf_style.size, colors.leaf)
+  end
+  if is_locked then
+    lock_symbol(g, c + apart, lock_style.y, lock_style.size, colors.lock)
   end
 end
 
@@ -879,10 +907,11 @@ local function dial(gfx, ui, c)
 
   animating = draw_number(gfx, c, t, intro, ui.now) or animating
 
-  local words_key = table.concat({ (status(t)), tostring(eco(t)) }, "|")
+  local is_locked = locked(ui)
+  local words_key = table.concat({ (status(t)), tostring(eco(t)), tostring(is_locked) }, "|")
   gfx:layer("words", words_key, function(g)
     g:translate(-WORDS_BOX.x, -WORDS_BOX.y)
-    draw_words(g, c, t)
+    draw_words(g, c, t, is_locked)
   end, WORDS_BOX.w, WORDS_BOX.h)
   gfx:save()
   gfx:translate(WORDS_BOX.x, WORDS_BOX.y)

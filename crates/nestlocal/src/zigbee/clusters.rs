@@ -7,9 +7,10 @@
 //!       Thermostat (eco is the economy bit of its programming operation
 //!       mode; the eco temperatures are the unoccupied setpoints), Fan
 //!       Control (with a fan), Thermostat User Interface Configuration
-//!       (°C or °F), Relative Humidity, and the one manufacturer-specific
-//!       cluster, Weather (see WEATHER): what the unit used to get from
-//!       Google, written by the coordinator. Its Time client asks the
+//!       (°C or °F; its keypad lockout is the temperature lock, see LOCK),
+//!       Relative Humidity, and the manufacturer-specific clusters Weather
+//!       (see WEATHER): what the unit used to get from Google, written by
+//!       the coordinator, and Lock (see LOCK). Its Time client asks the
 //!       coordinator for the time (mod.rs).
 //!   2   the backplate's temperature: Temperature Measurement
 //!   3   the fan timer's duration, minutes (with a fan): Analog Output
@@ -48,6 +49,9 @@
 //!       0 off, 1 max comfort, 2 balanced, 3 max savings
 //!   53  emergency heat mode (with emergency heat): Binary Output, in
 //!       SWITCHES; SystemMode 0x05 too
+//!   54  the temperature lock's low, °C: Analog Output
+//!   55  the temperature lock's high, °C: Analog Output; the same low and
+//!       high lock one temperature
 //!
 //! The Thermostat cluster's weekly schedule is the unit's (schedule.rs): Set
 //! Weekly Schedule replaces the days it names, Get Weekly Schedule answers
@@ -108,6 +112,14 @@ pub const WEATHER: u16 = 0xFC00;
 /// "06:00-08:00,17:00-20:00" ("" none; one past midnight ends the next
 /// day). Writing a day replaces its periods, as MQTT's set/hot_water_times.
 pub const HOT_WATER: u16 = 0xFC01;
+/// The temperature lock, manufacturer-specific (zcl::MANUFACTURER_CODE in
+/// its frames): attribute 0x0000, the PIN, a string of four digits, written
+/// to set it and read as "" (the unit keeps only its hash). Thermostat User
+/// Interface Configuration's keypad lockout (0x0001) is the lock: 0 off,
+/// any other level on, which takes a PIN set first; endpoints 54 and 55
+/// hold its range.
+pub const LOCK: u16 = 0xFC02;
+const LOCK_PIN: u16 = 0x0000;
 const HOT_WATER_ATTRIBUTES: &[u16] = &[0x0000, 0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0006];
 const OUTDOOR_TEMPERATURE: u16 = 0x0000;
 const OUTDOOR_HUMIDITY: u16 = 0x0001;
@@ -156,6 +168,8 @@ const HOLD_DURATION_ENDPOINT: u8 = 47;
 const AUX_LOCKOUT_ENDPOINT: u8 = 48;
 const COMPRESSOR_LOCKOUT_ENDPOINT: u8 = 49;
 const HEAT_PUMP_BALANCE_ENDPOINT: u8 = 50;
+const LOCK_LOW_ENDPOINT: u8 = 54;
+const LOCK_HIGH_ENDPOINT: u8 = 55;
 const STAGE_ENDPOINTS: u8 = 30;
 
 /// The switches, by endpoint: their bucket field and description.
@@ -325,7 +339,7 @@ impl Nest {
         let has = |key: &str| truthy(v.dev.get(key)) || truthy(v.sh.get(key));
         let has_fan = has("has_fan");
         let humidity_control = has("has_humidifier") || has("has_dehumidifier");
-        let mut thermostat = vec![BASIC, POWER, IDENTIFY, THERMOSTAT, DISPLAY, HUMIDITY, WEATHER];
+        let mut thermostat = vec![BASIC, POWER, IDENTIFY, THERMOSTAT, DISPLAY, HUMIDITY, WEATHER, LOCK];
         if has_fan {
             thermostat.push(FAN);
         }
@@ -381,6 +395,9 @@ impl Nest {
             if present {
                 endpoints.push(Endpoint { id, device: LEVEL_CONTROLLABLE_OUTPUT, clusters: vec![ANALOG_OUTPUT] });
             }
+        }
+        for id in [LOCK_LOW_ENDPOINT, LOCK_HIGH_ENDPOINT] {
+            endpoints.push(Endpoint { id, device: LEVEL_CONTROLLABLE_OUTPUT, clusters: vec![ANALOG_OUTPUT] });
         }
         for &(id, key, _) in SWITCHES {
             let present = match key {
@@ -455,7 +472,8 @@ impl Nest {
                     ],
                     BASIC => &[0x0007],
                     POWER => &[0x0020, 0x0021],
-                    FAN | DISPLAY | HUMIDITY | TEMPERATURE => &[0x0000],
+                    FAN | HUMIDITY | TEMPERATURE => &[0x0000],
+                    DISPLAY => &[0x0000, 0x0001],
                     ANALOG_OUTPUT | ANALOG_INPUT | BINARY_INPUT | BINARY_OUTPUT => &[0x0055],
                     HOT_WATER => HOT_WATER_ATTRIBUTES,
                     _ => continue,
@@ -856,6 +874,16 @@ impl Nest {
                 let celsius = number(self.view().state.get(key)).unwrap_or(high);
                 (description, CELSIUS, low as f32, high as f32, celsius)
             }
+            LOCK_LOW_ENDPOINT | LOCK_HIGH_ENDPOINT => {
+                let (description, key) = if endpoint == LOCK_LOW_ENDPOINT {
+                    ("Temperature lock low", "temperature_lock_low")
+                } else {
+                    ("Temperature lock high", "temperature_lock_high")
+                };
+                let (low, high) = crate::commands::LOCK;
+                let celsius = number(self.view().state.get(key)).unwrap_or(low);
+                (description, CELSIUS, low as f32, high as f32, celsius)
+            }
             HEAT_PUMP_BALANCE_ENDPOINT => {
                 let level = dev.get("heatpump_savings").and_then(Json::as_str).unwrap_or("off");
                 let index = crate::commands::HEAT_PUMP_BALANCE.iter().position(|l| *l == level).unwrap_or(0);
@@ -876,7 +904,14 @@ impl Nest {
             {
                 Value::F32(1.0)
             }
-            0x006A if matches!(endpoint, AUX_LOCKOUT_ENDPOINT | COMPRESSOR_LOCKOUT_ENDPOINT) => Value::F32(0.5),
+            0x006A
+                if matches!(
+                    endpoint,
+                    AUX_LOCKOUT_ENDPOINT | COMPRESSOR_LOCKOUT_ENDPOINT | LOCK_LOW_ENDPOINT | LOCK_HIGH_ENDPOINT
+                ) =>
+            {
+                Value::F32(0.5)
+            }
             0x0055 => Value::F32(value as f32),
             0x006F => Value::Bitmap8(0), // status flags: all well
             0x0075 => Value::Enum16(units),
@@ -925,6 +960,12 @@ impl Nest {
             }
             (0x0055, Value::F32(v)) if endpoint == COMPRESSOR_LOCKOUT_ENDPOINT => {
                 self.apply("heat_pump_comp_threshold", &v.to_string())
+            }
+            (0x0055, Value::F32(v)) if endpoint == LOCK_LOW_ENDPOINT => {
+                self.apply("temperature_lock_low", &v.to_string())
+            }
+            (0x0055, Value::F32(v)) if endpoint == LOCK_HIGH_ENDPOINT => {
+                self.apply("temperature_lock_high", &v.to_string())
             }
             (0x0055, Value::F32(v)) if endpoint == HEAT_PUMP_BALANCE_ENDPOINT => {
                 match crate::commands::HEAT_PUMP_BALANCE.get(v as usize).filter(|_| v.fract() == 0.0 && v >= 0.0) {
@@ -1112,6 +1153,8 @@ impl Clusters for Nest {
                         | AUX_LOCKOUT_ENDPOINT
                         | COMPRESSOR_LOCKOUT_ENDPOINT
                         | HEAT_PUMP_BALANCE_ENDPOINT
+                        | LOCK_LOW_ENDPOINT
+                        | LOCK_HIGH_ENDPOINT
                 ) =>
             {
                 HOLD_DURATION_ATTRIBUTES
@@ -1121,6 +1164,7 @@ impl Clusters for Nest {
             BINARY_INPUT | BINARY_OUTPUT => BINARY_ATTRIBUTES,
             WEATHER => WEATHER_ATTRIBUTES.as_slice(),
             HOT_WATER => HOT_WATER_ATTRIBUTES,
+            LOCK => &[LOCK_PIN],
             _ => return None,
         })
     }
@@ -1164,7 +1208,9 @@ impl Clusters for Nest {
                 let fahrenheit = sprint(self.view().dev.get("temperature_scale")) == "F";
                 Some(Value::Enum8(u8::from(fahrenheit)))
             }
-            (DISPLAY, 0x0001) => Some(Value::Enum8(0)), // no keypad lockout
+            // The keypad lockout: the temperature lock, level 1 when on.
+            (DISPLAY, 0x0001) => Some(Value::Enum8(u8::from(truthy(self.view().dev.get(crate::commands::LOCK_ON))))),
+            (LOCK, LOCK_PIN) => Some(Value::Str(String::new())),
             (HUMIDITY, 0x0000) => {
                 let humidity = number(self.view().dev.get("current_humidity"));
                 Some(Value::U16(humidity.map_or(0xFFFF, |h| (h * 100.0).round() as u16)))
@@ -1221,6 +1267,12 @@ impl Clusters for Nest {
                 1 => self.apply("temperature_scale", "F"),
                 _ => status::INVALID_VALUE,
             },
+            (DISPLAY, 0x0001, Value::Enum8(level)) => match level {
+                0 => self.apply("temperature_lock", "OFF"),
+                1..=5 => self.apply("temperature_lock", "ON"),
+                _ => status::INVALID_VALUE,
+            },
+            (LOCK, LOCK_PIN, Value::Str(pin)) => self.apply("temperature_lock_pin", &pin),
             (ANALOG_OUTPUT, a, v) => self.write_analog_output(endpoint, a, v),
             (ANALOG_INPUT, 0x0055, Value::F32(hours)) if endpoint == FILTER_RUNTIME_ENDPOINT => {
                 if hours == 0.0 {
@@ -1280,7 +1332,7 @@ mod tests {
     fn endpoints_follow_the_equipment() {
         let ids = |n: &Nest| n.endpoints.iter().map(|e| e.id).collect::<Vec<_>>();
         let n = nest(fields! {}, fields! {"can_heat" => true});
-        assert_eq!(ids(&n), [1, 2, 5, 40, 42, 47, 10, 11, 12, 13, 14, 41, 43, 45, 46, 20, 21, 22, 23]);
+        assert_eq!(ids(&n), [1, 2, 5, 40, 42, 47, 54, 55, 10, 11, 12, 13, 14, 41, 43, 45, 46, 20, 21, 22, 23]);
         assert!(!n.has(1, FAN));
         let n = nest(
             fields! {"has_fan" => true, "has_humidifier" => true, "has_air_filter" => true},
@@ -1289,11 +1341,46 @@ mod tests {
         assert_eq!(
             ids(&n),
             [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 40, 42, 47, 10, 11, 12, 13, 14, 15, 16, 19, 29, 41, 43, 45, 46, 20, 21, 22,
-                23, 24, 26
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 40, 42, 47, 54, 55, 10, 11, 12, 13, 14, 15, 16, 19, 29, 41, 43, 45, 46, 20,
+                21, 22, 23, 24, 26
             ]
         );
         assert!(n.has(1, FAN));
+    }
+
+    #[test]
+    fn the_keypad_lockout_is_the_temperature_lock_and_its_range_and_pin_go_through_the_commands() {
+        let n = nest(
+            fields! {"temperature_lock" => false, "temperature_lock_low_temp" => 20, "temperature_lock_high_temp" => 22.22223},
+            fields! {"can_heat" => true},
+        );
+        assert_eq!(n.read(1, DISPLAY, 0x0001), Some(Value::Enum8(0)));
+        assert!(n.reported().contains(&(1, DISPLAY, &[0x0000, 0x0001][..])));
+        // Locking takes a PIN set first; the PIN reads as nothing.
+        assert_eq!(n.write(1, DISPLAY, 0x0001, Value::Enum8(1)), status::INVALID_VALUE);
+        assert_eq!(n.write(1, LOCK, LOCK_PIN, Value::Str("12a4".into())), status::INVALID_VALUE);
+        assert_eq!(n.write(1, LOCK, LOCK_PIN, Value::Str("4321".into())), status::SUCCESS);
+        assert_eq!(n.read(1, LOCK, LOCK_PIN), Some(Value::Str(String::new())));
+        let dev = || n.bridge.store.get("device.S").unwrap().value;
+        assert_eq!(dev()["temperature_lock_pin_hash"], "4C2oWRVhVsTtM2/oVVcM5IffYAM=");
+        assert_eq!(n.write(1, DISPLAY, 0x0001, Value::Enum8(1)), status::SUCCESS);
+        assert_eq!(n.read(1, DISPLAY, 0x0001), Some(Value::Enum8(1)));
+        assert_eq!(n.write(1, DISPLAY, 0x0001, Value::Enum8(6)), status::INVALID_VALUE);
+        assert_eq!(n.write(1, DISPLAY, 0x0001, Value::Enum8(0)), status::SUCCESS);
+        assert_eq!(dev()["temperature_lock"], false);
+
+        assert_eq!(n.read(54, ANALOG_OUTPUT, 0x001C), Some(Value::Str("Temperature lock low".into())));
+        assert_eq!(n.read(54, ANALOG_OUTPUT, 0x0055), Some(Value::F32(20.0)));
+        assert_eq!(n.read(55, ANALOG_OUTPUT, 0x0055), Some(Value::F32(22.22)));
+        assert_eq!(n.read(55, ANALOG_OUTPUT, 0x0075), Some(Value::Enum16(CELSIUS)));
+        assert_eq!(n.read(55, ANALOG_OUTPUT, 0x006A), Some(Value::F32(0.5)));
+        assert_eq!(n.write(55, ANALOG_OUTPUT, 0x0055, Value::F32(24.0)), status::SUCCESS);
+        assert_eq!(n.write(54, ANALOG_OUTPUT, 0x0055, Value::F32(24.5)), status::INVALID_VALUE, "above the high");
+        assert_eq!(n.write(54, ANALOG_OUTPUT, 0x0055, Value::F32(24.0)), status::SUCCESS, "one temperature");
+        assert_eq!(
+            (dev()["temperature_lock_low_temp"].as_f64(), dev()["temperature_lock_high_temp"].as_f64()),
+            (Some(24.0), Some(24.0))
+        );
     }
 
     #[test]

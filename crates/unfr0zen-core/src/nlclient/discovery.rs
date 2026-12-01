@@ -323,6 +323,13 @@ fn references(elf: &Elf, words: &Words, target: u32) -> Vec<usize> {
     found
 }
 
+/// The addresses of the instructions that complete `target`'s address in a
+/// register (see [`references`]).
+pub(super) fn referencing_instructions(elf: &Elf, target: u32) -> Vec<u32> {
+    let words = Words::new(elf);
+    references(elf, &words, target).into_iter().map(|i| words.at(i).0).collect()
+}
+
 pub(super) fn referencing_functions(elf: &Elf, arm: &Arm, address: u32) -> BTreeSet<u32> {
     let words = Words::new(elf);
     references(elf, &words, address).into_iter().filter_map(|i| arm.enclosing(words.at(i).0)).collect()

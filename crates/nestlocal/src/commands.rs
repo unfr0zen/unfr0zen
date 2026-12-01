@@ -24,6 +24,13 @@ pub const ECO_HIGH: (f64, f64) = (24.0, 32.0);
 /// commands' half degrees.
 pub const AUX_LOCKOUT: (f64, f64) = (-17.5, 32.0);
 pub const COMPRESSOR_LOCKOUT: (f64, f64) = (-31.5, 0.0);
+/// The temperature lock's range, °C: the setpoints'.
+pub const LOCK: (f64, f64) = SETPOINT;
+/// The device bucket's temperature lock fields.
+pub const LOCK_ON: &str = "temperature_lock";
+pub const LOCK_PIN_HASH: &str = "temperature_lock_pin_hash";
+pub const LOCK_LOW: &str = "temperature_lock_low_temp";
+pub const LOCK_HIGH: &str = "temperature_lock_high_temp";
 /// How long emergency heat waits for the unit to take the heat mode it needs.
 const EMERGENCY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Heat Pump Balance's levels, the device bucket's heatpump_savings.
@@ -52,6 +59,41 @@ pub(crate) fn temperature(arg: &str, (low, high): (f64, f64)) -> Result<f64, Str
         Some(t) if (low..=high).contains(&t) => Ok((t * 2.0).round() / 2.0),
         _ => Err(format!("expected a temperature, {low}-{high} °C")),
     }
+}
+
+/// The temperature lock's PIN as nlclient keeps it: four digits, hashed
+/// with the unit's serial (SHA-1, base64).
+pub(crate) fn lock_pin_hash(pin: &str, serial: &str) -> Result<String, String> {
+    use sha1::{Digest, Sha1};
+    if pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("expected a PIN of four digits".into());
+    }
+    Ok(crate::sensor::base64(&Sha1::digest(format!("{pin}{serial}").as_bytes())))
+}
+
+/// JSON text with the PIN's hash masked, for the log: a 4-digit PIN falls
+/// to its hash in 10,000 tries.
+pub(crate) fn redact_pin_hash(text: &str) -> std::borrow::Cow<'_, str> {
+    let key = format!("\"{LOCK_PIN_HASH}\"");
+    if !text.contains(&key) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(&key) {
+        let (head, tail) = rest.split_at(at + key.len());
+        out.push_str(head);
+        rest = tail;
+        // `: "value"`, spaces allowed round the colon.
+        let value = tail.trim_start().strip_prefix(':').map(str::trim_start);
+        let Some(inner) = value.and_then(|v| v.strip_prefix('"')) else { continue };
+        let Some(end) = inner.find('"') else { continue };
+        out.push_str(&tail[..tail.len() - inner.len()]);
+        out.push_str("****\"");
+        rest = &inner[end + 1..];
+    }
+    out.push_str(rest);
+    out.into()
 }
 
 /// An hour of the day: "7", "07" or "07:00".
@@ -125,9 +167,11 @@ impl Bridge {
         } else {
             None
         };
+        // The lock's PIN, and its hash, stay out of the log.
+        let shown = if name == "temperature_lock_pin" { "****".into() } else { redact_pin_hash(arg) };
         let (bucket, fields) = match self.command_fields(from, name, arg, schedule.as_ref().map(|s| &s.value)) {
             Err(e) => {
-                logf!("{from}: {name} {arg:?}: {e}");
+                logf!("{from}: {name} {shown:?}: {e}");
                 return Err(e);
             }
             Ok(None) => return Ok(()),
@@ -189,7 +233,11 @@ impl Bridge {
             }
         }
         for (key, fields) in &changes {
-            logf!("{from}: {name} {arg:?} -> {key} {}", Value::Object(fields.clone()));
+            let mut logged = fields.clone();
+            if logged.contains_key(LOCK_PIN_HASH) {
+                logged.insert(LOCK_PIN_HASH.into(), "****".into());
+            }
+            logf!("{from}: {name} {shown:?} -> {key} {}", Value::Object(logged));
             self.store.merge(key, fields, 0, 0, false);
         }
         if emergency_after_heat {
@@ -486,6 +534,35 @@ impl Bridge {
             | "target_humidity_enabled"
             | "filter_reminder_enabled" => device(fields! {name => on_off(arg)?}),
 
+            // The lock takes a PIN set first: on the unit, or here.
+            "temperature_lock" => {
+                let on = on_off(arg)?;
+                let dev = self.equipped(&[])?;
+                if on && dev.get(LOCK_PIN_HASH).and_then(Value::as_str).is_none_or(str::is_empty) {
+                    return Err("set a PIN first (temperature_lock_pin)".into());
+                }
+                device(fields! {LOCK_ON => on})
+            }
+            "temperature_lock_pin" => device(fields! {LOCK_PIN_HASH => lock_pin_hash(arg, &self.serial)?}),
+            // The lock's range; low and high the same lock one temperature.
+            "temperature_lock_low" | "temperature_lock_high" => {
+                let t = temperature(arg, LOCK)?;
+                let dev = self.equipped(&[])?;
+                let (field, other, low) = if name == "temperature_lock_low" {
+                    (LOCK_LOW, LOCK_HIGH, true)
+                } else {
+                    (LOCK_HIGH, LOCK_LOW, false)
+                };
+                if let Some(other) = dev.get(other).and_then(Value::as_f64) {
+                    if low && t > other {
+                        return Err(format!("expected at most the high, {other} °C"));
+                    }
+                    if !low && t < other {
+                        return Err(format!("expected at least the low, {other} °C"));
+                    }
+                }
+                device(fields! {field => num(t)})
+            }
             "away_temperature_low" => device(fields! {name => num(temperature(arg, ECO_LOW)?)}),
             "away_temperature_high" => device(fields! {name => num(temperature(arg, ECO_HIGH)?)}),
 
@@ -687,6 +764,7 @@ impl Bridge {
 
 #[cfg(test)]
 mod tests {
+    use super::{lock_pin_hash, LOCK_HIGH, LOCK_LOW, LOCK_ON, LOCK_PIN_HASH};
     use crate::bridge::tests::test_bridge;
     use crate::fields;
     use crate::json::{canonical, num};
@@ -1122,6 +1200,56 @@ mod tests {
             field("heat_pump_comp_threshold_enabled", "ON").unwrap(),
             fields! {"heat_pump_comp_threshold_enabled" => true}
         );
+    }
+
+    #[test]
+    fn the_lock_pin_hashes_as_the_unit_checks_it() {
+        // A PIN the unit itself set (1236), as its settings keep it.
+        assert_eq!(lock_pin_hash("1236", "09AA01AC00000001").unwrap(), "V0uKBFEkkKMoSLmQD+SOTslSj3o=");
+        for bad in ["", "123", "12345", "12a4", " 123"] {
+            assert!(lock_pin_hash(bad, "S").is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_temperature_lock_takes_a_pin_first_and_a_range_low_to_high() {
+        let b = test_bridge();
+        let field = |name: &str, arg: &str| b.fields(name, arg).map(|c| c.unwrap().1);
+        b.store.merge("device.S", &fields! {"temperature_lock" => false}, 0, 0, true);
+        assert_eq!(field("temperature_lock", "ON"), Err("set a PIN first (temperature_lock_pin)".into()));
+        assert_eq!(field("temperature_lock", "OFF").unwrap(), fields! {LOCK_ON => false});
+        assert_eq!(
+            field("temperature_lock_pin", "4321").unwrap(),
+            fields! {LOCK_PIN_HASH => "4C2oWRVhVsTtM2/oVVcM5IffYAM="}
+        );
+        assert!(field("temperature_lock_pin", "43210").is_err());
+        b.store.merge("device.S", &fields! {LOCK_PIN_HASH => "4C2oWRVhVsTtM2/oVVcM5IffYAM="}, 0, 0, true);
+        assert_eq!(field("temperature_lock", "ON").unwrap(), fields! {LOCK_ON => true});
+
+        // The range, in half degrees, the low at or below the high.
+        b.store.merge("device.S", &fields! {LOCK_LOW => num(20.0), LOCK_HIGH => num(22.0)}, 0, 0, true);
+        assert_eq!(field("temperature_lock_low", "18.7").unwrap(), fields! {LOCK_LOW => num(18.5)});
+        assert_eq!(field("temperature_lock_high", "25").unwrap(), fields! {LOCK_HIGH => num(25.0)});
+        // One temperature: low and high the same.
+        assert_eq!(field("temperature_lock_low", "22").unwrap(), fields! {LOCK_LOW => num(22.0)});
+        assert_eq!(field("temperature_lock_high", "20").unwrap(), fields! {LOCK_HIGH => num(20.0)});
+        assert!(field("temperature_lock_low", "22.5").is_err());
+        assert!(field("temperature_lock_high", "19.5").is_err());
+        assert!(field("temperature_lock_low", "4").is_err() && field("temperature_lock_high", "36").is_err());
+    }
+
+    #[test]
+    fn the_pin_hash_stays_out_of_logged_json() {
+        use super::redact_pin_hash;
+        assert_eq!(
+            redact_pin_hash(r#"{"a":1,"temperature_lock_pin_hash":"4C2o/=","b":"x"}"#),
+            r#"{"a":1,"temperature_lock_pin_hash":"****","b":"x"}"#
+        );
+        assert_eq!(
+            redact_pin_hash(r#"[{"temperature_lock_pin_hash" : "Zm9v"},{"temperature_lock_pin_hash":""}]"#),
+            r#"[{"temperature_lock_pin_hash" : "****"},{"temperature_lock_pin_hash":"****"}]"#
+        );
+        assert_eq!(redact_pin_hash(r#"{"temperature_lock":true}"#), r#"{"temperature_lock":true}"#);
     }
 
     #[test]

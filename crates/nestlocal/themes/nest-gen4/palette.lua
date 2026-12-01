@@ -19,6 +19,7 @@ return {
     cool = "#b8dfea",
     cool_glow = "#507c9b",
     leaf = "#4fc36b",
+    lock = "#e8eaed",
   },
   -- The track, open at the bottom: the lowest temperature at `from`, the
   -- highest at `to`, `width` units thick, its ends fading over `fade`
@@ -76,9 +77,11 @@ return {
     off_scale = 0.82,
     off_drop = 6,
   },
-  -- The words under the number, and the leaf under them.
+  -- The words under the number, and the leaf and the padlock under them,
+  -- `gap` units either side of the middle when both show.
   status = { size = 25, y = 362 },
   leaf = { y = 418, size = 30 },
+  lock = { y = 418, size = 26, gap = 22 },
   -- Seconds:
   --   roll, roll_min  a digit's roll after a pause, and the quickest one
   --                   while the wheel turns fast
