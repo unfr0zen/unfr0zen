@@ -610,6 +610,7 @@ struct wake_handler {
     void *vtable;
     int (*handle)(struct wake_handler *, void *);
     void *globals;
+    u32 token;
 };
 static int light_display(struct wake_handler *handler, void *event) {
     (void)event;
@@ -617,22 +618,23 @@ static int light_display(struct wake_handler *handler, void *event) {
     native_delete(handler);
     return RESULT_LIGHT_DISPLAY;
 }
-static void queue_handler(void *globals, int (*handle)(struct wake_handler *, void *)) {
+static int queue_handler(void *globals, u32 token, int (*handle)(struct wake_handler *, void *)) {
     void *client = stock_client(globals);
     if (!client)
-        return;
+        return 0;
     struct wake_handler *handler = native_new(sizeof(*handler));
     if (!handler)
-        return;
+        return 0;
     void *event = native_new(EVENT_SIZE);
     if (!event) {
         native_delete(handler);
-        return;
+        return 0;
     }
     /* Its vtable is its own handle field: slot 0 is the handler. */
     handler->vtable = &handler->handle;
     handler->handle = handle;
     handler->globals = globals;
+    handler->token = token;
     native_activity_ctor(event);
     native_activity_init(event, EVENT_ACTIVITY, 0);
     /* nlClient inherits nlEventQueue. Its main thread dispatches the handler
@@ -642,8 +644,9 @@ static void queue_handler(void *globals, int (*handle)(struct wake_handler *, vo
 #else
     native_enqueue(client, event, handler);
 #endif
+    return 1;
 }
-static void wake_display(void *globals) { queue_handler(globals, light_display); }
+static void wake_display(void *globals) { queue_handler(globals, 0, light_display); }
 /* Seconds a wake request (display.request, its expiry as a u32) stays
  * current. */
 #define WAKE_EXPIRY 10
@@ -733,15 +736,46 @@ u32 custom_swap(void *display, void *surface) {
         return 1; /* EGL_TRUE: drawn, not shown */
     return native_egl_swap(display, surface);
 }
+#ifndef CUSTOM_LEGACY_ABI
+DECLARE_LAYOUT(OT_SUPPLY);
+DECLARE_LAYOUT(OT_HEAT_OFFSET);
+DECLARE_LAYOUT(OT_SUPPLY_OFFSET);
+/* The globals' heat link heating (1: OpenTherm) and boiler supply setpoint. */
+#define ot_heat(globals)   WORD(globals, LAYOUT(OT_HEAT_OFFSET))
+#define ot_supply(globals) WORD(globals, LAYOUT(OT_SUPPLY_OFFSET))
+extern void native_ot_supply_set(void *, u32);
+#define RUN_DIR "/var/run/unfr0zen"
+/* 1 if `path` is root's alone and of `type` (S_IFDIR, S_IFREG), -1 if it is
+ * missing, else 0. ARM Linux lstat64: mode and uid are words 4 and 6. */
+static int private_entry(const char *path, unsigned int type) {
+    u32 metadata[32] __attribute__((aligned(8)));
+    register long result __asm__("r0") = (long)path;
+    register void *out __asm__("r1") = metadata;
+    register u32 number __asm__("r7") = 196;
+    __asm__ volatile("svc 0" : "+r"(result) : "r"(out), "r"(number) : "memory", "cc");
+    if (result == -2) /* ENOENT */
+        return -1;
+    return !result && metadata[6] == 0 && (metadata[4] & 0170077) == type;
+}
+#include "opentherm_worker.h"
+#endif
+
 /* While the owner has the display, nlclient sees none of the ring and button
  * (the owner grabs them), so it would let the display go dark. A thread of
  * nlclient's own lights it every KEEPER_PERIOD as a command from Home
  * Assistant does (wake_display), and never sends nlclient input. */
 static void *keeper(void *globals) {
+#ifndef CUSTOM_LEGACY_ABI
+    u32 last_read = 0;
+#endif
     for (;;) {
         native_usleep(KEEPER_PERIOD * 1000000);
         if (screen_owned())
             wake_display(globals);
+#ifndef CUSTOM_LEGACY_ABI
+        if (LAYOUT(OT_SUPPLY))
+            supply_poll(globals, &last_read);
+#endif
     }
     return 0;
 }
@@ -1938,6 +1972,11 @@ static void add_screen(void *globals, void *handler, const char *name) {
 /* Replaces Legal Info's factory: builds UNFR0ZEN's screen, and with it the
  * menu's own screens. */
 void *custom_factory(void *globals, void *handler, const char *name) {
+#ifndef CUSTOM_LEGACY_ABI
+    /* A boiler can report before the first cloud bucket commit. */
+    if (globals && LAYOUT(OT_SUPPLY))
+        keeper_start(globals);
+#endif
     void *screen = build_screen(globals, handler, name);
     if (screen)
         for (unsigned int i = 0; i < CUSTOM_SCREENS; i++)

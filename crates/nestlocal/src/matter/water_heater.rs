@@ -8,7 +8,8 @@
 //!   on period of hotwater.rs is a transition to Heat at its start and one
 //!   to Off at its end (on the next day for a period past midnight), with
 //!   no setpoints. The hot water temperature and its setpoint read what the
-//!   unit has, on a unit that reports them; neither is written.
+//!   unit reports. A compatible tankless OpenTherm boiler accepts a target
+//!   within its reported domestic hot water limits.
 //! - Water Heater Management: the boiler heats it (HeaterTypes); HeatDemand
 //!   while hot water is on; Boost for a duration up to MQTT's longest
 //!   (hot_water_boost), BoostState while one runs, CancelBoost; BoostStarted
@@ -299,6 +300,11 @@ impl thermostat::ClusterHandler for HotWater {
 
     fn occupied_heating_setpoint(&self, _ctx: impl ReadContext) -> Result<i16, Error> {
         let view = self.nest.view();
+        if self.nest.bridge.opentherm.snapshot().hot_water_limits(&view.dev).is_some() {
+            if let Some(target) = view.device_centi("hot_water_temperature") {
+                return Ok(target);
+            }
+        }
         let reported = view.device_flag("has_hot_water_temperature").then(|| view.device_centi("dhw_setpoint"));
         Ok(reported.flatten().map_or(SETPOINT, |s| s.clamp(MIN, MAX)))
     }
@@ -312,11 +318,23 @@ impl thermostat::ClusterHandler for HotWater {
     }
 
     fn min_heat_setpoint_limit(&self, _ctx: impl ReadContext) -> Result<i16, Error> {
-        Ok(MIN)
+        Ok(self
+            .nest
+            .bridge
+            .opentherm
+            .snapshot()
+            .hot_water_limits(&self.nest.view().dev)
+            .map_or(MIN, |limits| (limits.0 * 100) as i16))
     }
 
     fn max_heat_setpoint_limit(&self, _ctx: impl ReadContext) -> Result<i16, Error> {
-        Ok(MAX)
+        Ok(self
+            .nest
+            .bridge
+            .opentherm
+            .snapshot()
+            .hot_water_limits(&self.nest.view().dev)
+            .map_or(MAX, |limits| (limits.1 * 100) as i16))
     }
 
     fn control_sequence_of_operation(&self, _ctx: impl ReadContext) -> Result<ControlSequenceOfOperationEnum, Error> {
@@ -335,9 +353,14 @@ impl thermostat::ClusterHandler for HotWater {
         }
     }
 
-    // The unit takes no hot water setpoint.
-    fn set_occupied_heating_setpoint(&self, _ctx: impl WriteContext, _value: i16) -> Result<(), Error> {
-        Err(ErrorCode::UnsupportedAccess.into())
+    fn set_occupied_heating_setpoint(&self, _ctx: impl WriteContext, value: i16) -> Result<(), Error> {
+        if self.nest.bridge.opentherm.snapshot().hot_water_limits(&self.nest.view().dev).is_none() {
+            return Err(ErrorCode::UnsupportedAccess.into());
+        }
+        if value % 100 != 0 {
+            return Err(ErrorCode::ConstraintError.into());
+        }
+        set(&self.nest, "opentherm_hot_water_target", &(value / 100).to_string())
     }
 
     fn set_control_sequence_of_operation(
@@ -916,6 +939,7 @@ mod tests {
                 &switches,
                 false,
                 crate::matter::extras::HeatPump::default(),
+                super::super::BoilerEndpoints::default(),
                 false,
                 true,
             )

@@ -16,6 +16,7 @@
 
 mod attestation;
 mod ble;
+mod boiler;
 mod extras;
 mod netifs;
 mod ota;
@@ -335,9 +336,18 @@ impl AttrChangeNotifier for Unsubscribed {
     fn notify_all_changed(&self) {}
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct BoilerEndpoints {
+    telemetry: bool,
+    dhw_target: bool,
+    radiant_duration: bool,
+    live_supply: bool,
+}
+
 /// What the node's endpoints are built from, as the unit reports it.
 #[derive(Debug, PartialEq)]
 struct Shape {
+    boiler: BoilerEndpoints,
     has_fan: bool,
     equipment: Equipment,
     hot_water: bool,
@@ -356,6 +366,7 @@ impl Shape {
             &self.switches,
             self.themes,
             self.heat_pump,
+            self.boiler,
             thread,
             external,
         );
@@ -371,9 +382,27 @@ impl Shape {
         self != now && served.iter().all(|e| now.endpoints(thread, external).contains(e))
     }
 
+    fn retain_boiler(mut self, known: &[u16]) -> Self {
+        self.boiler.telemetry |= known.contains(&extras::BOILER_TEMPERATURES[0].0);
+        self.boiler.dhw_target |= known.contains(&extras::DHW_TARGET);
+        self.boiler.radiant_duration |= known.contains(&extras::RADIANT_DURATION);
+        self.boiler.live_supply |= known.contains(&extras::LIVE_SUPPLY_LIMIT);
+        if known.contains(&extras::TRUE_RADIANT) && !self.switches.contains(&extras::RADIANT_SWITCH) {
+            self.switches.push(extras::RADIANT_SWITCH);
+        }
+        self
+    }
+
     fn of(nest: &Nest) -> Self {
         let view = nest.view();
+        let boiler = nest.bridge.opentherm.snapshot();
         Self {
+            boiler: BoilerEndpoints {
+                dhw_target: boiler.hot_water_limits(&view.dev).is_some(),
+                radiant_duration: boiler.true_radiant(&view.dev) && bridge::radiant_hours(&view.dev).is_some(),
+                telemetry: boiler.compatible(),
+                live_supply: boiler.live_supply.is_some(),
+            },
             has_fan: view.device_flag("has_fan"),
             equipment: Equipment::of(nest),
             hot_water: view.device_flag("has_hot_water_control"),
@@ -502,7 +531,18 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
         default_crypto(rand::rng(), rs_matter::dm::clusters::dev_att::DeviceAttestation::dac_priv_key(attestation));
     let rand = crypto.rand()?;
     let ota = ota::Ota::new();
-    let shape = Shape::of(&nest);
+    // A controller can remove every entity when an endpoint disappears. Preserve a
+    // configured boiler's previously served descriptors while fresh telemetry arrives.
+    let previous = if !settings.thread && nest.bridge.opentherm.configured_for_opentherm() {
+        std::fs::read_to_string(settings.storage.join(SHAPE_FILE))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<u16>>(s.rsplit_once("} ")?.1).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let current_shape = || Shape::of(&nest).retain_boiler(&previous);
+    let shape = current_shape();
     let external = nest.bridge.sensor.get().is_some();
     if note_shape(&matter, &kv, &settings.storage, &shape, &shape.endpoints(settings.thread, external)) {
         logf!("matter: the node's endpoints changed; configuration version bumped");
@@ -514,6 +554,7 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
         &shape.switches,
         shape.themes,
         shape.heat_pump,
+        shape.boiler,
         settings.thread,
         external,
     );
@@ -577,6 +618,10 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
     // Changes to the buckets, occupancy, outside power, the stand-in sensor,
     // the brightness shown and the themes, reported to subscribed controllers.
     let (changed, changes) = async_channel::bounded::<()>(1);
+    let readings = changed.clone();
+    nest.bridge.opentherm.on_change("matter", move || {
+        let _ = readings.try_send(());
+    });
     let occupancy = changed.clone();
     let reading = changed.clone();
     let powered = changed.clone();
@@ -631,7 +676,7 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
             match embassy_futures::select::select(changes.recv(), stepped).await {
                 embassy_futures::select::Either::First(Err(_)) => break,
                 embassy_futures::select::Either::First(Ok(())) => {
-                    if shape.grows_into(&Shape::of(&nest), settings.thread, external) {
+                    if shape.grows_into(&current_shape(), settings.thread, external) {
                         reshaped.set(true);
                         break;
                     }
@@ -818,7 +863,17 @@ const THERMOSTAT_ENDPOINT: Endpoint<'static> = thermostat_endpoint!(Equipment::B
 /// its switches).
 #[cfg(test)]
 fn node(has_fan: bool, switches: &[Switch]) -> Node<'static> {
-    node_for_network(has_fan, Equipment::Both, false, switches, false, HeatPump::default(), false, false)
+    node_for_network(
+        has_fan,
+        Equipment::Both,
+        false,
+        switches,
+        false,
+        HeatPump::default(),
+        BoilerEndpoints::default(),
+        false,
+        false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -829,10 +884,11 @@ fn node_for_network(
     switches: &[Switch],
     themes: bool,
     heat_pump: HeatPump,
+    boiler: BoilerEndpoints,
     thread: bool,
     external: bool,
 ) -> Node<'static> {
-    let endpoints = endpoints_for(has_fan, equipment, hot_water, switches, themes, heat_pump, thread, external);
+    let endpoints = endpoints_for(has_fan, equipment, hot_water, switches, themes, heat_pump, boiler, thread, external);
     Node { endpoints: Box::leak(endpoints.into_boxed_slice()) }
 }
 
@@ -845,6 +901,7 @@ fn endpoints_for(
     switches: &[Switch],
     themes: bool,
     heat_pump: HeatPump,
+    boiler: BoilerEndpoints,
     thread: bool,
     external: bool,
 ) -> Vec<Endpoint<'static>> {
@@ -955,6 +1012,34 @@ fn endpoints_for(
             clusters!(desc::DescHandler::CLUSTER, LockRange::CLUSTER, Labels::CLUSTER),
         ));
     }
+    let selects = [
+        (extras::RADIANT_DURATION, boiler.radiant_duration),
+        (extras::DHW_TARGET, boiler.dhw_target),
+        (extras::LIVE_SUPPLY_LIMIT, boiler.live_supply),
+    ];
+    for (id, _) in selects.into_iter().filter(|&(_, offered)| offered) {
+        endpoints.push(Endpoint::new(
+            id,
+            devices!(DEV_TYPE_MODE_SELECT),
+            clusters!(desc::DescHandler::CLUSTER, FanSchedule::CLUSTER, Labels::CLUSTER),
+        ));
+    }
+    if boiler.telemetry {
+        for &(id, _, _) in extras::BOILER_TEMPERATURES {
+            let clusters: &'static [rs_matter::dm::Cluster<'static>] = if id == boiler::ENDPOINT {
+                clusters!(
+                    desc::DescHandler::CLUSTER,
+                    identify::CLUSTER,
+                    Backplate::CLUSTER,
+                    Labels::CLUSTER,
+                    boiler::CLUSTER
+                )
+            } else {
+                clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, Backplate::CLUSTER, Labels::CLUSTER)
+            };
+            endpoints.push(Endpoint::new(id, devices!(DEV_TYPE_TEMPERATURE_SENSOR), clusters));
+        }
+    }
     endpoints.sort_by_key(|e| e.id);
     endpoints
 }
@@ -1008,8 +1093,12 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag>(
         (extras::AUX_LOCKOUT, "Aux heat lockout"),
         (extras::COMPRESSOR_LOCKOUT, "Compressor lockout"),
         (extras::LOCK_LOW, "Temperature lock low"),
+        (extras::LIVE_SUPPLY_LIMIT, "Maximum supply temperature"),
+        (extras::DHW_TARGET, "DHW Target Temperature"),
+        (extras::RADIANT_DURATION, "True Radiant Max Duration"),
         (extras::LOCK_HIGH, "Temperature lock high"),
     ];
+    names.extend(extras::BOILER_TEMPERATURES.iter().map(|&(id, _, name)| (id, name)));
     names.extend(switches.iter().map(|s| (s.endpoint, s.name)));
     (
         node,
@@ -1073,11 +1162,18 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag>(
                 Async(ui_config::HandlerAdaptor(Display { dataver: Dataver::new_rand(&mut rand), nest: nest.clone() })),
             )
             .chain(
-                |e, c| e == BACKPLATE && c == Backplate::CLUSTER.id,
+                |e, c| {
+                    (e == BACKPLATE || extras::BOILER_TEMPERATURES.iter().any(|x| x.0 == e))
+                        && c == Backplate::CLUSTER.id
+                },
                 Async(temperature_measurement::HandlerAdaptor(Backplate {
                     dataver: Dataver::new_rand(&mut rand),
                     nest: nest.clone(),
                 })),
+            )
+            .chain(
+                |e, c| e == boiler::ENDPOINT && c == boiler::CLUSTER.id,
+                Async(boiler::Boiler { dataver: Dataver::new_rand(&mut rand), watch: nest.bridge.opentherm.clone() }),
             )
             .chain(
                 |e, c| e == BATTERY && c == Battery::CLUSTER.id,
@@ -1126,7 +1222,11 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag>(
                 })),
             )
             .chain(
-                |e, c| (FAN_SCHEDULE..FAN_SCHEDULE + 3).contains(&e) && c == FanSchedule::CLUSTER.id,
+                |e, c| {
+                    ((FAN_SCHEDULE..FAN_SCHEDULE + 3).contains(&e)
+                        || matches!(e, extras::RADIANT_DURATION | extras::DHW_TARGET | extras::LIVE_SUPPLY_LIMIT))
+                        && c == FanSchedule::CLUSTER.id
+                },
                 Async(mode_select::HandlerAdaptor(FanSchedule {
                     dataver: Dataver::new_rand(&mut rand),
                     nest: nest.clone(),
@@ -1621,6 +1721,37 @@ mod tests {
             ),
             [0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 56, 57]
         );
+    }
+
+    #[test]
+    fn boiler_temperatures_add_distinct_endpoints() {
+        let mut shape = Shape::of(&nest(crate::fields! {}, crate::fields! {}));
+        let before = shape.endpoints(false, false);
+        shape.boiler.telemetry = true;
+        let after = shape.endpoints(false, false);
+        assert!(after.windows(2).all(|pair| pair[0] < pair[1]));
+        for &(id, key, _) in extras::BOILER_TEMPERATURES {
+            assert!(!before.contains(&id) && after.contains(&id));
+            assert!(crate::opentherm::METRICS.iter().any(|metric| metric.key == key && metric.unit == "°C"));
+        }
+    }
+
+    #[test]
+    fn known_boiler_endpoints_survive_startup_without_enabling_writes() {
+        let unit = nest(crate::fields! {"radiant_control_enabled"=>true}, crate::fields! {"can_heat"=>true});
+        let previous = [64, 75, 76, 77];
+        let shape = Shape::of(&unit).retain_boiler(&previous);
+        let endpoints = shape.endpoints(false, false);
+        assert!(previous.iter().all(|id| endpoints.contains(id)));
+        assert!(!endpoints.contains(&extras::LIVE_SUPPLY_LIMIT));
+        assert_eq!(shape.switches.iter().filter(|s| s.endpoint == extras::TRUE_RADIANT).count(), 1);
+        for (key, target) in [
+            ("opentherm_hot_water_target", "50"),
+            ("radiant_control_enabled", "ON"),
+            ("opentherm_live_supply_limit", "65"),
+        ] {
+            assert!(unit.apply(key, target).is_err());
+        }
     }
 
     #[test]

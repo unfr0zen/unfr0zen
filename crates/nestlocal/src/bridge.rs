@@ -8,6 +8,8 @@
 //!                                      broker has nestlocal, else offline
 //!                                      (retained, will)
 //!   <prefix>/<serial>/state            the computed state (retained)
+//!   <prefix>/<serial>/opentherm/state  read-only boiler state (retained)
+//!   <prefix>/<serial>/opentherm/availability  freshness of boiler diagnostics
 //!   <prefix>/<serial>/raw/<bucket>     each bucket, whole (retained)
 //!   <prefix>/<serial>/heating_times    the schedule by day, schedule.rs's
 //!                                      shown (retained); set/heating_times
@@ -73,6 +75,9 @@ pub struct Bridge {
     updates: OnceLock<Arc<crate::update::Updates>>,
     /// Motion seen lately, from nlclient's event log (occupancy.rs).
     pub occupancy: Arc<Occupancy>,
+    /// Boiler measurements collected by stock nlclient.
+    pub opentherm: Arc<crate::opentherm::Watch>,
+    boiler_published: Mutex<Option<crate::opentherm::Snapshot>>,
     /// Motion seen elsewhere, handed to nlclient, where the unit has a
     /// backplate UART for it (motion.rs).
     pub motion: OnceLock<Arc<crate::motion::Motion>>,
@@ -131,6 +136,8 @@ impl Bridge {
             themes: OnceLock::new(),
             updates: OnceLock::new(),
             occupancy: Arc::new(Occupancy::default()),
+            opentherm: Arc::new(crate::opentherm::Watch::default()),
+            boiler_published: Mutex::new(None),
             motion: OnceLock::new(),
             brightness: Arc::new(crate::brightness::Watch::default()),
             power: Arc::new(crate::power::Watch::default()),
@@ -178,6 +185,21 @@ impl Bridge {
     /// regulates: nlclient updates shared's only in steps of half a degree.
     pub fn state(&self, dev: &Fields, sh: &Fields) -> Fields {
         let mut s = state(dev, sh);
+        // The boiler's controls, each only while it can be used.
+        let boiler = self.opentherm.snapshot();
+        let radiant = boiler.true_radiant(dev);
+        let controls: [(&str, Option<Value>); 5] = [
+            ("radiant_control_enabled", radiant.then(|| dev["radiant_control_enabled"].clone())),
+            ("true_radiant_max_duration", radiant.then(|| radiant_hours(dev).into())),
+            ("opentherm_hot_water_target", boiler.hot_water_limits(dev).map(|_| dev["hot_water_temperature"].clone())),
+            ("opentherm_live_supply_limit", boiler.live_supply.map(|(now, _, _)| now.into())),
+            ("opentherm_supply_write_status", boiler.live_status.map(Value::from)),
+        ];
+        for (key, value) in controls {
+            if let Some(value) = value {
+                s.insert(key.into(), value);
+            }
+        }
         let schedule = self.schedule_status();
         s.insert("schedule_enabled".into(), schedule.enabled.into());
         s.insert("hold".into(), schedule.hold_until.is_some().into());
@@ -261,6 +283,12 @@ impl Bridge {
         self.store.watch(move |o| bridge.changed(o));
         let bridge = Arc::downgrade(self);
         self.occupancy.on_change(move || {
+            if let Some(bridge) = bridge.upgrade() {
+                bridge.publish_state();
+            }
+        });
+        let bridge = Arc::downgrade(self);
+        self.opentherm.on_change("mqtt", move || {
             if let Some(bridge) = bridge.upgrade() {
                 bridge.publish_state();
             }
@@ -401,6 +429,7 @@ impl Bridge {
         logf!("mqtt: connected");
         *self.announced.lock().unwrap() = None;
         *self.hot_water_times.lock().unwrap() = None;
+        *self.boiler_published.lock().unwrap() = None;
         if let Some(c) = self.mqtt.get() {
             c.subscribe(&format!("{}/set/#", self.base));
             c.subscribe("homeassistant/status");
@@ -421,6 +450,7 @@ impl Bridge {
                 // if it may have missed the last.
                 self.naming.lock().unwrap().home_assistant_started();
                 *self.announced.lock().unwrap() = None;
+                *self.boiler_published.lock().unwrap() = None;
                 self.publish_state();
             }
         } else if topic == format!("{}/set/update", self.base) {
@@ -453,10 +483,19 @@ impl Bridge {
         }
     }
 
-    /// Whether the connection, or an update it asked for, needs the unit
+    /// Whether `topic` sets the boiler's supply limit. A retained one is an
+    /// old command the broker replays on every subscription, which must not
+    /// move the boiler's limit again: the handler drops it.
+    fn supply_command(&self, topic: &str) -> bool {
+        topic.strip_prefix(&self.base) == Some("/set/opentherm_live_supply_limit")
+    }
+
+    /// Whether the connection, an update or a supply write needs the unit
     /// awake for now (wake.rs).
     pub fn holds_awake(&self) -> bool {
-        self.mqtt.get().is_some_and(mqtt::Client::holds_awake) || self.updates.get().is_some_and(|u| u.installing())
+        self.mqtt.get().is_some_and(mqtt::Client::holds_awake)
+            || self.updates.get().is_some_and(|u| u.installing())
+            || self.opentherm.writing()
     }
 
     fn publish_availability(&self, alive: bool) {
@@ -528,7 +567,8 @@ impl Bridge {
     }
 
     /// What nlclient runs with since heatlink.rs restarted it.
-    fn publish_state(&self) {
+    pub(crate) fn publish_state(&self) {
+        self.publish_boiler();
         let buckets = self.buckets();
         let (Some(dev), Some(sh)) = (buckets.get("device"), buckets.get("shared")) else {
             return; // the unit has not reported yet
@@ -537,6 +577,21 @@ impl Bridge {
         let shown = self.shown(dev, sh);
         self.publish(&format!("{}/state", self.base), true, Value::Object(shown).to_string().as_bytes());
         self.publish_hot_water_times(dev);
+    }
+
+    /// The boiler is a linked device, with its own state and freshness.
+    fn publish_boiler(&self) {
+        let snapshot = self.opentherm.snapshot();
+        let mut last = self.boiler_published.lock().unwrap();
+        if last.as_ref() == Some(&snapshot) {
+            return;
+        }
+        let state = Value::Object(snapshot.values.clone()).to_string();
+        let sent = self.publish(&format!("{}/opentherm/state", self.base), true, state.as_bytes());
+        let available = if snapshot.available() { b"online".as_slice() } else { b"offline".as_slice() };
+        if self.publish(&format!("{}/opentherm/availability", self.base), true, available) && sent {
+            *last = Some(snapshot);
+        }
     }
 
     /// The hot water schedule, only on a unit with hot water control: an
@@ -612,14 +667,17 @@ impl Bridge {
         }
         let Names { device: name, root } = names;
         let id = Names::default_for(&self.serial).root;
-        let device = fields! {
+        let mut device = fields! {
             "identifiers" => vec![id.clone()],
             "name" => name,
             "manufacturer" => "Google Nest",
-            "model" => dev.get("model_version").cloned().unwrap_or(Value::Null),
-            "sw_version" => dev.get("current_version").cloned().unwrap_or(Value::Null),
             "serial_number" => self.serial.clone(),
         };
+        for (field, key) in [("model", "model_version"), ("sw_version", "current_version")] {
+            if let Some(value) = dev.get(key).and_then(Value::as_str) {
+                device.insert(field.into(), value.into());
+            }
+        }
         let st = format!("{}/state", self.base);
         let set = format!("{}/set/", self.base);
         let mut configs = BTreeMap::new(); // discovery topic -> config
@@ -873,7 +931,28 @@ impl Bridge {
         sw(&mut add, "learning_mode", "Auto-Schedule", "mdi:school");
         sw(&mut add, "auto_away_enable", "Home/Away Assist", "mdi:home-account");
         sw(&mut add, "sunlight_correction_enabled", "Sunblock", "mdi:weather-sunny");
-        sw(&mut add, "preconditioning_enabled", "Early-On", "mdi:clock-fast");
+        let boiler_state = self.opentherm.snapshot();
+        // With True Radiant, Early-On is the cooling's alone.
+        let radiant = boiler_state.true_radiant(dev);
+        if can_cool || !radiant {
+            sw(&mut add, "preconditioning_enabled", "Early-On", "mdi:clock-fast");
+        }
+        if radiant {
+            sw(&mut add, "radiant_control_enabled", "True Radiant", "mdi:heating-coil");
+        }
+        if radiant && radiant_hours(dev).is_some() {
+            let topic = "true_radiant_max_duration";
+            add(
+                "number",
+                topic,
+                "True Radiant early start limit",
+                fields! {
+                    "command_topic" => format!("{set}{topic}"), "value_template" => tmpl(topic),
+                    "min" => 0, "max" => 5, "step" => 1, "mode" => "box",
+                    "unit_of_measurement" => "h", "device_class" => "duration", "entity_category" => "config",
+                },
+            );
+        }
         if truthy(dev.get("has_hot_water_control")) {
             add(
                 "switch",
@@ -1194,6 +1273,105 @@ impl Bridge {
             );
         }
 
+        if boiler_state.compatible() {
+            use crate::opentherm::Kind;
+            // The boiler is a device of its own, reached through the thermostat.
+            let thermostat = device["name"].as_str().unwrap_or("Nest");
+            let boiler = fields! {
+                "name" => format!("{thermostat} Domestic hot water"), "model" => "Domestic hot water via Heat Link (OpenTherm)",
+                "identifiers" => [format!("{id}_boiler")], "via_device" => id.as_str(),
+            };
+            if let Some((low, high)) = boiler_state.hot_water_limits(dev) {
+                let telemetry = format!("{}/opentherm/state", self.base);
+                for (key, device_info) in [("dhw", device.clone()), ("boiler_dhw", boiler.clone())] {
+                    add(
+                        "climate",
+                        key,
+                        "Domestic hot water",
+                        fields! {
+                            "device" => Value::Object(device_info), "icon" => "mdi:faucet",
+                            "state_topic" => Value::Null, "availability_topic" => Value::Null,
+                            "availability" => serde_json::json!([
+                                {"topic": format!("{}/availability", self.base)},
+                                {"topic": format!("{}/opentherm/availability", self.base)}
+                            ]), "availability_mode" => "all",
+                            "modes" => ["heat"], "mode_state_topic" => st.clone(), "mode_state_template" => "heat",
+                            "action_topic" => telemetry.clone(),
+                            "action_template" => "{{ {true: 'heating', false: 'idle'}.get(value_json.get('hot_water'), 'None') }}",
+                            "current_temperature_topic" => telemetry.clone(),
+                            "current_temperature_template" => "{{ value_json.get('hot_water_temperature') }}",
+                            "temperature_state_topic" => st.clone(), "temperature_state_template" => tmpl("opentherm_hot_water_target"),
+                            "temperature_command_topic" => format!("{set}opentherm_hot_water_target"),
+                            "temperature_unit" => "C", "temp_step" => 1, "precision" => num(0.1), "min_temp" => low, "max_temp" => high
+                        },
+                    );
+                }
+            }
+            if let Some((_, low, high)) = boiler_state.live_supply {
+                add(
+                    "number",
+                    "opentherm_live_supply_limit",
+                    "Maximum supply temperature",
+                    fields! {
+                        "device"=>Value::Object(boiler.clone()), "entity_category"=>"config",
+                        "command_topic"=>format!("{set}opentherm_live_supply_limit"), "value_template"=>tmpl("opentherm_live_supply_limit"),
+                        "min"=>low,"max"=>high,"step"=>1,"unit_of_measurement"=>"°C","device_class"=>"temperature"
+                    },
+                );
+            }
+            if boiler_state.live_status.is_some() {
+                add(
+                    "sensor",
+                    "opentherm_supply_write_status",
+                    "Supply limit write status",
+                    fields! {
+                        "device"=>Value::Object(boiler.clone()),"entity_category"=>"diagnostic","value_template"=>tmpl("opentherm_supply_write_status")
+                    },
+                );
+            }
+            for metric in crate::opentherm::METRICS {
+                let key = format!("opentherm_{}", metric.key);
+                let binary = matches!(metric.kind, Kind::Flag | Kind::Boolean);
+                let value = format!("value_json.{}", metric.key);
+                let template = if binary {
+                    format!("{{{{ None if {value} is none else ('ON' if {value} else 'OFF') }}}}")
+                } else {
+                    format!("{{{{ {value} }}}}")
+                };
+                let mut extra = fields! {
+                    "device" => Value::Object(boiler.clone()),
+                    "state_topic" => format!("{}/opentherm/state", self.base),
+                    "value_template" => template,
+                };
+                if let Some(category) = metric.category {
+                    extra.insert("entity_category".into(), category.into());
+                }
+                if metric.live() {
+                    extra.insert("availability_topic".into(), Value::Null);
+                    extra.insert(
+                        "availability".into(),
+                        serde_json::json!([
+                            {"topic": format!("{}/availability", self.base)},
+                            {"topic": format!("{}/opentherm/availability", self.base)}
+                        ]),
+                    );
+                    extra.insert("availability_mode".into(), "all".into());
+                }
+                if !metric.unit.is_empty() {
+                    extra.insert("unit_of_measurement".into(), metric.unit.into());
+                }
+                if !metric.class.is_empty() {
+                    extra.insert("device_class".into(), metric.class.into());
+                }
+                if metric.kind == Kind::Counter {
+                    extra.insert("state_class".into(), "total_increasing".into());
+                } else if metric.measurement() {
+                    extra.insert("state_class".into(), "measurement".into());
+                }
+                add(if binary { "binary_sensor" } else { "sensor" }, &key, metric.name, extra);
+            }
+        }
+
         if rename {
             self.rename(configs.into_keys(), root);
             return;
@@ -1201,6 +1379,10 @@ impl Bridge {
         // Publish what changed; remove what the equipment no longer offers.
         let old = self.announced.lock().unwrap().replace(configs.clone()).unwrap_or_default();
         if old.is_empty() {
+            // Announced again below if offered; the next-start supply limit is gone.
+            for key in ["opentherm_hot_water_target", "opentherm_boiler_dhw_target", "opentherm_supply_limit"] {
+                self.publish(&format!("{}/number/{id}/{key}/config", self.discovery), true, b"");
+            }
             // Only the numeric boost entity owns this setting.
             for component in ["select", "switch"] {
                 self.publish(&format!("{}/{component}/{id}/hot_water_boost/config", self.discovery), true, b"");
@@ -1256,7 +1438,10 @@ impl mqtt::Handler for Bridge {
     fn connected(&self) {
         Bridge::connected(self);
     }
-    fn message(&self, topic: &str, payload: &[u8]) {
+    fn message(&self, topic: &str, payload: &[u8], retained: bool) {
+        if retained && self.supply_command(topic) {
+            return logf!("mqtt: {topic}: ignored a retained supply limit, publish it unretained");
+        }
         Bridge::message(self, topic, payload);
     }
 }
@@ -1399,6 +1584,13 @@ pub fn eco_targets(state: &Fields) -> Option<(Option<f64>, Option<f64>)> {
 fn rfc3339(t: f64) -> Value {
     chrono::DateTime::from_timestamp(t as i64, 0)
         .map_or(Value::Null, |t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string().into())
+}
+
+/// How long True Radiant may start heating early, in whole hours as the
+/// thermostat's menu offers them (0-5); the bucket keeps seconds.
+pub(crate) fn radiant_hours(dev: &Fields) -> Option<u8> {
+    let stored = dev.get("max_nighttime_preconditioning_seconds").and_then(Value::as_f64)?;
+    (0..=5u8).find(|&hours| f64::from(hours) * 3600.0 == stored)
 }
 
 /// What the entities show, from the device and shared buckets.
@@ -1576,6 +1768,20 @@ pub mod tests {
         match canonical(v) {
             Value::Object(m) => m,
             _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn only_the_supply_limit_command_is_kept_from_retained_replays() {
+        let b = test_bridge();
+        assert!(b.supply_command("nestlocal/S/set/opentherm_live_supply_limit"));
+        for topic in [
+            "nestlocal/T/set/opentherm_live_supply_limit",
+            "nestlocal/S/set/mode",
+            "nestlocal/S/set/opentherm_hot_water_target",
+            "homeassistant/status",
+        ] {
+            assert!(!b.supply_command(topic), "{topic}");
         }
     }
 
@@ -2219,6 +2425,77 @@ pub mod tests {
         tokio::time::timeout(Duration::from_secs(5), read).await.expect("no such publish")
     }
 
+    #[test]
+    fn opentherm_has_separate_state_and_discovery() {
+        use crate::eventlog::Reader;
+        let b = test_bridge();
+        let dev = Fields::new();
+        let sh = Fields::new();
+        b.announce(&dev, &sh);
+        assert!(!b.announced.lock().unwrap().as_ref().unwrap().keys().any(|t| t.contains("/opentherm_")));
+        let now = chrono::Utc::now();
+        let logged = now.format("%Y-%m-%dT%H:%M:%S");
+        b.opentherm.line(&format!(
+            r#"{logged} %RemoteModulatingBoilerInfo {{"fields":[{{"name":"OpenThermCapable","type":"boolean"}}]}}"#
+        ));
+        b.opentherm.line(&format!("{logged} RemoteModulatingBoilerInfo true"));
+        b.opentherm.line(&format!(
+            r#"{logged} %RemoteModulatingBoilerDiag {{"fields":[{{"name":"Timestamp","type":"integer"}},{{"name":"SourceOn","type":["integer","null"]}},{{"name":"BoilerSupplyWaterOutTemp","type":["decimal","null"]}}]}}"#
+        ));
+        b.opentherm.line(&format!("{logged} RemoteModulatingBoilerDiag {} 1 55.5", now.timestamp()));
+        b.opentherm.tick(now.timestamp());
+        let snapshot = b.opentherm.snapshot();
+        assert!(snapshot.online);
+        assert_eq!(snapshot.values["flow_temperature"], json!(55.5));
+        assert!(snapshot.values["pressure"].is_null());
+        assert!(!b.shown(&dev, &sh).contains_key("flow_temperature"));
+        b.announce(&dev, &sh);
+        let configs = b.announced.lock().unwrap().clone().unwrap();
+        assert_eq!(configs.keys().filter(|t| t.contains("/opentherm_")).count(), crate::opentherm::METRICS.len());
+        let config: Value =
+            serde_json::from_str(&configs["homeassistant/binary_sensor/nestlocal_s/opentherm_flame/config"]).unwrap();
+        assert_eq!(config["device"]["identifiers"], json!(["nestlocal_s_boiler"]));
+        assert_eq!(config["device"]["via_device"], "nestlocal_s");
+        assert_eq!(config["state_topic"], "nestlocal/S/opentherm/state");
+        assert_eq!(config["availability_mode"], "all");
+        assert!(config.get("command_topic").is_none());
+        assert!(config.get("availability_topic").is_none());
+        let counter: Value =
+            serde_json::from_str(&configs["homeassistant/sensor/nestlocal_s/opentherm_burner_hours/config"]).unwrap();
+        assert_eq!(counter["state_class"], "total_increasing");
+        assert_eq!(counter["availability_topic"], "nestlocal/S/availability");
+
+        let fields = [
+            ("OpenThermCapable", "boolean"),
+            ("DomesticHotWaterCapable", "integer"),
+            ("DomesticHotWaterTankless", "integer"),
+            ("DomesticHotWaterMinSetpoint", "decimal"),
+            ("DomesticHotWaterMaxSetpoint", "decimal"),
+        ]
+        .map(|(name, ty)| json!({"name": name, "type": ty}));
+        b.opentherm.line(&format!("{logged} %RemoteModulatingBoilerInfo {}", json!({"fields": fields})));
+        b.opentherm.line(&format!("{logged} RemoteModulatingBoilerInfo true 1 1 42 60"));
+        b.opentherm.tick(now.timestamp());
+        let dev = fields! {"has_hot_water_temperature" => true, "hot_water_temperature" => 50};
+        b.store.merge("device.S", &dev, 0, 0, true);
+        b.announce(&dev, &sh);
+        for key in ["dhw", "boiler_dhw"] {
+            let topic = format!("homeassistant/climate/nestlocal_s/{key}/config");
+            let config: Value = serde_json::from_str(&b.announced.lock().unwrap().as_ref().unwrap()[&topic]).unwrap();
+            assert!(config["device"].get("sw_version").is_none());
+            assert!(!config["device"].get("model").is_some_and(Value::is_null));
+            assert_eq!(config["current_temperature_topic"], "nestlocal/S/opentherm/state");
+            assert_eq!(config["temperature_state_topic"], "nestlocal/S/state");
+            assert_eq!(config["temperature_command_topic"], "nestlocal/S/set/opentherm_hot_water_target");
+            assert_eq!((config["min_temp"].as_i64(), config["max_temp"].as_i64()), (Some(42), Some(60)));
+        }
+        b.apply("mqtt", "opentherm_hot_water_target", "52.0").unwrap();
+        assert_eq!(b.store.get("device.S").unwrap().value["hot_water_temperature"], 52);
+        for invalid in ["52.5", "61"] {
+            assert!(b.apply("mqtt", "opentherm_hot_water_target", invalid).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn numeric_boost_discovery_retires_legacy_control_types() {
         let b = test_bridge();
@@ -2231,6 +2508,11 @@ pub mod tests {
         let mut buf = bytes::BytesMut::new();
         crate::mqtt::tests::read_packet(&mut conn, &mut buf).await;
         tokio::io::AsyncWriteExt::write_all(&mut conn, &[0x20, 2, 0, 0]).await.unwrap();
+        let (_, payload, retain) = published(&mut conn, &mut buf, |t, _| {
+            t == "homeassistant/number/nestlocal_s/opentherm_supply_limit/config"
+        })
+        .await;
+        assert!(payload.is_empty() && retain, "the next-start supply limit is removed");
         let (_, payload, retain) =
             published(&mut conn, &mut buf, |t, _| t == "homeassistant/select/nestlocal_s/hot_water_boost/config").await;
         assert!(payload.is_empty() && retain);

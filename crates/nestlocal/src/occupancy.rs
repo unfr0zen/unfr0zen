@@ -17,21 +17,10 @@
 //! read where nlclient writes it: its uploads come about every 20 minutes.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufRead, BufReader, Seek};
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Mutex;
 
-use crate::logf;
-
-/// nlclient's event log, rotated by renaming: a new file takes the name.
-pub const EVENT_LOG: &str = "/nestlabs/var/log/nlevent";
 /// How long a detection keeps the unit occupied, seconds.
 pub const HOLD: i64 = 15 * 60;
-/// How often the log is read for new lines, and the hold checked.
-const POLL: Duration = Duration::from_secs(2);
 /// The buffered motion readings.
 const BUFFERS: [&str; 2] = ["BufferedPassiveInfrared", "BufferedNearPir"];
 
@@ -139,68 +128,25 @@ fn detection(line: &str, columns: &HashMap<String, Columns>) -> Option<i64> {
     Some(t.and_utc().timestamp())
 }
 
-/// Follows the event log on a thread of its own, from the start of the
-/// current file (its detections set the state at start), into each new one.
-pub fn watch(occupancy: Arc<Occupancy>, path: PathBuf) {
-    std::thread::spawn(move || {
-        let mut missing = false;
-        loop {
-            let file = match File::open(&path) {
-                Ok(f) => f,
-                Err(e) => {
-                    if !missing {
-                        logf!("occupancy: {}: {e}", path.display());
-                        missing = true;
-                    }
-                    occupancy.update(chrono::Utc::now().timestamp());
-                    std::thread::sleep(POLL);
-                    continue;
-                }
-            };
-            missing = false;
-            follow(&occupancy, file, &path);
-        }
-    });
-}
+impl crate::eventlog::Reader for Occupancy {
+    fn line(&self, line: &str) {
+        self.line(line);
+        self.update(chrono::Utc::now().timestamp());
+    }
 
-/// Reads one file of the log until it is no longer the one at path.
-fn follow(occupancy: &Occupancy, file: File, path: &PathBuf) {
-    let Ok(inode) = file.metadata().map(|m| m.ino()) else {
-        return;
-    };
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => {
-                occupancy.update(chrono::Utc::now().timestamp());
-                std::thread::sleep(POLL);
-                let position = reader.stream_position().unwrap_or(0);
-                match std::fs::metadata(path) {
-                    Ok(m) if m.ino() == inode && m.len() >= position => {}
-                    _ => return, // rotated, or cut short: reopen
-                }
-            }
-            Ok(_) if line.ends_with('\n') => {
-                occupancy.line(&line);
-                occupancy.update(chrono::Utc::now().timestamp());
-            }
-            // Half a line: nlclient is still writing it.
-            Ok(n) => {
-                let _ = reader.seek_relative(-(n as i64));
-                std::thread::sleep(POLL);
-            }
-            Err(_) => return,
-        }
+    fn tick(&self, now: i64) {
+        self.update(now);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eventlog::{watch, POLL};
     use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn detections_are_read_from_realtimeoccupancy_lines() {
@@ -263,6 +209,19 @@ mod tests {
     }
 
     #[test]
+    fn a_complete_detection_notifies_before_the_next_poll() {
+        let o = Occupancy::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        o.on_change(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        });
+        let t = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S");
+        crate::eventlog::Reader::line(&o, &format!("{t} RealTimeOccupancy {t}"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn the_log_is_followed_across_half_lines_and_rotation() {
         let dir = std::env::temp_dir().join(format!("nestlocal-occupancy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -274,7 +233,7 @@ mod tests {
         };
         std::fs::write(&path, "2026-11-10T00:00:01 BufferedNearPir 2026-11-10T00:00:01 5 15\n").unwrap();
         let o = Arc::new(Occupancy::default());
-        watch(o.clone(), path.clone());
+        watch(vec![o.clone()], path.clone());
         std::thread::sleep(Duration::from_millis(300));
         assert!(!o.occupied());
 

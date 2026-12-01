@@ -63,6 +63,7 @@ pub fn build(source: &[u8], object: &[u8], sections: &[super::menu::Section]) ->
     ]);
     externals.extend(menu_bindings.clone());
     externals.entry("native_rename".into()).or_insert(0);
+    externals.entry("native_ot_supply_set".into()).or_insert(0);
     let handover = discovery::handover(&discovery);
     externals.extend(discovery::handover_externals(&discovery));
     let fb = discovery.framebuffer.as_ref().filter(|_| handover == 2);

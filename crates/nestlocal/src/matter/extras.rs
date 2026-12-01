@@ -20,7 +20,25 @@ use rs_matter::with;
 use super::{failed, Nest, THERMOSTAT};
 use crate::bridge;
 
+pub const TRUE_RADIANT: u16 = 75;
+pub const LIVE_SUPPLY_LIMIT: u16 = 79;
+pub const DHW_TARGET: u16 = 77;
+pub const RADIANT_DURATION: u16 = 76;
 pub const BACKPLATE: u16 = 2;
+
+pub const BOILER_TEMPERATURES: &[(u16, &str, &str)] = &[
+    (64, "flow_temperature", "Boiler flow temperature"),
+    (65, "return_temperature", "Boiler return temperature"),
+    (66, "hot_water_temperature", "Boiler hot water temperature"),
+    (67, "outdoor_temperature", "Boiler outdoor temperature"),
+    (68, "requested_flow_temperature", "Requested boiler flow"),
+    (69, "max_supply_temperature", "Maximum supply temperature"),
+    (70, "controller_boiler_temperature", "Controller boiler temperature"),
+    (71, "heating_min_setpoint", "Minimum heating setpoint"),
+    (72, "heating_max_setpoint", "Maximum heating setpoint"),
+    (73, "hot_water_min_setpoint", "Minimum hot water setpoint"),
+    (74, "hot_water_max_setpoint", "Maximum hot water setpoint"),
+];
 pub const BATTERY: u16 = 3;
 pub const FAN: u16 = 4;
 pub const FAN_TIMER: u16 = 5;
@@ -75,6 +93,9 @@ pub struct Switch {
     pub name: &'static str,
 }
 
+pub const RADIANT_SWITCH: Switch =
+    Switch { endpoint: TRUE_RADIANT, key: "radiant_control_enabled", name: "True Radiant" };
+
 /// The switches this unit's equipment has, as MQTT discovery offers them.
 pub fn switches(nest: &Nest) -> Vec<Switch> {
     let view = nest.view();
@@ -124,6 +145,9 @@ pub fn switches(nest: &Nest) -> Vec<Switch> {
     }
     if view.device_flag("has_emer_heat") {
         switches.push(Switch { endpoint: EMERGENCY_HEAT, key: "emer_heat_enable", name: "Emergency heat mode" });
+    }
+    if nest.bridge.opentherm.snapshot().true_radiant(&view.dev) {
+        switches.push(RADIANT_SWITCH);
     }
     switches
 }
@@ -253,16 +277,29 @@ impl temperature_measurement::ClusterHandler for Backplate {
 
     dataver!();
 
-    fn measured_value(&self, _ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
+    fn measured_value(&self, ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
+        if let Some(&(_, key, _)) = BOILER_TEMPERATURES.iter().find(|x| x.0 == ctx.attr().endpoint_id) {
+            let value = self
+                .nest
+                .bridge
+                .opentherm
+                .snapshot()
+                .values
+                .get(key)
+                .and_then(|v| v.as_f64())
+                .map(|c| (c * 100.0).round())
+                .filter(|v| (-27315.0..=32767.0).contains(v));
+            return Ok(Nullable::new(value.map(|v| v as i16)));
+        }
         Ok(Nullable::new(self.nest.view().device_centi("backplate_temperature")))
     }
 
-    fn min_measured_value(&self, _ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
-        Ok(Nullable::some(-1000))
+    fn min_measured_value(&self, ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
+        Ok(Nullable::new((ctx.attr().endpoint_id == BACKPLATE).then_some(-1000)))
     }
 
-    fn max_measured_value(&self, _ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
-        Ok(Nullable::some(6000))
+    fn max_measured_value(&self, ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
+        Ok(Nullable::new((ctx.attr().endpoint_id == BACKPLATE).then_some(6000)))
     }
 }
 
@@ -822,20 +859,51 @@ pub struct FanSchedule {
 struct ScheduleSetting {
     name: &'static str,
     command: &'static str,
+    first_mode: u8,
     choices: Vec<(String, String)>,
 }
 
 impl FanSchedule {
-    fn setting(endpoint: u16) -> Result<ScheduleSetting, Error> {
+    fn setting(&self, endpoint: u16) -> Result<ScheduleSetting, Error> {
         let hours = |name, command| ScheduleSetting {
             name,
             command,
+            first_mode: 0,
             choices: (0..24).map(|h| (format!("{h:02}:00"), h.to_string())).collect(),
         };
         match endpoint {
+            DHW_TARGET | LIVE_SUPPLY_LIMIT => {
+                let (name, command, low, high) = if endpoint == DHW_TARGET {
+                    let (low, high) = self
+                        .nest
+                        .bridge
+                        .opentherm
+                        .snapshot()
+                        .hot_water_limits(&self.nest.view().dev)
+                        .ok_or(ErrorCode::InvalidInState)?;
+                    ("DHW Target Temperature", "opentherm_hot_water_target", low, high)
+                } else {
+                    let (_, low, high) =
+                        self.nest.bridge.opentherm.snapshot().live_supply.ok_or(ErrorCode::InvalidInState)?;
+                    ("Maximum supply temperature", "opentherm_live_supply_limit", low as i32, high as i32)
+                };
+                Ok(ScheduleSetting {
+                    name,
+                    command,
+                    first_mode: low as u8,
+                    choices: (low..=high).map(|c| (format!("{c} °C"), c.to_string())).collect(),
+                })
+            }
+            RADIANT_DURATION => Ok(ScheduleSetting {
+                name: "True Radiant Max Duration",
+                command: "true_radiant_max_duration",
+                first_mode: 0,
+                choices: (0..=5).map(|h| (format!("{h} h"), h.to_string())).collect(),
+            }),
             FAN_SCHEDULE => Ok(ScheduleSetting {
                 name: "Fan schedule run time",
                 command: "fan_schedule_minutes",
+                first_mode: 0,
                 choices: bridge::FAN_SCHEDULE_MINUTES.iter().map(|m| (format!("{m} min/h"), m.to_string())).collect(),
             }),
             e if e == FAN_SCHEDULE + 1 => Ok(hours("Fan schedule start", "fan_schedule_start")),
@@ -848,6 +916,34 @@ impl FanSchedule {
         let view = self.nest.view();
         let hour = |field: &str| view.device_number(field).map_or(0, |s| (s / 3600.0) as u8 % 24);
         match endpoint {
+            LIVE_SUPPLY_LIMIT => self
+                .nest
+                .bridge
+                .opentherm
+                .snapshot()
+                .live_supply
+                .map(|s| s.0 as u8)
+                .ok_or(ErrorCode::InvalidInState.into()),
+            DHW_TARGET => {
+                let (low, high) = self
+                    .nest
+                    .bridge
+                    .opentherm
+                    .snapshot()
+                    .hot_water_limits(&view.dev)
+                    .ok_or(ErrorCode::InvalidInState)?;
+                let target = view.device_number("hot_water_temperature").ok_or(ErrorCode::InvalidInState)?;
+                if target.fract() != 0.0 || !(f64::from(low)..=f64::from(high)).contains(&target) {
+                    return Err(ErrorCode::InvalidInState.into());
+                }
+                Ok(target as u8)
+            }
+            RADIANT_DURATION => {
+                if !self.nest.bridge.opentherm.snapshot().true_radiant(&view.dev) {
+                    return Err(ErrorCode::InvalidInState.into());
+                }
+                bridge::radiant_hours(&view.dev).ok_or(ErrorCode::InvalidInState.into())
+            }
             FAN_SCHEDULE => {
                 let minutes = view.device_number("fan_duty_cycle").map_or(60.0, |s| s / 60.0);
                 Ok(bridge::FAN_SCHEDULE_MINUTES
@@ -870,7 +966,7 @@ impl mode_select::ClusterHandler for FanSchedule {
     dataver!();
 
     fn description<P: TLVBuilderParent>(&self, ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set(Self::setting(ctx.attr().endpoint_id)?.name)
+        builder.set(self.setting(ctx.attr().endpoint_id)?.name)
     }
 
     fn standard_namespace(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
@@ -885,7 +981,9 @@ impl mode_select::ClusterHandler for FanSchedule {
             mode_select::ModeOptionStructBuilder<P>,
         >,
     ) -> Result<P, Error> {
-        let choices = Self::setting(ctx.attr().endpoint_id)?.choices;
+        let setting = self.setting(ctx.attr().endpoint_id)?;
+        let first = setting.first_mode;
+        let choices = setting.choices;
         macro_rules! option {
             ($b:expr, $mode:expr, $label:expr) => {
                 $b.label($label)?.mode($mode as u8)?.semantic_tags()?.end()?.end()
@@ -894,12 +992,12 @@ impl mode_select::ClusterHandler for FanSchedule {
         match builder {
             ArrayAttributeRead::ReadAll(mut array) => {
                 for (mode, (label, _)) in choices.iter().enumerate() {
-                    array = option!(array.push()?, mode, label)?;
+                    array = option!(array.push()?, first + mode as u8, label)?;
                 }
                 array.end()
             }
             ArrayAttributeRead::ReadOne(i, item) => match choices.get(usize::from(i)) {
-                Some((label, _)) => option!(item, i, label),
+                Some((label, _)) => option!(item, first + i as u8, label),
                 None => Err(ErrorCode::ConstraintError.into()),
             },
             ArrayAttributeRead::ReadNone(array) => array.end(),
@@ -915,8 +1013,11 @@ impl mode_select::ClusterHandler for FanSchedule {
         ctx: impl InvokeContext,
         request: mode_select::ChangeToModeRequest<'_>,
     ) -> Result<(), Error> {
-        let setting = Self::setting(ctx.cmd().endpoint_id)?;
-        let (_, arg) = setting.choices.get(usize::from(request.new_mode()?)).ok_or(ErrorCode::ConstraintError)?;
+        let setting = self.setting(ctx.cmd().endpoint_id)?;
+        let (_, arg) = setting
+            .choices
+            .get(usize::from(request.new_mode()?.checked_sub(setting.first_mode).ok_or(ErrorCode::ConstraintError)?))
+            .ok_or(ErrorCode::ConstraintError)?;
         self.nest.apply(setting.command, arg).map_err(failed)
     }
 }
@@ -1322,7 +1423,11 @@ impl on_off::ClusterHandler for Switches {
     dataver!();
 
     fn on_off(&self, ctx: impl ReadContext) -> Result<bool, Error> {
-        Ok(self.is_on(self.key(ctx.attr().endpoint_id)?))
+        let endpoint = ctx.attr().endpoint_id;
+        if endpoint == TRUE_RADIANT && !self.nest.bridge.opentherm.snapshot().true_radiant(&self.nest.view().dev) {
+            return Err(ErrorCode::InvalidInState.into());
+        }
+        Ok(self.is_on(self.key(endpoint)?))
     }
 
     fn handle_on(&self, ctx: impl InvokeContext) -> Result<(), Error> {
@@ -1396,6 +1501,54 @@ mod tests {
 
     fn code(result: Result<(), Error>) -> ErrorCode {
         result.expect_err("accepted").code()
+    }
+
+    #[test]
+    fn radiant_and_dhw_require_a_live_opentherm_heat_link() {
+        use crate::eventlog::Reader;
+        let unit = nest(
+            fields! {
+                "heater_delivery" => "radiator", "radiant_control_enabled" => false,
+                "max_nighttime_preconditioning_seconds" => 3600,
+                "has_hot_water_temperature" => true, "hot_water_temperature" => 50
+            },
+            fields! {"can_heat" => true},
+        );
+        let watch = &unit.bridge.opentherm;
+        let ids = || crate::matter::Shape::of(&unit).endpoints(false, false);
+        assert!(!ids().contains(&TRUE_RADIANT));
+        assert!(unit.apply("radiant_control_enabled", "ON").is_err());
+        let now = chrono::Utc::now();
+        let at = now.format("%Y-%m-%dT%H:%M:%S");
+        let schema = serde_json::json!({"fields": [
+            {"name":"OpenThermCapable","type":"boolean"}, {"name":"DomesticHotWaterCapable","type":"integer"},
+            {"name":"DomesticHotWaterTankless","type":"integer"}, {"name":"DomesticHotWaterMinSetpoint","type":"decimal"},
+            {"name":"DomesticHotWaterMaxSetpoint","type":"decimal"}]});
+        watch.line(&format!("{at} %RemoteModulatingBoilerInfo {schema}"));
+        watch.line(&format!("{at} RemoteModulatingBoilerInfo true 1 1 43 61"));
+        watch.line(&format!(r#"{at} %RemoteModulatingBoilerDiag {{"fields":[{{"name":"Timestamp","type":"integer"}},{{"name":"SourceOn","type":"integer"}}]}}"#));
+        watch.line(&format!("{at} RemoteModulatingBoilerDiag {} 1", now.timestamp()));
+        watch.tick(now.timestamp());
+        for ep in [TRUE_RADIANT, RADIANT_DURATION, DHW_TARGET] {
+            assert!(ids().contains(&ep), "{ep}");
+        }
+        let settings = FanSchedule { dataver: Dataver::new(0), nest: unit.clone() };
+        let target = settings.setting(DHW_TARGET).unwrap();
+        assert_eq!((target.first_mode, target.choices.len()), (43, 19));
+        assert_eq!(settings.mode(DHW_TARGET).unwrap(), 50);
+        unit.apply("radiant_control_enabled", "ON").unwrap();
+        unit.apply("true_radiant_max_duration", "4").unwrap();
+        unit.apply("opentherm_hot_water_target", "51").unwrap();
+        assert_eq!(settings.mode(RADIANT_DURATION).unwrap(), 4);
+        assert_eq!(settings.mode(DHW_TARGET).unwrap(), 51);
+        watch.tick(now.timestamp() + 901);
+        for (command, arg) in [
+            ("radiant_control_enabled", "OFF"),
+            ("true_radiant_max_duration", "1"),
+            ("opentherm_hot_water_target", "50"),
+        ] {
+            assert!(unit.apply(command, arg).is_err());
+        }
     }
 
     #[test]
