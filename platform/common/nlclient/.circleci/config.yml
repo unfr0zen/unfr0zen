@@ -24,6 +24,8 @@ jobs:
             /tmp/custom-flow-test
             clang -std=c11 -Wall -Wextra -Werror platform/common/nlclient/tests/rcs_screen_test.c -o /tmp/rcs-screen-test
             /tmp/rcs-screen-test
+            clang -std=c11 -Wall -Wextra -Werror platform/common/nlclient/tests/opentherm_worker_test.c -o /tmp/opentherm-worker-test
+            /tmp/opentherm-worker-test
 
   # The private corpus follows reference-images/main independently of this
   # repository, so this check runs even when its build inputs are cached.

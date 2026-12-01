@@ -20,6 +20,16 @@ The compact ABI, found on the gen 3's 5.6-7, uses 32-byte strings and
 string fields and vtable layout. Its [legacy baseline](tests/legacy/README.md)
 records discovery, linking, output and undo checks.
 
+The screen also carries the OpenTherm supply worker wherever discovery finds
+nlclient's setters of the `heatlinkheat` and `supplytemp` settings: each is
+the function that passes its key to `nlSettings::SetValue` after comparing
+its argument with a field of the globals and storing it there. The worker
+calls the supply setter and reads both fields (`OT_HEAT_OFFSET`,
+`OT_SUPPLY_OFFSET`); without both setters `OT_SUPPLY` is 0 and it never
+runs. It reads the initial setpoint on the UI thread. Each live write checks
+the installation limits, OpenTherm mode and expected current value on that
+thread, then acknowledges the value read back from the field.
+
 The settings menu has one entry per section: **ZIGBEE**, **MATTER**,
 **THEMES**, **SCHEDULE MODE** and **DOOM** right after its first entry, with Schedule
 always present and the others only when that feature was installed

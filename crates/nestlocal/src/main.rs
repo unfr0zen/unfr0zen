@@ -14,6 +14,7 @@ use nestlocal::device;
 mod doom;
 mod durable;
 mod entropy;
+mod eventlog;
 mod fetch;
 mod flags;
 mod heatlink;
@@ -29,6 +30,7 @@ mod naming;
 mod network;
 mod nlsettings;
 mod occupancy;
+mod opentherm;
 mod package;
 mod power;
 mod schedule;
@@ -330,7 +332,12 @@ async fn run(config: flags::Config) {
         tokio::spawn(updates.keep_checking());
     }
     if let Some(bridge) = &integration {
-        occupancy::watch(bridge.occupancy.clone(), occupancy::EVENT_LOG.into());
+        let mut readers: Vec<Arc<dyn eventlog::Reader>> = vec![bridge.occupancy.clone()];
+        if !config.zigbee && !config.matter_thread && !wwn_boiler {
+            bridge.opentherm.settings(config.settings.clone().into());
+            readers.push(bridge.opentherm.clone());
+        }
+        eventlog::watch(readers, config.event_log.clone().into());
         if let Some(uart) = device::current().backplate_uart {
             let _ = bridge.motion.set(Arc::new(motion::Motion::new(uart)));
         }
@@ -360,7 +367,9 @@ async fn run(config: flags::Config) {
     }
     if !config.wake_iface.is_empty() {
         let bridge = bridge.clone().filter(|_| broker_port.is_some());
-        let holding = bridge.clone();
+        // Work a command started keeps the unit up, MQTT or not: a supply
+        // write that came over Matter or Zigbee, an update.
+        let busy = integration.clone();
         wake::start(
             broker_port,
             config.matter,
@@ -371,7 +380,7 @@ async fn run(config: flags::Config) {
                     bridge.woke()
                 }
             },
-            move || holding.as_ref().is_some_and(|bridge| bridge.holds_awake()),
+            move || busy.as_ref().is_some_and(|b| b.holds_awake()),
         );
     }
     if let Err(e) = settings_ui::init(config.matter, config.zigbee, config.doom, config.themes) {

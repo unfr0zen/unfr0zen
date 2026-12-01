@@ -135,6 +135,9 @@ impl Bridge {
         expected: Option<crate::schedule::Kind>,
     ) -> Result<(), String> {
         let _applying = self.applying.lock().unwrap();
+        if name == "opentherm_live_supply_limit" {
+            return self.opentherm.set_live_supply(arg);
+        }
         if name == "theme" {
             let themes = self.themes().ok_or("themes are not installed (-themes)")?;
             return themes.pick(arg).inspect_err(|e| logf!("{from}: theme: {e}"));
@@ -492,6 +495,37 @@ impl Bridge {
             "fan_schedule_start" | "fan_schedule_end" => {
                 let field = if name == "fan_schedule_start" { "fan_duty_start_time" } else { "fan_duty_end_time" };
                 device(fields! {field => num((hour(arg)? * 3600) as f64)})
+            }
+
+            "radiant_control_enabled" | "true_radiant_max_duration" => {
+                let dev = self.store.get(&format!("device.{}", self.serial)).ok_or("missing device")?;
+                if !self.opentherm.snapshot().true_radiant(&dev.value) {
+                    return Err("the heating has no True Radiant".into());
+                }
+                if name == "radiant_control_enabled" {
+                    return device(fields! {"radiant_control_enabled" => on_off(arg)?});
+                }
+                if crate::bridge::radiant_hours(&dev.value).is_none() {
+                    return Err("the unit doesn't report True Radiant's early start limit".into());
+                }
+                match float(arg).filter(|h| h.fract() == 0.0 && (0.0..=5.0).contains(h)) {
+                    Some(hours) => device(fields! {"max_nighttime_preconditioning_seconds" => hours as u64 * 3600}),
+                    None => Err("expected 0 to 5 whole hours".into()),
+                }
+            }
+
+            "hot_water_temperature" | "opentherm_hot_water_target" => {
+                let dev = self.store.get(&format!("device.{}", self.serial)).ok_or("missing device")?;
+                let (low, high) = self
+                    .opentherm
+                    .snapshot()
+                    .hot_water_limits(&dev.value)
+                    .ok_or("boiler hot water setpoint unavailable")?;
+                let target = float(arg)
+                    .filter(|v| v.fract() == 0.0 && (f64::from(low)..=f64::from(high)).contains(v))
+                    .map(|v| v as i32)
+                    .ok_or_else(|| format!("expected whole degrees {low}-{high} °C"))?;
+                device(fields! {"hot_water_temperature" => target})
             }
 
             // Whole minutes: zero cancels. On/Off endpoints keep their default boost.
