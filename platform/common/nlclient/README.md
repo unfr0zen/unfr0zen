@@ -126,6 +126,21 @@ fit is refused before writes. Unknown insertion, lookup, growth or
 table-addition shapes are refused before patching. No ELF data relocations or
 additional writable payload segments are needed.
 
+## The temperature lock
+
+nlclient's own Lock page sets the lock (a PIN, then a range or one
+temperature), which nlclient itself enforces; it offers to only while the unit
+is connected and paired with Nest's service. The function choosing the page
+logs why at each exit, then sets the page: returning it on 6.x and the gen E,
+passing it to the page's virtual setter on 5.x. The setup makes each refusal
+("we're not connected", "we're not paired", "we're not paired to phoenix")
+set the lock question's page as "connected and paired" does
+(`crates/unfr0zen-core/src/nlclient/lock.rs`), so a unit locks with no
+account. The lock lives in the device bucket's `temperature_lock`,
+`temperature_lock_pin_hash` (base64 SHA-1 of the PIN followed by the serial),
+`temperature_lock_low_temp` and `temperature_lock_high_temp`, which nestlocal
+also sets.
+
 ## Screen hand-over
 
 While the process whose pid is in `/var/run/unfr0zen/screen.owner` is alive,

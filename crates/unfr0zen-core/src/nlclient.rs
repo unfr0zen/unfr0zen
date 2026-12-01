@@ -7,6 +7,7 @@ pub mod discovery;
 mod elf;
 pub mod external_temperature;
 pub mod linker;
+mod lock;
 pub mod menu;
 pub mod theme;
 use crate::shell::sha256_hex;
