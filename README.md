@@ -4,8 +4,7 @@
 
 # unfr0zen
 
-**Root and free the Nest Learning Thermostat over USB: local control over MQTT, Matter (Wi-Fi, Thread) or Zigbee, no
-Google cloud needed.**
+**Remove any cloud dependency from your Nest Learning Thermostat over the communication protocol of your choice: MQTT, Matter (Wi-Fi, Thread) or Zigbee, giving you back full control of the hardware you own.**
 
 [![Build](https://dl.circleci.com/status-badge/img/gh/unfr0zen/unfr0zen/tree/main.svg?style=shield)](https://dl.circleci.com/status-badge/redirect/gh/unfr0zen/unfr0zen/tree/main)
 [![GitHub Release](https://img.shields.io/github/v/release/unfr0zen/unfr0zen?include_prereleases&color=06b6d4)](https://github.com/unfr0zen/unfr0zen/releases)
