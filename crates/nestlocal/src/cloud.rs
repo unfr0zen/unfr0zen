@@ -240,7 +240,7 @@ impl Cloud {
             }
             // compressed logs
             else {
-                String::from_utf8_lossy(body).into_owned()
+                crate::commands::redact_pin_hash(&String::from_utf8_lossy(body)).into_owned()
             };
             let headers: Vec<String> = headers
                 .iter()
@@ -276,7 +276,7 @@ impl Cloud {
 
     fn reply_bytes(&self, bytes: Vec<u8>) -> Response<Body> {
         if self.verbose {
-            logf!("< {}", String::from_utf8_lossy(&bytes));
+            logf!("< {}", crate::commands::redact_pin_hash(&String::from_utf8_lossy(&bytes)));
         }
         let mut r = Response::new(Body { full: Some(Bytes::from(bytes)), held: None, live: None });
         self.headers(&mut r);
@@ -421,7 +421,7 @@ impl Cloud {
                         }
                         let bytes = objects_json(&push);
                         if verbose {
-                            logf!("< (push) {}", String::from_utf8_lossy(&bytes));
+                            logf!("< (push) {}", crate::commands::redact_pin_hash(&String::from_utf8_lossy(&bytes)));
                         }
                         let _ = tx.send(Bytes::from(bytes)).await;
                         return;

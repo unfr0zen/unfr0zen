@@ -63,6 +63,13 @@
 //   51  aux heat lockout        Binary Output (with a heat pump and aux heat)
 //   52  compressor lockout      Binary Output (with a heat pump)
 //   53  emergency heat mode     Binary Output (emergency heat wired); systemMode emergency_heating too
+//   54  temperature lock low    Analog Output, °C, 4.5-35
+//   55  temperature lock high   Analog Output, °C, 4.5-35; the same low and high lock one temperature
+//
+// The temperature lock itself is Thermostat User Interface Configuration's
+// keypad lockout (0 off, 1 on), which takes a PIN set first: four digits,
+// written to the manufacturer-specific cluster 0xfc02's attribute 0 and read
+// back as nothing.
 //
 // The Thermostat cluster's running state also sets heat stage 2 (0x0008) and
 // cool stage 2 (0x0010) beside heat or cool.
@@ -166,6 +173,9 @@ const SWITCHES = {
 // A heat pump's outdoor lockouts, °C, and Heat Pump Balance.
 const LOCKOUTS = { aux_heat_lockout_temperature: 48, compressor_lockout_temperature: 49 };
 const HEAT_PUMP_BALANCE = 50;
+// The temperature lock's range, °C.
+const LOCK_RANGE = { temperature_lock_low: 54, temperature_lock_high: 55 };
+const LOCK_LIMITS = [4.5, 35];
 const BALANCE_LEVELS = ["off", "max_comfort", "balanced", "max_savings"];
 // Label, icon, description.
 const SWITCH_LABELS = {
@@ -306,6 +316,8 @@ const COOL_SETPOINTS = 0x02;
 // Sunday) is that day's on periods, a string "06:00-08:00,17:00-20:00".
 const HOT_WATER = 0xfc01;
 const HOT_WATER_NAME = String(HOT_WATER); // the cluster's name in Zigbee2MQTT's messages
+// The temperature lock's PIN, manufacturer-specific: attribute 0, written only.
+const LOCK = 0xfc02;
 const heatingWeeks = new WeakMap();
 const scheduleReads = new WeakMap();
 const hotWaterWeeks = new WeakMap();
@@ -560,6 +572,25 @@ const nest = {
       }
     },
   },
+  lock_range: {
+    cluster: "genAnalogOutput",
+    type: ["attributeReport", "readResponse"],
+    convert: (model, msg) => {
+      const name = byEndpoint(LOCK_RANGE, msg.endpoint.ID);
+      if (name && msg.data.presentValue !== undefined) {
+        return { [name]: Math.round(msg.data.presentValue * 100) / 100 };
+      }
+    },
+  },
+  temperature_lock: {
+    cluster: "hvacUserInterfaceCfg",
+    type: ["attributeReport", "readResponse"],
+    convert: (model, msg) => {
+      if (msg.data.keypadLockout !== undefined) {
+        return { temperature_lock: msg.data.keypadLockout ? "ON" : "OFF" };
+      }
+    },
+  },
   heat_pump: {
     cluster: "genAnalogOutput",
     type: ["attributeReport", "readResponse"],
@@ -751,6 +782,64 @@ const set = {
     convertGet: async (entity, key, meta) => {
       const id = key === "heat_pump_balance" ? HEAT_PUMP_BALANCE : LOCKOUTS[key];
       await meta.device.getEndpoint(id).read("genAnalogOutput", ["presentValue"]);
+    },
+  },
+  temperature_lock: {
+    key: ["temperature_lock"],
+    convertSet: async (entity, key, value, meta) => {
+      const requested = String(value).toUpperCase();
+      if (!["ON", "OFF"].includes(requested)) {
+        throw new Error(`temperature_lock: expected ON or OFF, got '${value}'`);
+      }
+      // Refused while no PIN is set.
+      await meta.device
+        .getEndpoint(THERMOSTAT)
+        .write("hvacUserInterfaceCfg", { keypadLockout: requested === "ON" ? 1 : 0 });
+      return { state: { temperature_lock: requested } };
+    },
+    convertGet: async (entity, key, meta) => {
+      await meta.device.getEndpoint(THERMOSTAT).read("hvacUserInterfaceCfg", ["keypadLockout"]);
+    },
+  },
+  temperature_lock_range: {
+    key: Object.keys(LOCK_RANGE),
+    convertSet: async (entity, key, value, meta) => {
+      // Both bounds may come in one message, which reaches this converter
+      // once: write each given.
+      const given = Object.keys(LOCK_RANGE).filter((name) => name === key || meta.message?.[name] !== undefined);
+      const values = {};
+      for (const name of given) {
+        const temperature = Number(name === key ? value : meta.message[name]);
+        if (!Number.isFinite(temperature)) {
+          throw new Error(`${name}: expected a temperature, °C`);
+        }
+        // The unit keeps half degrees.
+        values[name] = Math.round(temperature * 2) / 2;
+      }
+      // The unit refuses a low above its high: the high moves first then.
+      const high = meta.state?.temperature_lock_high;
+      if (given.length === 2 && typeof high === "number" && values.temperature_lock_low >= high) {
+        given.reverse();
+      }
+      for (const name of given) {
+        await meta.device.getEndpoint(LOCK_RANGE[name]).write("genAnalogOutput", { presentValue: values[name] });
+      }
+      return { state: values };
+    },
+    convertGet: async (entity, key, meta) => {
+      await meta.device.getEndpoint(LOCK_RANGE[key]).read("genAnalogOutput", ["presentValue"]);
+    },
+  },
+  temperature_lock_pin: {
+    key: ["temperature_lock_pin"],
+    convertSet: async (entity, key, value, meta) => {
+      const pin = String(value);
+      if (!/^\d{4}$/.test(pin)) {
+        throw new Error("temperature_lock_pin: expected four digits");
+      }
+      await meta.device
+        .getEndpoint(THERMOSTAT)
+        .write(LOCK, { 0: { value: pin, type: STRING } }, { manufacturerCode: NEST_LABS });
     },
   },
   clear_schedule: {
@@ -1053,6 +1142,8 @@ const definition = {
     nest.backplate,
     nest.outputs,
     nest.heat_pump,
+    nest.lock_range,
+    nest.temperature_lock,
     nest.inputs,
     nest.states,
     nest.switches,
@@ -1075,6 +1166,9 @@ const definition = {
     set.hold_until,
     set.outputs,
     set.heat_pump,
+    set.temperature_lock,
+    set.temperature_lock_range,
+    set.temperature_lock_pin,
     set.clear_schedule,
     set.heating_times,
     set.weekly_schedule,
@@ -1411,6 +1505,42 @@ const definition = {
           .withDescription("Nest Sense Heat Pump Balance: on, the thermostat sets the aux heat lockout itself"),
       );
     }
+    if (has(device, LOCK_RANGE.temperature_lock_low)) {
+      result.push(
+        e
+          .binary("temperature_lock", ea.ALL, "ON", "OFF")
+          .withLabel("Temperature lock")
+          .withCategory("config")
+          .withHomeAssistant({ icon: "mdi:lock" })
+          .withDescription(
+            "The thermostat's lock: changes need the PIN on the thermostat; turning it on takes a PIN set first",
+          ),
+        e
+          .text("temperature_lock_pin", ea.SET)
+          .withLabel("Temperature lock PIN")
+          .withCategory("config")
+          .withDescription("Sets the lock's PIN, four digits; never read back"),
+      );
+      for (const [name, label] of [
+        ["temperature_lock_low", "Temperature lock low"],
+        ["temperature_lock_high", "Temperature lock high"],
+      ]) {
+        result.push(
+          e
+            .numeric(name, ea.ALL)
+            .withLabel(label)
+            .withUnit("°C")
+            .withValueMin(LOCK_LIMITS[0])
+            .withValueMax(LOCK_LIMITS[1])
+            .withValueStep(0.5)
+            .withCategory("config")
+            .withHomeAssistant({ icon: "mdi:thermometer-lock" })
+            .withDescription(
+              "While locked, the range the setpoint stays in; the same low and high lock one temperature",
+            ),
+        );
+      }
+    }
     for (const [name, id] of Object.entries(SWITCHES)) {
       if (has(device, id)) {
         const [label, icon, description] = SWITCH_LABELS[name];
@@ -1432,6 +1562,18 @@ const definition = {
     // range in heat_cool, eco the one preset (Home Assistant refuses a
     // 'none' among them, and with it the whole entity).
     overrideHaDiscoveryPayload: (payload) => {
+      // The PIN is written, never read: its text in Home Assistant reads the
+      // device's state as empty, so the PIN it sent never stays its state.
+      const pin = "/set/temperature_lock_pin";
+      if (payload.command_topic?.endsWith(pin)) {
+        payload.state_topic = payload.command_topic.slice(0, -pin.length);
+        payload.value_template = "{{ '' }}";
+        payload.mode = "password";
+        payload.pattern = "^([0-9]{4})?$";
+        payload.min = 0;
+        payload.max = 4;
+        return;
+      }
       if (!payload.mode_command_topic?.endsWith("/system_mode")) {
         return;
       }
@@ -1520,7 +1662,7 @@ const definition = {
       .read("hvacThermostat", [HOLD_EXPIRY], { manufacturerCode: NEST_LABS })
       .catch((error) => logger.debug(`Hold expiry read: ${error}`, "zhc:nest"));
     await report(THERMOSTAT, "hvacFanCtrl", ["fanMode"]);
-    await report(THERMOSTAT, "hvacUserInterfaceCfg", ["tempDisplayMode"]);
+    await report(THERMOSTAT, "hvacUserInterfaceCfg", ["tempDisplayMode", "keypadLockout"]);
     await report(THERMOSTAT, "msRelativeHumidity", ["measuredValue"]);
     await report(THERMOSTAT, "genPowerCfg", ["batteryVoltage", "batteryPercentageRemaining"]);
     // The power source as the unit says it now: Zigbee2MQTT's interview
@@ -1555,7 +1697,7 @@ const definition = {
       }
     }
     await read(HOT_WATER_BOOST, "genAnalogOutput");
-    for (const id of [...Object.values(LOCKOUTS), HEAT_PUMP_BALANCE]) {
+    for (const id of [...Object.values(LOCKOUTS), HEAT_PUMP_BALANCE, ...Object.values(LOCK_RANGE)]) {
       await read(id, "genAnalogOutput");
     }
     for (const id of Object.values(INPUTS)) {

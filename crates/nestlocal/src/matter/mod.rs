@@ -91,7 +91,7 @@ use crate::logf;
 
 use extras::{
     Backplate, Battery, Display, ExternalTemperature, Fan, FanSchedule, FanTimer, HeatPump, HeatPumpSettings,
-    HoldDuration, HotWaterBoost, Humidity, Labels, Screen, Switch, Switches, TemperatureSource,
+    HoldDuration, HotWaterBoost, Humidity, Labels, LockRange, Screen, Switch, Switches, TemperatureSource,
 };
 use thermostat::{Equipment, Thermostat};
 
@@ -948,6 +948,13 @@ fn endpoints_for(
             clusters!(desc::DescHandler::CLUSTER, HeatPumpSettings::CLUSTER, Labels::CLUSTER),
         ));
     }
+    for id in [extras::LOCK_LOW, extras::LOCK_HIGH] {
+        endpoints.push(Endpoint::new(
+            id,
+            devices!(DEV_TYPE_MODE_SELECT),
+            clusters!(desc::DescHandler::CLUSTER, LockRange::CLUSTER, Labels::CLUSTER),
+        ));
+    }
     endpoints.sort_by_key(|e| e.id);
     endpoints
 }
@@ -1000,6 +1007,8 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag>(
         (extras::HEAT_PUMP_BALANCE, "Heat Pump Balance"),
         (extras::AUX_LOCKOUT, "Aux heat lockout"),
         (extras::COMPRESSOR_LOCKOUT, "Compressor lockout"),
+        (extras::LOCK_LOW, "Temperature lock low"),
+        (extras::LOCK_HIGH, "Temperature lock high"),
     ];
     names.extend(switches.iter().map(|s| (s.endpoint, s.name)));
     (
@@ -1139,6 +1148,13 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag>(
                         && c == HeatPumpSettings::CLUSTER.id
                 },
                 Async(mode_select::HandlerAdaptor(HeatPumpSettings {
+                    dataver: Dataver::new_rand(&mut rand),
+                    nest: nest.clone(),
+                })),
+            )
+            .chain(
+                |e, c| matches!(e, extras::LOCK_LOW | extras::LOCK_HIGH) && c == LockRange::CLUSTER.id,
+                Async(mode_select::HandlerAdaptor(LockRange {
                     dataver: Dataver::new_rand(&mut rand),
                     nest: nest.clone(),
                 })),
@@ -1595,7 +1611,7 @@ mod tests {
         };
         assert_eq!(
             ids(false, crate::fields! {}, crate::fields! {"can_heat" => true}),
-            [0, 1, 2, 3, 10, 11, 12, 13, 14, 43, 44, 45, 46, 47, 48, 49]
+            [0, 1, 2, 3, 10, 11, 12, 13, 14, 43, 44, 45, 46, 47, 48, 49, 56, 57]
         );
         assert_eq!(
             ids(
@@ -1603,7 +1619,7 @@ mod tests {
                 crate::fields! {"has_humidifier" => true},
                 crate::fields! {"can_heat" => true, "can_cool" => true}
             ),
-            [0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+            [0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 56, 57]
         );
     }
 

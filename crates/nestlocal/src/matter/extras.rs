@@ -54,6 +54,10 @@ pub const HEAT_PUMP_BALANCE: u16 = 52;
 pub const AUX_LOCKOUT: u16 = 53;
 pub const COMPRESSOR_LOCKOUT: u16 = 54;
 pub const EMERGENCY_HEAT: u16 = 55;
+/// The temperature lock's range: its low, then its high, as choices. The
+/// lock itself is the thermostat's keypad lockout (Display).
+pub const LOCK_LOW: u16 = 56;
+pub const LOCK_HIGH: u16 = 57;
 
 /// The screen timeout's choices, seconds: presets of MQTT's number.
 const SCREEN_SECONDS: [i64; 8] = [10, 15, 30, 45, 60, 120, 300, 600];
@@ -192,7 +196,8 @@ impl relative_humidity_measurement::ClusterHandler for Humidity {
     }
 }
 
-/// The unit's display in °C or °F.
+/// The unit's display in °C or °F, and its keypad lockout: the temperature
+/// lock, which takes a PIN set first (MQTT, Zigbee, or the unit).
 pub struct Display {
     pub dataver: Dataver,
     pub nest: Arc<Nest>,
@@ -224,11 +229,16 @@ impl ui_config::ClusterHandler for Display {
     }
 
     fn keypad_lockout(&self, _ctx: impl ReadContext) -> Result<ui_config::KeypadLockoutEnum, Error> {
-        Ok(ui_config::KeypadLockoutEnum::NoLockout)
+        Ok(if self.nest.view().device_flag(crate::commands::LOCK_ON) {
+            ui_config::KeypadLockoutEnum::Lockout1
+        } else {
+            ui_config::KeypadLockoutEnum::NoLockout
+        })
     }
 
-    fn set_keypad_lockout(&self, _ctx: impl WriteContext, _value: ui_config::KeypadLockoutEnum) -> Result<(), Error> {
-        Err(ErrorCode::UnsupportedAccess.into())
+    fn set_keypad_lockout(&self, _ctx: impl WriteContext, value: ui_config::KeypadLockoutEnum) -> Result<(), Error> {
+        let on = !matches!(value, ui_config::KeypadLockoutEnum::NoLockout);
+        self.nest.apply("temperature_lock", if on { "ON" } else { "OFF" }).map_err(failed)
     }
 }
 
@@ -1184,6 +1194,100 @@ impl mode_select::ClusterHandler for HeatPumpSettings {
     }
 }
 
+/// The temperature lock's range as choices, whole °C within the setpoints'.
+/// The unit's own temperature reads as the nearest choice.
+pub struct LockRange {
+    pub dataver: Dataver,
+    pub nest: Arc<Nest>,
+}
+
+/// Its choices' temperatures, °C.
+fn lock_degrees() -> std::ops::RangeInclusive<i16> {
+    let (low, high) = crate::commands::LOCK;
+    (low.ceil() as i16)..=(high.floor() as i16)
+}
+
+impl LockRange {
+    fn command(endpoint: u16) -> Result<(&'static str, &'static str, &'static str), Error> {
+        match endpoint {
+            LOCK_LOW => Ok(("temperature_lock_low", "temperature_lock_low", "Temperature lock low")),
+            LOCK_HIGH => Ok(("temperature_lock_high", "temperature_lock_high", "Temperature lock high")),
+            _ => Err(ErrorCode::NotFound.into()),
+        }
+    }
+
+    fn current(&self, endpoint: u16) -> Result<u8, Error> {
+        let (_, state, _) = Self::command(endpoint)?;
+        let degrees = lock_degrees();
+        let celsius = self.nest.view().shown_centi(state).map_or(f64::from(*degrees.start()), |c| f64::from(c) / 100.0);
+        let nearest = (celsius.round() as i16).clamp(*degrees.start(), *degrees.end());
+        Ok(u8::try_from(nearest - degrees.start()).unwrap_or(0))
+    }
+
+    fn set(&self, endpoint: u16, mode: u8) -> Result<(), Error> {
+        let (command, _, _) = Self::command(endpoint)?;
+        let celsius = lock_degrees().nth(usize::from(mode)).ok_or(ErrorCode::ConstraintError)?;
+        self.nest.apply(command, &celsius.to_string()).map_err(failed)
+    }
+}
+
+impl mode_select::ClusterHandler for LockRange {
+    const CLUSTER: Cluster<'static> =
+        mode_select::FULL_CLUSTER.with_attrs(with!(required)).with_cmds(with!(mode_select::CommandId::ChangeToMode));
+
+    dataver!();
+
+    fn description<P: TLVBuilderParent>(&self, ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
+        builder.set(Self::command(ctx.attr().endpoint_id)?.2)
+    }
+
+    fn standard_namespace(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
+        Ok(Nullable::none())
+    }
+
+    fn supported_modes<P: TLVBuilderParent>(
+        &self,
+        ctx: impl ReadContext,
+        builder: ArrayAttributeRead<
+            mode_select::ModeOptionStructArrayBuilder<P>,
+            mode_select::ModeOptionStructBuilder<P>,
+        >,
+    ) -> Result<P, Error> {
+        Self::command(ctx.attr().endpoint_id)?;
+        let labels: Vec<String> = lock_degrees().map(|c| format!("{c} °C")).collect();
+        macro_rules! option {
+            ($b:expr, $mode:expr, $label:expr) => {
+                $b.label($label)?.mode($mode as u8)?.semantic_tags()?.end()?.end()
+            };
+        }
+        match builder {
+            ArrayAttributeRead::ReadAll(mut array) => {
+                for (mode, label) in labels.iter().enumerate() {
+                    array = option!(array.push()?, mode, label)?;
+                }
+                array.end()
+            }
+            ArrayAttributeRead::ReadOne(i, item) => match labels.get(usize::from(i)) {
+                Some(label) => option!(item, i, label),
+                None => Err(ErrorCode::ConstraintError.into()),
+            },
+            ArrayAttributeRead::ReadNone(array) => array.end(),
+        }
+    }
+
+    fn current_mode(&self, ctx: impl ReadContext) -> Result<u8, Error> {
+        self.current(ctx.attr().endpoint_id)
+    }
+
+    fn handle_change_to_mode(
+        &self,
+        ctx: impl InvokeContext,
+        request: mode_select::ChangeToModeRequest<'_>,
+    ) -> Result<(), Error> {
+        self.set(ctx.cmd().endpoint_id, request.new_mode()?)
+    }
+}
+
 /// The unit's on/off settings, a switch each.
 pub struct Switches {
     pub dataver: Dataver,
@@ -1691,10 +1795,35 @@ mod tests {
         assert_eq!(display.temperature_display_mode(ctx(1)).unwrap(), Fahrenheit);
         display.set_temperature_display_mode(ctx(1), Celsius).unwrap();
         assert_eq!(display.temperature_display_mode(ctx(1)).unwrap(), Celsius);
-        assert_eq!(
-            code(display.set_keypad_lockout(ctx(1), ui_config::KeypadLockoutEnum::Lockout1)),
-            ErrorCode::UnsupportedAccess
-        );
+    }
+
+    #[test]
+    fn the_keypad_lockout_is_the_temperature_lock_and_its_range_is_choices() {
+        use ui_config::KeypadLockoutEnum::{Lockout1, Lockout3, NoLockout};
+        let unit =
+            nest(fields! {"temperature_lock_low_temp" => 20, "temperature_lock_high_temp" => 22.22223}, fields! {});
+        let display = Display { dataver: Dataver::new(0), nest: unit.clone() };
+        assert_eq!(display.keypad_lockout(ctx(1)).unwrap(), NoLockout);
+        // Locking takes a PIN set first.
+        assert_eq!(code(display.set_keypad_lockout(ctx(1), Lockout1)), ErrorCode::ConstraintError);
+        unit.apply("temperature_lock_pin", "4321").unwrap();
+        display.set_keypad_lockout(ctx(1), Lockout3).unwrap();
+        assert_eq!(field(&unit, "device", "temperature_lock"), Value::from(true));
+        assert_eq!(display.keypad_lockout(ctx(1)).unwrap(), Lockout1);
+        display.set_keypad_lockout(ctx(1), NoLockout).unwrap();
+        assert_eq!(field(&unit, "device", "temperature_lock"), Value::from(false));
+
+        let range = LockRange { dataver: Dataver::new(0), nest: unit.clone() };
+        // Whole °C from 5 to 35; the unit's own 22.2 °C reads as 22.
+        assert_eq!((lock_degrees().count(), *lock_degrees().start()), (31, 5));
+        assert_eq!((range.current(LOCK_LOW).unwrap(), range.current(LOCK_HIGH).unwrap()), (15, 17));
+        range.set(LOCK_HIGH, 19).unwrap();
+        assert_eq!(field(&unit, "device", "temperature_lock_high_temp").as_f64(), Some(24.0));
+        assert_eq!(code(range.set(LOCK_LOW, 20)), ErrorCode::ConstraintError, "above the high");
+        range.set(LOCK_LOW, 19).unwrap();
+        assert_eq!(field(&unit, "device", "temperature_lock_low_temp").as_f64(), Some(24.0));
+        assert_eq!(code(range.set(LOCK_HIGH, 31)), ErrorCode::ConstraintError);
+        assert_eq!(code(range.set(LOCK_HIGH - 2, 1)), ErrorCode::NotFound);
     }
 
     #[test]
