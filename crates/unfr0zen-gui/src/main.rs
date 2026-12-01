@@ -20,8 +20,8 @@ mod run;
 mod setup;
 use setup::Look;
 pub(crate) use setup::{
-    boxed_select, card, checked_field, code_line, field, group, inset, muted_line, option_card, select, switch,
-    switch_row, toggle_card,
+    boxed_select, card, checked_field, code_line, field, group, inset, muted_line, option_card, switch, switch_row,
+    toggle_card,
 };
 #[cfg(test)]
 mod snapshot;
@@ -3328,10 +3328,15 @@ mod tests {
         review.form.mqtt.on = true;
         review.form.mqtt.value = "homeassistant.local".into();
         shot("guide-review", &mut review);
-        let mut developer =
-            App { bus: on_usb(Device::Diamond), step: setup::Step::Review, developer_open: true, ..App::default() };
-        developer.form.device = Some(Device::Diamond);
-        shot("guide-developer", &mut developer);
+        shot(
+            "guide-developer",
+            &mut App {
+                bus: on_usb(Device::Diamond),
+                step: setup::Step::Review,
+                developer_open: true,
+                ..App::default()
+            },
+        );
         let mut sdp = flow(setup::Step::Review);
         sdp.flow_run = true;
         sdp.task = Some(Task::SetUp);
@@ -3492,13 +3497,7 @@ mod tests {
 
     #[test]
     fn a_dropdowns_last_row_stays_put_under_the_pointer_with_no_scrollbar() {
-        let mut app = App {
-            bus: on_usb(Device::Diamond3),
-            page: Page::SetUp,
-            step: setup::Step::Review,
-            developer_open: true,
-            ..App::default()
-        };
+        let mut chosen = "auto";
         let context = egui::Context::default();
         install_fonts(&context);
         // The app's theme gives inactive widgets this border.
@@ -3510,7 +3509,13 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| app.frame_ui(ui),
+                |ui| {
+                    boxed_select(ui, "dropdown", 300.0, chosen, |ui| {
+                        for row in ["auto", "diamond", "j49", "diamond3", "onyx"] {
+                            ui.selectable_value(&mut chosen, row, row);
+                        }
+                    });
+                },
             )
         };
         let text_at = |output: &egui::FullOutput, want: &str| {
@@ -3526,7 +3531,6 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let settled = (0..4).map(|_| frame(vec![])).last().unwrap();
-        // Device.
         let (device, _) = text_at(&settled, "auto")[0];
         let press = |pressed| egui::Event::PointerButton {
             pos: device,

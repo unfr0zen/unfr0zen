@@ -757,25 +757,6 @@ fn sized_box(
     response
 }
 
-/// A drop-down with its label over it, drawn as the fields are: a rounded
-/// box `width` wide. Greyed, keeping its choice, when not enabled.
-pub(crate) fn select(
-    ui: &mut egui::Ui,
-    label: &str,
-    id: &str,
-    width: f32,
-    selected: &str,
-    enabled: bool,
-    rows: impl FnOnce(&mut egui::Ui),
-) -> egui::Response {
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 5.0;
-        ui.label(egui::RichText::new(label).size(12.5).color(if enabled { LABEL } else { DIM }));
-        ui.add_enabled_ui(enabled, |ui| boxed_select(ui, id, width, selected, rows)).inner
-    })
-    .inner
-}
-
 /// A drop-down drawn as the text fields are: a rounded box `width` wide.
 pub(crate) fn boxed_select(
     ui: &mut egui::Ui,

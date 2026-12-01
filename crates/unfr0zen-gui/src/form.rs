@@ -38,8 +38,6 @@ pub struct Form {
     /// Back up the whole NAND before setting up (the review step's choice).
     pub backup_first: bool,
     // The developer options: the CLI's options a run rarely needs.
-    /// The device to expect instead of the one USB names.
-    pub device: Option<Device>,
     /// The device last known, kept while no unit is on the bus.
     last_device: Option<Device>,
     /// The serial of the unit on the bus, for the entity IDs' preview.
@@ -255,7 +253,7 @@ impl Form {
     /// Whether a developer option is on: the review step shows them unfolded
     /// then, so a choice recalled from the last run is in sight.
     pub fn developer_options_on(&self) -> bool {
-        self.backplate_sim || self.allow_unsigned_updates || self.device.is_some()
+        self.backplate_sim || self.allow_unsigned_updates
     }
 
     /// Keeps the form's choices at `path` for the next launch.
@@ -268,9 +266,9 @@ impl Form {
 }
 
 impl Form {
-    /// The unit the options are for: the one chosen, else the last on USB.
+    /// The unit the options are for: the last on USB.
     pub(super) fn unit(&self) -> Option<Device> {
-        self.device.or(self.last_device)
+        self.last_device
     }
 
     /// Whether the dark theme switch is offered: for a gen 1 or gen 2.
@@ -323,7 +321,7 @@ impl Form {
         let data_dir = default_data_dir();
         Ok(Config {
             options,
-            omap: self.device,
+            omap: None,
             wait_usb: WAIT_USB,
             wait_shell: Duration::from_secs(180),
             work_dir: data_dir.join("runs"),
@@ -576,7 +574,7 @@ impl Form {
         // Always shown, greyed out without a unit that takes it or an
         // integration to send temperatures through; a gen 3 is told its
         // Bluetooth goes.
-        let label = match self.device.or(self.last_device) {
+        let label = match self.last_device {
             Some(Device::Diamond3) => crate::tr!("form.external_temperature_ble"),
             _ => crate::tr!("form.external_temperature"),
         };
@@ -788,30 +786,22 @@ impl Form {
         }
         if !self.external_temperature_enabled() {
             // Only a 3rd generation gives up its Bluetooth for it.
-            return match self.device.or(self.last_device) {
+            return match self.last_device {
                 Some(Device::Diamond3) => crate::tr!("form.external_temperature_needs_integration_ble_hint"),
                 Some(_) => crate::tr!("form.external_temperature_needs_integration_hint"),
                 None => crate::tr!("form.external_temperature_needs_integration_any_hint"),
             };
         }
-        match self.device.or(self.last_device) {
+        match self.last_device {
             Some(Device::Diamond3) => crate::tr!("form.external_temperature_ble_hint"),
             Some(_) => crate::tr!("form.external_temperature_hint"),
             None => crate::tr!("form.external_temperature_any_hint"),
         }
     }
 
-    /// The device a run is for: the one asked for, else the one on the bus.
-    fn known_device(&self, bus: &Bus) -> Option<Device> {
-        self.device.or(match bus {
-            Bus::One(seen) => Some(seen.device),
-            _ => None,
-        })
-    }
-
     pub fn track_device(&mut self, bus: &Bus) {
-        if let Some(device) = self.known_device(bus) {
-            self.last_device = Some(device);
+        if let Bus::One(seen) = bus {
+            self.last_device = Some(seen.device);
         }
         self.serial = match bus {
             Bus::One(seen) => seen.serial.clone(),
@@ -835,23 +825,6 @@ impl Form {
             crate::tr!("form.unsigned_updates"),
             crate::tr!("form.unsigned_updates_hint"),
         );
-        ui.add_space(4.0);
-        let width = FIELD_WIDTH;
-        crate::select(
-            ui,
-            crate::tr!("form.device"),
-            "device",
-            width,
-            self.device.map_or(crate::tr!("form.auto"), Device::name),
-            true,
-            |ui| {
-                ui.selectable_value(&mut self.device, None, crate::tr!("form.auto"));
-                for device in [Device::Diamond, Device::J49, Device::Diamond3, Device::Onyx] {
-                    ui.selectable_value(&mut self.device, Some(device), device.name());
-                }
-            },
-        )
-        .on_hover_text(crate::tr!("form.device_hint"));
     }
 }
 
@@ -1330,7 +1303,6 @@ mod tests {
             themes: true,
             backplate_sim: true,
             allow_unsigned_updates: true,
-            device: Some(Device::J49),
             backup_first: false,
             ..Form::new()
         };
@@ -1348,7 +1320,6 @@ mod tests {
         assert!(back.mqtt_password.is_empty() && back.root_password.is_empty());
         assert_eq!(back.matter.code, DEFAULT_MATTER_CODE, "the code is typed again");
         assert!(back.backplate_sim && back.allow_unsigned_updates, "kept from run to run");
-        assert!(back.device.is_none(), "the device override is per run");
 
         // An older app's file, with fewer fields: the rest as a new form has them.
         std::fs::write(&path, r#"{"zigbee": true}"#).unwrap();
@@ -1372,7 +1343,6 @@ mod tests {
         }
         Form { zigbee: true, ..Form::new() }.remember(&path).unwrap();
         assert!(!Form::recalled(&path).developer_options_on(), "other options leave them folded");
-        assert!(Form { device: Some(Device::Onyx), ..Form::new() }.developer_options_on());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1418,14 +1388,14 @@ mod tests {
     fn the_developer_options_map_to_the_cli_options() {
         let mut form = Form {
             doom: true,
-            device: Some(Device::J49),
+            last_device: Some(Device::J49),
             backplate_sim: true,
             allow_unsigned_updates: true,
             ..Form::default()
         };
         form.ssh_key.path = Some("key.pub".into());
         let config = form.config().unwrap();
-        assert_eq!(config.omap, Some(Device::J49));
+        assert_eq!(config.omap, None);
         assert!(config.options.doom.is_some() && config.options.backplate_sim && config.options.unsigned_updates);
         assert!(form.inputs().ssh_public_key.is_none(), "the key only goes with the SSH server");
         form.ssh = true;
@@ -1440,7 +1410,7 @@ mod tests {
         form.wwn_boiler = false;
         form.dark_theme = true;
         assert!(form.inputs().dark_theme && form.config().unwrap().options.dark_theme);
-        form.device = Some(Device::Diamond3);
+        form.last_device = Some(Device::Diamond3);
         assert!(!form.inputs().dark_theme, "only for a gen 1 or gen 2");
         assert!(!form.dialog_pending());
     }
