@@ -101,7 +101,7 @@ pub struct Device {
     pub display: usize,
     pub power: Power,
     /// The UART nlclient reads the backplate's reports from, where nestlocal
-    /// hands it motion seen elsewhere (motion.rs).
+    /// hands it motion seen elsewhere (thermostat/motion.rs).
     pub backplate_uart: Option<&'static str>,
 }
 

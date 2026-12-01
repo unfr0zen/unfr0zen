@@ -25,10 +25,10 @@ use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::cloud::store::Store;
 use crate::fields;
 use crate::logf;
-use crate::nlsettings;
-use crate::store::Store;
+use crate::nlclient::nlsettings;
 
 /// How often a reading goes out again, as a KR1 reports (its sample_interval).
 const REPEAT: Duration = Duration::from_secs(60);
@@ -692,7 +692,7 @@ pub fn keep_location(store: &Arc<Store>, serial: &str, bucket: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::tests::temp_store;
+    use crate::cloud::store::tests::temp_store;
     use serde_json::json;
 
     fn dir(name: &str) -> PathBuf {
@@ -720,7 +720,7 @@ mod tests {
         assert_eq!(where_id(&store, "S", None).as_deref(), Some("old-room"), "gen 3 keeps to the bucket");
         std::fs::remove_file(&settings).unwrap();
         assert_eq!(where_id(&store, "S", Some(&settings)).as_deref(), Some("old-room"));
-        crate::structure::ensure_structure(&store, "S");
+        crate::cloud::structure::ensure_structure(&store, "S");
         ensure_buckets(&store, "S", "kryptonite.AB", Some("living-room"));
         keep_location(&store, "S", "kryptonite.AB");
         store.merge("device.S", &fields! {"where_id" => "new-room"}, 0, 0, true);

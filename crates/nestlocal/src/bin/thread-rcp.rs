@@ -1,5 +1,5 @@
 //! Nest SPI to OpenThread HDLC bridge. Requires exclusive radio access.
-use nestlocal::{radio_wakeup as wakeup, spi};
+use nestlocal::radio::{spi, wakeup};
 
 fn payload(response: &[u8]) -> Result<&[u8], String> {
     match response.split_first() {

@@ -1,52 +1,27 @@
 //! nestlocal stands in for Nest's service on the thermostat itself and
-//! bridges it to Home Assistant over MQTT.
+//! bridges it to home automation over MQTT, Matter and Zigbee.
 
 // matter/'s handler chain is a deeply nested type.
 #![recursion_limit = "256"]
 
-mod arp;
-mod bridge;
-mod brightness;
-mod clock;
 mod cloud;
-mod commands;
-use nestlocal::device;
-mod doom;
-mod durable;
-mod entropy;
-mod eventlog;
-mod fetch;
 mod flags;
-mod heatlink;
-mod hotwater;
-mod json;
-mod liveness;
-mod logger;
 mod matter;
-mod motion;
 mod mqtt;
-mod mqtttls;
-mod naming;
-mod network;
-mod nlsettings;
-mod occupancy;
-mod opentherm;
-mod package;
-mod power;
-mod schedule;
-mod schedule_control;
-mod scratch;
-mod screen;
+mod nlclient;
 mod sensor;
-mod settings_ui;
-mod store;
-mod structure;
-mod theme;
-mod thread_sleep;
+mod system;
+mod thermostat;
 mod update;
-mod wake;
-mod weather;
 mod zigbee;
+
+use nestlocal::device;
+
+use cloud::{liveness, store, structure, weather};
+use nlclient::{brightness, doom, eventlog, screen, settings_ui, theme};
+use system::{clock, entropy, logger, network, power, wake};
+use thermostat::{bridge, heatlink, motion, naming};
+use update::scratch;
 
 use std::sync::Arc;
 
@@ -355,7 +330,7 @@ async fn run(config: flags::Config) {
                 .to_string(),
         };
         let (broker, tls) =
-            mqtttls::broker(&config.mqtt, config.mqtt_tls, &config.mqtt_ca).unwrap_or_else(|e| fatal!("{e}"));
+            mqtt::tls::broker(&config.mqtt, config.mqtt_tls, &config.mqtt_ca).unwrap_or_else(|e| fatal!("{e}"));
         bridge.run(&broker, &config.mqtt_user, &password, tls);
         broker_port = Some(broker.port);
     }

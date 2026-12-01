@@ -18,7 +18,7 @@ use rs_matter::tlv::{Nullable, TLVBuilderParent, ToTLVArrayBuilder, ToTLVBuilder
 use rs_matter::with;
 
 use super::{failed, Nest, THERMOSTAT};
-use crate::bridge;
+use crate::thermostat::bridge;
 
 pub const TRUE_RADIANT: u16 = 75;
 pub const LIVE_SUPPLY_LIMIT: u16 = 79;
@@ -139,7 +139,7 @@ pub fn switches(nest: &Nest) -> Vec<Switch> {
         Switch { endpoint: SCREEN_ALWAYS_ON, key: "screen_always_on", name: "Screen always on" },
         Switch { endpoint: SCREEN_BRIGHTNESS_AUTO, key: "screen_brightness_auto", name: "Screen brightness auto" },
     ]);
-    // Reads off: turning it on reports motion to the unit (motion.rs).
+    // Reads off: turning it on reports motion to the unit (thermostat/motion.rs).
     if nest.bridge.motion.get().is_some() {
         switches.push(Switch { endpoint: MOTION, key: "motion", name: "Motion" });
     }
@@ -253,7 +253,7 @@ impl ui_config::ClusterHandler for Display {
     }
 
     fn keypad_lockout(&self, _ctx: impl ReadContext) -> Result<ui_config::KeypadLockoutEnum, Error> {
-        Ok(if self.nest.view().device_flag(crate::commands::LOCK_ON) {
+        Ok(if self.nest.view().device_flag(crate::thermostat::commands::LOCK_ON) {
             ui_config::KeypadLockoutEnum::Lockout1
         } else {
             ui_config::KeypadLockoutEnum::NoLockout
@@ -364,20 +364,21 @@ impl power_source::ClusterHandler for Battery {
     /// Percent, in halves.
     fn bat_percent_remaining(&self, _ctx: impl ReadContext) -> Result<Nullable<u8>, Error> {
         let volts = self.nest.view().device_number("battery_level");
-        Ok(Nullable::new(volts.map(|v| crate::power::percent(v) * 2)))
+        Ok(Nullable::new(volts.map(|v| crate::system::power::percent(v) * 2)))
     }
 
     fn bat_charge_level(&self, _ctx: impl ReadContext) -> Result<power_source::BatChargeLevelEnum, Error> {
         Ok(match self.nest.view().device_number("battery_level") {
-            Some(v) if v < crate::power::EMPTY => power_source::BatChargeLevelEnum::Critical,
-            Some(v) if v < crate::power::LOW => power_source::BatChargeLevelEnum::Warning,
+            Some(v) if v < crate::system::power::EMPTY => power_source::BatChargeLevelEnum::Critical,
+            Some(v) if v < crate::system::power::LOW => power_source::BatChargeLevelEnum::Warning,
             _ => power_source::BatChargeLevelEnum::OK,
         })
     }
 
     /// Charging while outside power is on, until full.
     fn bat_charge_state(&self, _ctx: impl ReadContext) -> Result<power_source::BatChargeStateEnum, Error> {
-        let full = self.nest.view().device_number("battery_level").is_some_and(|v| crate::power::percent(v) == 100);
+        let full =
+            self.nest.view().device_number("battery_level").is_some_and(|v| crate::system::power::percent(v) == 100);
         Ok(match self.nest.bridge.power.external() {
             Some(true) if full => power_source::BatChargeStateEnum::IsAtFullCharge,
             Some(true) => power_source::BatChargeStateEnum::IsCharging,
@@ -1055,11 +1056,11 @@ impl Screen {
             SCREEN_TIMEOUT => {
                 let label = |s: i64| if s < 60 { format!("{s} s") } else { format!("{} min", s / 60) };
                 let presets = SCREEN_SECONDS.iter().map(|s| (label(*s), *s)).collect();
-                let seconds = crate::screen::seconds(&self.nest.view().dev);
+                let seconds = crate::nlclient::screen::seconds(&self.nest.view().dev);
                 Ok(ScreenSetting::presets("Screen timeout", "screen_timeout", presets, Some(seconds)))
             }
             SCREEN_BRIGHTNESS => {
-                let presets = crate::brightness::PERCENTS.step_by(10).map(|p| (format!("{p}%"), p)).collect();
+                let presets = crate::nlclient::brightness::PERCENTS.step_by(10).map(|p| (format!("{p}%"), p)).collect();
                 Ok(ScreenSetting::presets("Screen brightness", "screen_brightness", presets, self.nest.brightness().0))
             }
             THEME => {
@@ -1204,7 +1205,7 @@ impl HeatPumpSettings {
         let view = self.nest.view();
         if endpoint == HEAT_PUMP_BALANCE {
             let level = view.state_str("heatpump_savings");
-            let current = crate::commands::HEAT_PUMP_BALANCE.iter().position(|l| *l == level).unwrap_or(0);
+            let current = crate::thermostat::commands::HEAT_PUMP_BALANCE.iter().position(|l| *l == level).unwrap_or(0);
             let labels = BALANCE_LABELS.iter().map(|l| l.to_string()).collect();
             return Ok(HeatPumpSetting { name: "Heat Pump Balance", labels, current });
         }
@@ -1225,7 +1226,7 @@ impl HeatPumpSettings {
     fn set(&self, endpoint: u16, mode: u8) -> Result<(), Error> {
         let mode = usize::from(mode);
         if endpoint == HEAT_PUMP_BALANCE {
-            let level = crate::commands::HEAT_PUMP_BALANCE.get(mode).ok_or(ErrorCode::ConstraintError)?;
+            let level = crate::thermostat::commands::HEAT_PUMP_BALANCE.get(mode).ok_or(ErrorCode::ConstraintError)?;
             return self.nest.apply("heatpump_savings", level).map_err(failed);
         }
         let (key, degrees) = Self::lockout(endpoint).ok_or(ErrorCode::NotFound)?;
@@ -1304,7 +1305,7 @@ pub struct LockRange {
 
 /// Its choices' temperatures, °C.
 fn lock_degrees() -> std::ops::RangeInclusive<i16> {
-    let (low, high) = crate::commands::LOCK;
+    let (low, high) = crate::thermostat::commands::LOCK;
     (low.ceil() as i16)..=(high.floor() as i16)
 }
 
@@ -1483,8 +1484,8 @@ mod external_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cloud::json::Fields;
     use crate::fields;
-    use crate::json::Fields;
     use crate::matter::tests::{ctx, field, nest};
     use fan_control::ClusterHandler as _;
     use fixed_label::ClusterHandler as _;
@@ -1505,7 +1506,7 @@ mod tests {
 
     #[test]
     fn radiant_and_dhw_require_a_live_opentherm_heat_link() {
-        use crate::eventlog::Reader;
+        use crate::nlclient::eventlog::Reader;
         let unit = nest(
             fields! {
                 "heater_delivery" => "radiator", "radiant_control_enabled" => false,
@@ -1560,7 +1561,7 @@ mod tests {
         assert_eq!(labels, ["10 s", "15 s", "30 s", "45 s", "1 min", "2 min", "5 min", "10 min", "Custom"]);
         assert_eq!(timeout.current, 2, "nlclient's own 30 s");
         screen.set(SCREEN_TIMEOUT, 6).unwrap();
-        assert_eq!(field(&unit, "device", crate::screen::TIMEOUT), Value::from(300));
+        assert_eq!(field(&unit, "device", crate::nlclient::screen::TIMEOUT), Value::from(300));
         assert_eq!(screen.setting(SCREEN_TIMEOUT).unwrap().current, 6);
         assert_eq!(code(screen.set(SCREEN_TIMEOUT, 8)), ErrorCode::InvalidInState);
         unit.apply("screen_timeout", "95").unwrap();
@@ -1572,7 +1573,7 @@ mod tests {
         assert_eq!(brightness.choices.len(), 12);
         assert_eq!((brightness.choices[3].0.as_str(), brightness.current), ("30%", 11), "unset reads Custom");
         screen.set(SCREEN_BRIGHTNESS, 3).unwrap();
-        assert_eq!(field(&unit, "device", crate::brightness::PERCENT), Value::from(30));
+        assert_eq!(field(&unit, "device", crate::nlclient::brightness::PERCENT), Value::from(30));
         assert_eq!(screen.setting(SCREEN_BRIGHTNESS).unwrap().current, 3);
         assert_eq!(code(screen.set(THEME, 0)), ErrorCode::NotFound, "no themes without -themes");
     }
@@ -1621,10 +1622,10 @@ mod tests {
     #[test]
     fn the_theme_is_a_choice_of_the_themes_offered() {
         let unit = nest(crate::fields! {}, crate::fields! {"can_heat" => true});
-        let themes = Arc::new(crate::theme::Catalog::default());
+        let themes = Arc::new(crate::nlclient::theme::Catalog::default());
         unit.bridge.attach_themes(themes.clone());
         let offered = vec![("stock".to_string(), "Nest".to_string()), ("lcd".to_string(), "LCD".to_string())];
-        crate::theme::tests::set(&themes, offered, "lcd");
+        crate::nlclient::theme::tests::set(&themes, offered, "lcd");
         let screen = Screen { dataver: Dataver::new(0), nest: unit };
         let theme = screen.setting(THEME).unwrap();
         assert_eq!(
@@ -1647,12 +1648,12 @@ mod tests {
         let switches = Switches { dataver: Dataver::new(0), all: switches(&unit), nest: unit.clone() };
         assert!(switches.on_off(ctx(SCREEN_BRIGHTNESS_AUTO)).unwrap(), "an unset preference is automatic");
         switches.set(SCREEN_BRIGHTNESS_AUTO, Some(false)).unwrap();
-        assert_eq!(field(&unit, "device", crate::brightness::AUTO), Value::Bool(false));
+        assert_eq!(field(&unit, "device", crate::nlclient::brightness::AUTO), Value::Bool(false));
         assert!(!switches.on_off(ctx(SCREEN_BRIGHTNESS_AUTO)).unwrap());
         switches.set(SCREEN_BRIGHTNESS_AUTO, Some(true)).unwrap();
-        assert_eq!(field(&unit, "device", crate::brightness::AUTO), Value::Bool(true));
+        assert_eq!(field(&unit, "device", crate::nlclient::brightness::AUTO), Value::Bool(true));
         assert!(switches.on_off(ctx(SCREEN_BRIGHTNESS_AUTO)).unwrap());
-        unit.bridge.brightness.set_shown(Some(crate::brightness::Shown::Percent(70)));
+        unit.bridge.brightness.set_shown(Some(crate::nlclient::brightness::Shown::Percent(70)));
         assert!(!switches.on_off(ctx(SCREEN_BRIGHTNESS_AUTO)).unwrap(), "the unit's own choice wins");
         switches.set(SCREEN_ALWAYS_ON, None).unwrap();
         assert!(switches.on_off(ctx(SCREEN_ALWAYS_ON)).unwrap());
@@ -1750,7 +1751,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let unit = nest(fields! {}, fields! {});
         assert!(switches(&unit).iter().all(|s| s.key != "motion"), "no backplate UART");
-        let (motion, sent) = crate::motion::counting();
+        let (motion, sent) = crate::thermostat::motion::counting();
         let _ = unit.bridge.motion.set(motion);
         let s = Switches { dataver: Dataver::new(0), nest: unit.clone(), all: switches(&unit) };
         assert_eq!(s.all.last(), Some(&Switch { endpoint: MOTION, key: "motion", name: "Motion" }));

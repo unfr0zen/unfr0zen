@@ -44,7 +44,7 @@ case "${1}" in
         fi
         # nlclient reads its settings at start, before it asks nestlocal anything:
         # firmware 6.4-8 moves a unit with no structure to Nest's newer service
-        # (crates/nestlocal/src/structure.rs).
+        # (crates/nestlocal/src/cloud/structure.rs).
         # The options file holds one argument per word.
         # shellcheck disable=SC2046
         ${DAEMON} -syslog -prepare-settings $(cat ${OPTIONS})

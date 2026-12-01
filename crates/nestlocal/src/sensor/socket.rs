@@ -79,7 +79,12 @@ pub(super) fn client_age(started: u64) -> Option<Duration> {
     Some(Duration::try_from_secs_f64(uptime).ok()?.saturating_sub(started))
 }
 
-fn watch_restart(store: &Arc<crate::store::Store>, serial: &str, sensor: &Arc<Sensor>, booting: Arc<AtomicBool>) {
+fn watch_restart(
+    store: &Arc<crate::cloud::store::Store>,
+    serial: &str,
+    sensor: &Arc<Sensor>,
+    booting: Arc<AtomicBool>,
+) {
     let key = format!("rcs_settings.{serial}");
     let (weak, sensor, serial) = (Arc::downgrade(store), Arc::downgrade(sensor), serial.to_string());
     store.watch(move |object| {
@@ -109,7 +114,7 @@ fn watch_restart(store: &Arc<crate::store::Store>, serial: &str, sensor: &Arc<Se
 /// Retry across nlclient starts, without extending a stale reading or claiming
 /// a delivery until the input acknowledges it. No Bluetooth is used on the gen 1 or gen 2.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn start(sensor: Arc<Sensor>, store: Arc<crate::store::Store>, serial: String) -> io::Result<()> {
+pub fn start(sensor: Arc<Sensor>, store: Arc<crate::cloud::store::Store>, serial: String) -> io::Result<()> {
     const RETRY: Duration = Duration::from_secs(1);
     let address = "127.0.0.1:1234".parse().expect("constant loopback address");
     let (send, receive) = mpsc::sync_channel(1);
@@ -210,7 +215,7 @@ mod tests {
     #[test]
     fn startup_off_is_retried_but_manual_backplate_off_is_respected() {
         let sensor = sensor();
-        let store = crate::store::tests::temp_store();
+        let store = crate::cloud::store::tests::temp_store();
         sensor.set(20.0).unwrap();
         let requested = Arc::new(AtomicBool::new(false));
         let flag = requested.clone();
@@ -242,7 +247,7 @@ mod tests {
     #[test]
     fn startup_restores_association_before_the_first_reading() {
         let sensor = sensor();
-        let store = crate::store::tests::temp_store();
+        let store = crate::cloud::store::tests::temp_store();
         let booting = Arc::new(AtomicBool::new(true));
         watch_restart(&store, "S", &sensor, booting);
         store.merge("rcs_settings.S", &crate::fields! {"rcs_control_setting" => "OFF"}, 0, 0, true);

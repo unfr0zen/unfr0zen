@@ -2,7 +2,7 @@
 //! chip wakes the unit for the frames its patterns match, and nlsleepd sets
 //! them before each sleep:
 //! - a controller's messages, unicast UDP to Matter's port. The gen 3's
-//!   nlsleepd takes the port (wake.rs registers it); the gen 1's and gen 2's have no such
+//!   nlsleepd takes the port (system/wake.rs registers it); the gen 1's and gen 2's have no such
 //!   call, and these patterns are listed here.
 //! - a controller that has lost the unit's address asks for it first, by
 //!   multicast, which no pattern of nlsleepd's matches: a DNS-SD query for

@@ -2,5 +2,6 @@
 //! device tables, the radio's SPI, and its wake line.
 
 pub mod device;
-pub mod radio_wakeup;
-pub mod spi;
+pub mod radio;
+
+pub use radio::{spi, wakeup as radio_wakeup};

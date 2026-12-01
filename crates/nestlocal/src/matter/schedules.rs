@@ -268,7 +268,7 @@ pub fn writer(ctx: &impl OperationContext, fabric: u8) -> Writer {
     (fabric, ctx.accessor().map(|a| a.subjects().to_string()).unwrap_or_default())
 }
 
-/// schedule.rs's day (0 Monday) as a ScheduleDayOfWeekBitmap bit.
+/// thermostat/schedule.rs's day (0 Monday) as a ScheduleDayOfWeekBitmap bit.
 pub fn day_bit(day: usize) -> u8 {
     1 << ((day + 1) % 7)
 }

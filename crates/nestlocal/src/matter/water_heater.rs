@@ -5,7 +5,7 @@
 //! - Thermostat (heating, MSCH): SystemMode Heat while hot water follows
 //!   its schedule, Off while it is off (MQTT's hot_water_schedule). The
 //!   schedule is Schedules' one built-in schedule, handle "hotwater": each
-//!   on period of hotwater.rs is a transition to Heat at its start and one
+//!   on period of thermostat/hotwater.rs is a transition to Heat at its start and one
 //!   to Off at its end (on the next day for a period past midnight), with
 //!   no setpoints. The hot water temperature and its setpoint read what the
 //!   unit reports. A compatible tankless OpenTherm boiler accepts a target
@@ -37,7 +37,7 @@ use rs_matter::with;
 
 use super::schedules::{self as msch, day_bit, Pending, Schedules, Transition, SCHEDULES};
 use super::{failed, Nest};
-use crate::hotwater::{self, Period};
+use crate::thermostat::hotwater::{self, Period};
 
 /// The endpoint the water heater is on.
 pub const WATER_HEATER: u16 = 8;
@@ -87,7 +87,7 @@ impl HotWater {
         Self::from_bucket(&bucket)
     }
 
-    fn from_bucket(bucket: &crate::json::Fields) -> Vec<Pending> {
+    fn from_bucket(bucket: &crate::cloud::json::Fields) -> Vec<Pending> {
         let transition = |day: usize, minutes: u16, mode| Transition {
             days: day_bit(day),
             minutes,
@@ -201,7 +201,7 @@ impl HotWater {
             .store
             .update(&original.key, 0, 0, false, |objects, o| {
                 let dev = objects.get(&format!("device.{}", self.nest.bridge.serial));
-                if !crate::json::truthy(dev.and_then(|d| d.value.get("has_hot_water_control"))) {
+                if !crate::cloud::json::truthy(dev.and_then(|d| d.value.get("has_hot_water_control"))) {
                     return Err("no hot water control".into());
                 }
                 if o.revision != original.revision {
@@ -572,7 +572,7 @@ impl management::ClusterHandler for Management {
         // fill (an emergency boost is the one it has).
         let info = request.boost_info()?;
         let seconds = info.duration()?;
-        let longest = crate::bridge::HOT_WATER_BOOST_MAX_MINUTES;
+        let longest = crate::thermostat::bridge::HOT_WATER_BOOST_MAX_MINUTES;
         let minutes = seconds / 60;
         let unsupported = info.one_shot()? == Some(true)
             || info.temporary_setpoint()?.is_some()
@@ -595,7 +595,7 @@ impl management::ClusterHandler for Management {
 /// call only records it.
 pub fn report_boost(emitter: impl EventEmitter, nest: &Nest, was: &mut Option<bool>) -> Result<(), Error> {
     let dev = nest.view().dev;
-    let running = crate::bridge::hot_water_boost(&dev).is_some();
+    let running = crate::thermostat::bridge::hot_water_boost(&dev).is_some();
     let before = was.replace(running);
     match (before, running) {
         (Some(false), true) => {
@@ -704,7 +704,7 @@ mod tests {
     const TUESDAY: u8 = 0x04;
     const SUNDAY: u8 = 0x01;
 
-    fn unit(dev: crate::json::Fields) -> Arc<Nest> {
+    fn unit(dev: crate::cloud::json::Fields) -> Arc<Nest> {
         let nest = nest(dev, fields! {"can_heat" => true});
         let interval = |sd: i64, st: i64, ed: i64, et: i64| json!({"start_day": sd, "start_time": st, "end_day": ed, "end_time": et});
         // Monday 06:00-08:00, Sunday 23:00-01:00 (Monday).

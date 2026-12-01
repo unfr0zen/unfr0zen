@@ -42,12 +42,12 @@
 /* On the scratch volume, with the themes (unfr0zen-core's common::scratch);
  * when it is gone the dial stays stock. */
 #define LIBRARY           "/media/scratch/.unfr0zen/lib/libnestlocal_theme.so"
-/* nestlocal's files (crates/nestlocal/src/theme/mod.rs). */
+/* nestlocal's files (crates/nestlocal/src/nlclient/theme.rs). */
 #define MARKER            "/var/run/unfr0zen/theme-marker.png"
 #define ENABLED           "/var/run/unfr0zen/theme.native.enabled"
 #define STATE             "/var/run/unfr0zen/theme.native.json"
 /* Left by nestlocal before it lights the display for a theme picked over
- * MQTT (crates/nestlocal/src/theme.rs): see hold_backlight. */
+ * MQTT (crates/nestlocal/src/nlclient/theme.rs): see hold_backlight. */
 #define HOLD              "/var/run/unfr0zen/theme.hold"
 /* Measurement, on the scratch volume so that it lasts until removed, read as
  * nlclient starts: PROFILE has the library's reports and the frames' times

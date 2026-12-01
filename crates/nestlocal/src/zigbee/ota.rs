@@ -3,11 +3,11 @@
 //! the coordinator for an image a few minutes after it starts, then daily,
 //! and whenever the coordinator notifies it of one. An image newer than the
 //! unfr0zen it runs (update::matter_version numbers both) is downloaded,
-//! given to the update engine (update.rs) once the coordinator says to
+//! given to the update engine (update/) once the coordinator says to
 //! apply it, and the unit restarts into it.
 //!
 //! The image is the Zigbee OTA image inside the release's package for
-//! the device (package.rs), which the coordinator sends from its Zigbee
+//! the device (update/package.rs), which the coordinator sends from its Zigbee
 //! header on. Its first sub-element, in the first blocks, is the package's
 //! URL, and the unit fetches the package from it over Wi-Fi, asking the
 //! coordinator for a block every 10 s meanwhile so its session lasts; with
@@ -15,7 +15,7 @@
 //! the whole image comes over Zigbee a page at a time, kept on the scratch
 //! volume as it arrives (PART), so a transfer cut short resumes where it
 //! stopped when the coordinator offers the same image again. The bundle in
-//! it is then checked as package.rs checks it.
+//! it is then checked as update/package.rs checks it.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use super::ezsp::Ezsp;
 use super::{zcl, COORDINATOR, COORDINATOR_ENDPOINT, THERMOSTAT_ENDPOINT};
 use crate::logf;
-use crate::package::{self, ZigbeeImage, ZIGBEE_HEAD as HEAD};
+use crate::update::package::{self, ZigbeeImage, ZIGBEE_HEAD as HEAD};
 use crate::update::{self, Updates};
 
 pub const CLUSTER: u16 = 0x0019;
@@ -669,7 +669,7 @@ impl Ota {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::package::tests::zigbee_image;
+    use crate::update::package::tests::zigbee_image;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("nestlocal-zigbee-ota-{}-{name}", std::process::id()));

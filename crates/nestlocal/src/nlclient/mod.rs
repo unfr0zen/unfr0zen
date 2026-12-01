@@ -1,0 +1,9 @@
+//! Integration with nlclient's settings, display and event log.
+
+pub(crate) mod brightness;
+pub(crate) mod doom;
+pub(crate) mod eventlog;
+pub(crate) mod nlsettings;
+pub(crate) mod screen;
+pub(crate) mod settings_ui;
+pub(crate) mod theme;

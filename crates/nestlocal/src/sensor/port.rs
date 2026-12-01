@@ -33,7 +33,7 @@ use super::chip::Chip;
 use super::Sensor;
 use crate::device::Da14580;
 use crate::logf;
-use crate::settings_ui::DIR;
+use crate::nlclient::settings_ui::DIR;
 
 const SLEEP_FIRMWARE: &str = "/usr/share/dialog/data/firmware/nl_ble_sleep_firmware.bin";
 const DECOY: &str = "ble-reset";
