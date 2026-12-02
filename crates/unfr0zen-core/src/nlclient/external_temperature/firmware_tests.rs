@@ -32,7 +32,7 @@ fn reviewed_j49_input_is_sensor_only_mapped_and_reversible() {
         std::env::var_os("NLCLIENT_FIRMWARE_DIR").map(PathBuf::from).unwrap_or_else(|| root.join(".work/firmware"));
     let object =
         std::env::var_os("NLCLIENT_OBJECT").map(PathBuf::from).unwrap_or_else(|| root.join("build/custom-screen.o"));
-    let (Ok(stock), Ok(object)) = (std::fs::read(firmware.join("nlclient-gen2-2019")), std::fs::read(object)) else {
+    let (Ok(stock), Ok(object)) = (std::fs::read(firmware.join("nlclient-gen2-5.9.4-5")), std::fs::read(object)) else {
         assert!(
             std::env::var_os("NLCLIENT_REQUIRE_FIRMWARE").is_none(),
             "strict checks need the j49 sample and screen object"

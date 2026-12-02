@@ -2245,7 +2245,7 @@ esac
         let object = std::env::var_os("NLCLIENT_OBJECT")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| root.join("build/custom-screen.o"));
-        let (Ok(source), Ok(object)) = (std::fs::read(firmware.join("nlclient-gen2-2019")), std::fs::read(object))
+        let (Ok(source), Ok(object)) = (std::fs::read(firmware.join("nlclient-gen2-5.9.4-5")), std::fs::read(object))
         else {
             assert!(
                 std::env::var_os("NLCLIENT_REQUIRE_FIRMWARE").is_none(),
@@ -2775,7 +2775,7 @@ esac
         let original = scratch::name(crate::nlclient::ORIGINAL);
         let path = std::env::var_os("NLCLIENT_STOCK")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::Path::new(env!("UNFR0ZEN_ROOT")).join(".work/firmware/nlclient-gen3-2025"));
+            .unwrap_or_else(|| std::path::Path::new(env!("UNFR0ZEN_ROOT")).join(".work/firmware/nlclient-gen3-6.4-8"));
         let Ok(source) = std::fs::read(&path) else {
             assert!(std::env::var_os("NLCLIENT_REQUIRE_FIRMWARE").is_none(), "strict checks need the gen 3 sample");
             eprintln!("No private stock sample: {}", path.display());

@@ -373,7 +373,7 @@ crate, use the Rust example:
 
 ```sh
 cargo run -p unfr0zen-core --bin nlclient -- \
-  .work/firmware/nlclient-gen3-2025 build/custom-screen.o build/nlclient-screen
+  .work/firmware/nlclient-gen3-6.4-8 build/custom-screen.o build/nlclient-screen
 ```
 
 QEMU testing uses a matching isolated NAND. Physical QR scanning, Matter
