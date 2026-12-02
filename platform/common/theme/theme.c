@@ -166,9 +166,12 @@ static uintptr_t activity_client, activity_ctor, activity_init, delete_native, e
 static uintptr_t image_load, layer_lookup, menu_hidden, menu_scale, new_native;
 /* The globals' vtable slots for the setpoints (Celsius 16.16), the unit and
  * the mode, and on a build whose mode is its schedule's the slots telling
- * the system off and eco on, 0 elsewhere; the dial's and the marker's size
- * in pixels; and whether nlclient draws on the CPU rather than in GLES2. */
+ * the system off and eco on, 0 elsewhere; the globals' clock format field,
+ * nonzero for 24-hour time (0 on a build without the setting); the dial's
+ * and the marker's size in pixels; and whether nlclient draws on the CPU
+ * rather than in GLES2. */
 static uintptr_t target_slot, fahrenheit_slot, low_slot, high_slot, mode_slot, off_slot, eco_slot, dial_size, software;
+static uintptr_t clock_format_field;
 static const struct {
     const char *name;
     uintptr_t *value;
@@ -207,6 +210,7 @@ static const struct {
     {"mode_slot", &mode_slot},
     {"off_slot", &off_slot},
     {"eco_slot", &eco_slot},
+    {"clock_format_field", &clock_format_field},
     {"software", &software},
 };
 
@@ -361,10 +365,11 @@ static _Atomic(float) native_target;
 
 /* What the theme reads from the native control model (theme_plugin.rs's
  * NativeState): setpoints in Celsius, the unit, mode, the HVAC's state, the
- * leaf and the heat-cool pick (RANGE_STATE_OFFSET's). */
+ * leaf, the heat-cool pick (RANGE_STATE_OFFSET's) and whether the unit shows
+ * 12-hour time. */
 struct native_theme_state {
     float target, current, low, high, humidity;
-    uint32_t unit, mode, hvac, leaf, range;
+    uint32_t unit, mode, hvac, leaf, range, twelve_hour;
 };
 /* native_theme_state's hvac: what the backdrop shows. */
 enum {
@@ -1291,6 +1296,7 @@ static int draw(void *layer, void *ctx) {
         .hvac = atomic_load(&native_hvac),
         .leaf = VIRTUAL(unsigned_fn, g, leaf_slot)(g),
         .range = WORD(layer, RANGE_STATE_OFFSET),
+        .twelve_hour = clock_format_field && !WORD(g, clock_format_field),
     };
     native_write_state(&state);
     uint32_t alpha = WORD(layer, LAYER_ALPHA);
