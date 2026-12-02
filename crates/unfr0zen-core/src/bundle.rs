@@ -153,23 +153,7 @@ impl Bundle {
     /// every file is still checked against the manifest, the rest dropped as
     /// they are hashed, which a 64 MB unit needs.
     pub fn read_some(source: impl Read, keep: impl Fn(&str) -> bool) -> Result<Bundle> {
-        read_limited(source, keep, |_| false, EXPANDED_LIMIT)
-    }
-
-    /// As read_some, with the files `hollow` names kept empty: a run that
-    /// needs to know they are there, but not what they hold.
-    pub fn read_hollow(
-        source: impl Read,
-        keep: impl Fn(&str) -> bool,
-        hollow: impl Fn(&str) -> bool,
-    ) -> Result<Bundle> {
-        read_limited(source, keep, hollow, EXPANDED_LIMIT)
-    }
-
-    /// Whether the bundle's file NAME is one a setup only copies to the
-    /// unit: the engine and the overlays.
-    pub fn copied(name: &str) -> bool {
-        name == APPLY || name.starts_with(OVERLAYS)
+        read_limited(source, keep, EXPANDED_LIMIT)
     }
 
     /// The manifest the bundle starts with, unchecked: what a run needs to
@@ -243,12 +227,7 @@ const EXPANDED_LIMIT: u64 = 64 << 20;
 /// The most manifest.json or manifest.sig may hold.
 const SMALL_LIMIT: u64 = 1 << 20;
 
-fn read_limited(
-    source: impl Read,
-    keep: impl Fn(&str) -> bool,
-    hollow: impl Fn(&str) -> bool,
-    limit: u64,
-) -> Result<Bundle> {
+fn read_limited(source: impl Read, keep: impl Fn(&str) -> bool, limit: u64) -> Result<Bundle> {
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(source));
     let (mut manifest_bytes, mut signature) = (None, None);
     // Name: (mode, SHA-256) of every file; the contents of those kept.
@@ -282,11 +261,7 @@ fn read_limited(
         left -= size;
         // Read no further than the header says, whatever follows.
         let mut entry = entry.take(size);
-        let sha = if keep(&name) && hollow(&name) {
-            let sha = sha256_hex_of(&mut entry)?;
-            members.insert(name.clone(), (mode, Vec::new()));
-            sha
-        } else if keep(&name) {
+        let sha = if keep(&name) {
             // Sized from the header: growing as it reads would double the largest.
             let mut contents = Vec::with_capacity(size as usize);
             entry.read_to_end(&mut contents)?;
@@ -844,8 +819,8 @@ mod tests {
         })
         .unwrap();
         let data = raw(&[(MANIFEST, 0o644, &manifest), ("a", 0o644, b"aa")]);
-        read_limited(&data[..], |_| true, |_| false, 2).unwrap();
-        let error = read_limited(&data[..], |_| true, |_| false, 1).err().unwrap().to_string();
+        read_limited(&data[..], |_| true, 2).unwrap();
+        let error = read_limited(&data[..], |_| true, 1).err().unwrap().to_string();
         assert!(error.contains("hold more than"), "{error}");
     }
 
