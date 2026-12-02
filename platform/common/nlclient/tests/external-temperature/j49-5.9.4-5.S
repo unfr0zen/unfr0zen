@@ -1,4 +1,5 @@
-/* Relocatable ARM reference for the external-temperature emitter. */
+/* Relocatable ARM reference for the external-temperature emitter, with the
+ * sites, fields and strings discovery finds in the 2019 build of 5.9.4-5. */
 .syntax unified
 .arm
 .text
@@ -15,10 +16,12 @@ _start:
     beq startup_done
     str r0, [r4, #0x3d4]
     ldr r1, [r4, #0x70]
-    bl testaccess_constructor
-    ldr r2, [r4, #0x3d4]
-    mov r0, #1
-    str r0, [r2]
+    movw r2, #0xa9bc
+    movt r2, #0x4f
+    str r1, [r2]
+    mov r1, #1
+    str r1, [r0]
+    mov r2, r0
     mov r0, #0
     movw r1, #0x1e7c
     movt r1, #0x14

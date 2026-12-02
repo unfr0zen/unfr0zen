@@ -1,10 +1,9 @@
 # Gen 2 external-temperature verification
 
-The j49 patch is separate from settings-screen ABI discovery. Only the exact
-stock SHA-256 checked by `external_temperature::patch` is accepted. A matching version string,
-similar instructions or a modified executable with the same layout is not
-sufficient. Recovery restores an existing patch through its verified undo
-journal before checking this identity.
+The patch discovers its own sites, separately from settings-screen ABI
+discovery: no executable is accepted by its hash or version string. Every
+anchor must resolve to exactly one candidate. Recovery restores an existing
+patch through its verified undo journal before discovering again.
 
 Every edited instruction/table word and the appended executable segment's
 layout are checked before editing. The patch enables the loopback RCS input,
@@ -20,8 +19,11 @@ SO_REUSEADDR permits restart with old connections in TIME_WAIT.
 
 Clang assembles `j49-5.9.4-5.S` as a relocatable object. The emitter test
 compares instruction bytes, local labels and branches against the assembly.
-The stock test checks the mapped hooks, the command table,
-loopback address construction, teardown and journal replay in both directions.
+The stock tests check that discovery finds the reviewed sites of both
+5.9.4-5 builds (2019, and the 2024 0NXR rebuild), then patch every gen 1 and
+gen 2 executable in the corpus, checking the mapped hooks, the command table,
+loopback address construction, teardown and journal replay in both
+directions; every gen 3 and Thermostat E executable must be refused.
 
 ```sh
 NLCLIENT_REQUIRE_FIRMWARE=1 cargo test --locked -p unfr0zen-core --lib --test nlclient_firmware

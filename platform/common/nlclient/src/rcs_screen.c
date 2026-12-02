@@ -1,6 +1,7 @@
-/* The reviewed j49 has the RCS views but omits their registrations. Build
- * them lazily on the UI thread, using the initialized Legal Info layer's
- * dimensions and event target. Native bindings are supplied by the linker. */
+/* The gen 1's and gen 2's nlclient have the RCS views but omit their
+ * registrations. Build them lazily on the UI thread, using the initialized
+ * Legal Info layer's dimensions and event target. Native bindings and object
+ * layouts are supplied by the linker. */
 extern void *rcs_screen_lookup(void *, const char *);
 extern void *rcs_layer_lookup(void *, const char *);
 extern void *rcs_layer_new(void *, void *, const char *, int, int);
@@ -27,14 +28,24 @@ extern int rcs_poll(struct rcs_poll_descriptor *, int, unsigned);
 #define WORD(p, n) (*(int *)((char *)(p) + (n)))
 #endif
 
-/* The globals' event handler, settings and association registry. */
-#define GLOBALS_HANDLER    0xb0
-#define GLOBALS_SETTINGS   0x98
-#define GLOBALS_REGISTRY   0x9c
-/* A stock layer's event destination and dimensions. */
-#define LAYER_EVENT_TARGET 0x14
-#define LAYER_WIDTH        0x64
-#define LAYER_HEIGHT       0x68
+/* Object layouts discovered from the input ELF, which the linker defines as
+ * absolute symbols (layout_NAME = value): the globals' event handler,
+ * settings and association registry, and a stock layer's event destination
+ * and dimensions. An ABS32 literal holds each number. */
+#ifndef LAYOUT
+#define LAYOUT(name)                                                                           \
+    __extension__({                                                                            \
+        unsigned value;                                                                        \
+        __asm__("ldr %0, 1f\n b 2f\n .balign 4\n1: .word layout_" #name "\n2:" : "=r"(value)); \
+        value;                                                                                 \
+    })
+#endif
+#define GLOBALS_HANDLER    LAYOUT(GLOBALS_HANDLER)
+#define GLOBALS_SETTINGS   LAYOUT(GLOBALS_SETTINGS)
+#define GLOBALS_REGISTRY   LAYOUT(GLOBALS_REGISTRY)
+#define LAYER_EVENT_TARGET LAYOUT(LAYER_EVENT_TARGET)
+#define LAYER_WIDTH        LAYOUT(LAYER_WIDTH)
+#define LAYER_HEIGHT       LAYOUT(LAYER_HEIGHT)
 /* poll(2)'s POLLIN, and how long each poll waits. */
 #define POLL_IN            1
 #define POLL_MS            1000

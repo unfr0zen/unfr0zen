@@ -639,7 +639,7 @@ fn high_level(words: &Words, start: usize, mode: u32) -> Option<u32> {
     None
 }
 
-fn legal_layer_factory(elf: &Elf) -> Result<u32> {
+pub(super) fn legal_layer_factory(elf: &Elf) -> Result<u32> {
     let mut layers = Vec::new();
     for s in &elf.sections {
         if s.kind == 1 && s.flags & 7 == 3 {
