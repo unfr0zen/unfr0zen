@@ -1549,6 +1549,12 @@ mod tests {
         unit.apply("opentherm_hot_water_target", "51").unwrap();
         assert_eq!(settings.mode(RADIANT_DURATION).unwrap(), 4);
         assert_eq!(settings.mode(DHW_TARGET).unwrap(), 51);
+        watch.line(&format!("{at} RemoteModulatingBoilerInfo true 1 1 null null"));
+        watch.tick(now.timestamp());
+        let target = settings.setting(DHW_TARGET).unwrap();
+        assert_eq!((target.first_mode, target.choices.len()), (40, 26));
+        assert_eq!(heater.abs_min_heat_setpoint_limit(ctx(8)).unwrap(), 4000);
+        assert_eq!(heater.abs_max_heat_setpoint_limit(ctx(8)).unwrap(), 6500);
         watch.tick(now.timestamp() + 901);
         for (command, arg) in [
             ("radiant_control_enabled", "OFF"),

@@ -398,8 +398,8 @@ impl Snapshot {
         {
             return None;
         }
-        let low = self.values.get("hot_water_min_setpoint")?.as_f64()?.ceil();
-        let high = self.values.get("hot_water_max_setpoint")?.as_f64()?.floor();
+        let low = self.values.get("hot_water_min_setpoint").and_then(Value::as_f64).unwrap_or(40.0).ceil();
+        let high = self.values.get("hot_water_max_setpoint").and_then(Value::as_f64).unwrap_or(65.0).floor();
         (low <= high).then_some((low as i32, high as i32))
     }
 }
@@ -569,6 +569,12 @@ mod tests {
         s.values.insert("hot_water_min_setpoint".into(), 73.into());
         assert_eq!(s.hot_water_limits(&dev), None);
         s.values.remove("hot_water_min_setpoint");
+        assert_eq!(s.hot_water_limits(&dev), Some((40, 72)));
+        s.values.insert("hot_water_max_setpoint".into(), Value::Null);
+        assert_eq!(s.hot_water_limits(&dev), Some((40, 65)));
+        s.values.insert("hot_water_min_setpoint".into(), 35.into());
+        assert_eq!(s.hot_water_limits(&dev), Some((35, 65)));
+        s.values.insert("hot_water_capable".into(), false.into());
         assert_eq!(s.hot_water_limits(&dev), None);
     }
 

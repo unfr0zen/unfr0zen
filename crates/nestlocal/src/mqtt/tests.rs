@@ -480,6 +480,16 @@ fn opentherm_has_separate_state_and_discovery() {
     for invalid in ["52.5", "34", "73"] {
         assert!(b.apply("mqtt", "opentherm_hot_water_target", invalid).is_err());
     }
+    b.opentherm.line(&format!("{logged} RemoteModulatingBoilerInfo true 1 1 null null"));
+    b.opentherm.tick(now.timestamp());
+    b.announce(&dev, &sh);
+    for key in ["dhw", "boiler_dhw"] {
+        let topic = format!("homeassistant/climate/nestlocal_s/{key}/config");
+        let config: Value = serde_json::from_str(&b.mqtt.announced.lock().unwrap().as_ref().unwrap()[&topic]).unwrap();
+        assert_eq!((config["min_temp"].as_i64(), config["max_temp"].as_i64()), (Some(40), Some(65)));
+    }
+    b.apply("mqtt", "opentherm_hot_water_target", "65").unwrap();
+    assert!(b.apply("mqtt", "opentherm_hot_water_target", "66").is_err());
 }
 
 #[tokio::test]

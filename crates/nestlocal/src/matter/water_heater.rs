@@ -9,7 +9,7 @@
 //!   to Off at its end (on the next day for a period past midnight), with
 //!   no setpoints. The hot water temperature and its setpoint read what the
 //!   unit reports. A compatible tankless OpenTherm boiler accepts a target
-//!   within its reported domestic hot water limits.
+//!   within its domestic hot water limits, using 40–65 °C for missing bounds.
 //! - Water Heater Management: the boiler heats it (HeaterTypes); HeatDemand
 //!   while hot water is on; Boost for a duration up to MQTT's longest
 //!   (hot_water_boost), BoostState while one runs, CancelBoost; BoostStarted
