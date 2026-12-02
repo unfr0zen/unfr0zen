@@ -18,6 +18,8 @@ const INFO: &str = "RemoteModulatingBoilerInfo";
 const COUNTERS: &str = "RemoteModulatingBoilerCounters";
 const CONTROL: &str = "RethinkStateResults";
 const LIMIT: &str = "BoilerSupplySetTemp";
+/// OpenTherm data IDs 49 and 57 encode heating setpoint bounds and values as non-negative signed degrees.
+const MAX_SUPPLY_DEGREES: u32 = i8::MAX as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -306,7 +308,8 @@ impl Samples {
         let (at, values) = match (name, &words[..]) {
             // The setting's own event: one number, the new limit.
             (LIMIT, [degrees]) => {
-                let Some(v) = degrees.parse::<f64>().ok().filter(|v| (0.0..=100.0).contains(v) && *v != 0.0) else {
+                let Some(v) = degrees.parse::<f64>().ok().filter(|v| *v > 0.0 && *v <= f64::from(MAX_SUPPLY_DEGREES))
+                else {
                     return;
                 };
                 (logged, crate::fields! {"max_supply_temperature" => num(v)})
@@ -402,11 +405,17 @@ impl Snapshot {
         let high = self.values.get("hot_water_max_setpoint").and_then(Value::as_f64).unwrap_or(65.0).floor();
         (low <= high).then_some((low as i32, high as i32))
     }
+
+    fn supply_limits(&self) -> Option<(u32, u32)> {
+        let low = self.values.get("heating_min_setpoint").and_then(Value::as_f64).unwrap_or(1.0).ceil();
+        let high = self.values.get("heating_max_setpoint").and_then(Value::as_f64).unwrap_or(100.0).floor();
+        let (low, high) = (whole_supply(low)?, whole_supply(high)?);
+        (low <= high).then_some((low, high))
+    }
 }
 
-fn supply_target(arg: &str) -> Option<u32> {
-    let value = arg.parse::<f64>().ok()?;
-    (value.fract() == 0.0 && (1.0..=100.0).contains(&value)).then_some(value as u32)
+fn whole_supply(value: f64) -> Option<u32> {
+    (value.fract() == 0.0 && (0.0..=f64::from(MAX_SUPPLY_DEGREES)).contains(&value)).then_some(value as u32)
 }
 
 struct LiveInputs {
@@ -454,23 +463,19 @@ impl Watch {
         if !self.configured_for_opentherm() {
             return None;
         }
-        let low = snapshot.values.get("heating_min_setpoint")?.as_f64()?.ceil().max(1.0);
-        let high = snapshot.values.get("heating_max_setpoint")?.as_f64()?.floor().min(100.0);
-        if low > high {
-            return None;
-        }
+        let (low, high) = snapshot.supply_limits()?;
         let samples = self.samples.lock().unwrap();
         let event = samples.records.get(LIMIT).and_then(|s| {
-            let n = s.values.get("max_supply_temperature")?.as_f64()?;
-            (n.fract() == 0.0 && (1.0..=100.0).contains(&n)).then_some((u32::try_from(s.at).ok()?, n as u32))
+            let n = whole_supply(s.values.get("max_supply_temperature")?.as_f64()?)?;
+            Some((u32::try_from(s.at).ok()?, n))
         });
-        Some(LiveInputs { event, low: low as u32, high: high as u32 })
+        Some(LiveInputs { event, low, high })
     }
 
     pub fn set_live_supply(&self, arg: &str) -> Result<(), String> {
         let LiveInputs { event, low, high } =
             self.live_inputs(&self.snapshot()).ok_or("live supply control unavailable")?;
-        let target = supply_target(arg).ok_or("expected whole degrees")?;
+        let target = arg.parse::<f64>().ok().and_then(whole_supply).ok_or("expected whole degrees")?;
         let now = chrono::Utc::now().timestamp();
         self.live.get().ok_or("native worker not installed")?.lock().unwrap().submit(
             event,
@@ -505,7 +510,7 @@ impl Reader for Watch {
             if let Some(value) = self.settings.get().and_then(|path| std::fs::read(path).ok()).and_then(|data| {
                 crate::nlclient::nlsettings::value(&data, "supplytemp")
                     .and_then(|v| std::str::from_utf8(v).ok()?.parse::<u32>().ok())
-                    .filter(|fixed| (1..=100 << 16).contains(fixed))
+                    .filter(|fixed| (1..=MAX_SUPPLY_DEGREES << 16).contains(fixed))
                     .map(|v| num(v as f64 / 65536.0))
             }) {
                 next.values.insert("max_supply_temperature".into(), value);
@@ -576,6 +581,28 @@ mod tests {
         assert_eq!(s.hot_water_limits(&dev), Some((35, 65)));
         s.values.insert("hot_water_capable".into(), false.into());
         assert_eq!(s.hot_water_limits(&dev), None);
+    }
+
+    #[test]
+    fn supply_limits_use_reported_bounds_or_defaults() {
+        let mut s = Snapshot::default();
+        assert_eq!(s.supply_limits(), Some((1, 100)));
+        s.values.insert("heating_min_setpoint".into(), 32.2.into());
+        assert_eq!(s.supply_limits(), Some((33, 100)));
+        s.values.insert("heating_max_setpoint".into(), 105.8.into());
+        assert_eq!(s.supply_limits(), Some((33, 105)));
+        s.values.insert("heating_min_setpoint".into(), Value::Null);
+        assert_eq!(s.supply_limits(), Some((1, 105)));
+        s.values.insert("heating_min_setpoint".into(), 0.into());
+        assert_eq!(s.supply_limits(), Some((0, 105)));
+        s.values.insert("heating_max_setpoint".into(), 128.into());
+        assert_eq!(s.supply_limits(), None);
+        s.values.insert("heating_min_setpoint".into(), 60.into());
+        s.values.insert("heating_max_setpoint".into(), 50.into());
+        assert_eq!(s.supply_limits(), None);
+        assert_eq!(whole_supply(105.0), Some(105));
+        assert_eq!(whole_supply(105.5), None);
+        assert_eq!(whole_supply(128.0), None);
     }
 
     #[test]

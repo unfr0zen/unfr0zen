@@ -145,6 +145,14 @@ int main(void) {
     expect(8, SUPPLY_REFUSED, 0, 0);
     dir_private = 1;
 
+    /* The request's range can extend beyond the defaults, within OpenTherm. */
+    u32 low, high;
+    assert(supply_range(&low, &high));
+    struct supply_request wider = {TAG_REQUEST, 77, 9, now + 30, DEG(0), DEG(105), DEG(60), DEG(101)};
+    assert(supply_allowed(&wider, low, high));
+    wider.high = DEG(128);
+    assert(!supply_allowed(&wider, low, high));
+
     /* The installer's limits narrow the request's. */
     FILE *limits = fopen("limits", "w");
     assert(limits && fputs("58 70\n", limits) >= 0 && fclose(limits) == 0);

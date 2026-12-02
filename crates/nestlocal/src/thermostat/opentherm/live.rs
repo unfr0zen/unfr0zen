@@ -14,6 +14,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::MAX_SUPPLY_DEGREES;
+
 const ONE: u32 = 1 << 16;
 const TAG_ALIVE: u32 = u32::from_le_bytes(*b"SUPH");
 const TAG_VALUE: u32 = u32::from_le_bytes(*b"SUPV");
@@ -183,13 +185,13 @@ impl Live {
             return None;
         }
         let (min, max) = match fs::symlink_metadata(&self.limits) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (1, 100),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (low, high),
             _ if !private(&self.limits, false) => return None,
             _ => {
                 let text = fs::read_to_string(&self.limits).ok()?;
                 let numbers: Vec<u32> = text.split_whitespace().map(str::parse).collect::<Result<_, _>>().ok()?;
                 let &[min, max] = numbers.as_slice() else { return None };
-                (1 <= min && min < max && max <= 100).then_some((min, max))?
+                (min < max && max <= MAX_SUPPLY_DEGREES).then_some((min, max))?
             }
         };
         let (low, high) = (low.max(min), high.min(max));

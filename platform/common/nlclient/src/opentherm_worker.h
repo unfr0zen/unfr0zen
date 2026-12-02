@@ -10,17 +10,18 @@
  * Temperatures are 16.16 fixed point. The keeper thread takes a request by
  * renaming it (supply-taken) and queues it for the UI thread, which checks it
  * again there before calling the setter. */
-#define SUPPLY_ONE     65536u
-#define SUPPLY_MAX     (100u * SUPPLY_ONE)
-#define SUPPLY_LIMITS  "/etc/nestlocal/supply-limits"
-#define TAG_ALIVE      0x48505553u /* "SUPH" */
-#define TAG_VALUE      0x56505553u /* "SUPV" */
-#define TAG_REQUEST    0x51505553u /* "SUPQ" */
-#define TAG_ANSWER     0x41505553u /* "SUPA" */
+#define SUPPLY_ONE         65536u
+#define SUPPLY_DEGREES_MAX 127u /* OpenTherm data IDs 49 and 57 */
+#define SUPPLY_MAX         (SUPPLY_DEGREES_MAX * SUPPLY_ONE)
+#define SUPPLY_LIMITS      "/etc/nestlocal/supply-limits"
+#define TAG_ALIVE          0x48505553u /* "SUPH" */
+#define TAG_VALUE          0x56505553u /* "SUPV" */
+#define TAG_REQUEST        0x51505553u /* "SUPQ" */
+#define TAG_ANSWER         0x41505553u /* "SUPA" */
 /* An answer's result: the setter left alone, or called and read back. */
-#define SUPPLY_REFUSED 1u
-#define SUPPLY_WRITTEN 2u
-#define SUPPLY_MISREAD 3u
+#define SUPPLY_REFUSED     1u
+#define SUPPLY_WRITTEN     2u
+#define SUPPLY_MISREAD     3u
 
 struct supply_request {
     u32 tag, pid, token, expiry, low, high, expected, target;
@@ -57,29 +58,29 @@ static void supply_report(u32 setpoint) {
     supply_store(RUN "supply-value", RUN "supply-value.new", record, 4);
 }
 
-/* A whole number of degrees, 1-100, at text[*at], then a space or the end. */
+/* A whole number of OpenTherm degrees at text[*at], then a space or the end. */
 static int supply_degrees(const char *text, unsigned int n, unsigned int *at, u32 *value) {
     while (*at < n && (text[*at] == ' ' || (text[*at] >= '\t' && text[*at] <= '\r')))
         (*at)++;
     u32 v = 0;
     unsigned int digits = 0;
     for (; *at < n && text[*at] >= '0' && text[*at] <= '9'; (*at)++, digits++)
-        if ((v = v * 10 + (u32)(text[*at] - '0')) > 100)
+        if ((v = v * 10 + (u32)(text[*at] - '0')) > SUPPLY_DEGREES_MAX)
             return 0;
     int separated = *at == n || text[*at] == ' ' || (text[*at] >= '\t' && text[*at] <= '\r');
     *value = v * SUPPLY_ONE;
-    return digits && v && separated;
+    return digits && separated;
 }
 
 /* The range a write may move in: the installer's supply-limits, two whole
- * degrees in a root-only file, or else all of Pro Setup's. Read again on the
- * UI thread, as it can narrow while a request waits. */
+ * degrees in a root-only file, or else the OpenTherm protocol range. Read
+ * again on the UI thread, as it can narrow while a request waits. */
 static int supply_range(u32 *low, u32 *high) {
     if (private_entry(RUN_DIR, 0040000) != 1)
         return 0;
     int limits = private_entry(SUPPLY_LIMITS, 0100000);
     if (limits == -1) {
-        *low = SUPPLY_ONE;
+        *low = 0;
         *high = SUPPLY_MAX;
         return 1;
     }
@@ -96,7 +97,7 @@ static int supply_range(u32 *low, u32 *high) {
     return at == n && *low < *high;
 }
 
-static int supply_whole(u32 v) { return v >= SUPPLY_ONE && v <= SUPPLY_MAX && v % SUPPLY_ONE == 0; }
+static int supply_whole(u32 v) { return v <= SUPPLY_MAX && v % SUPPLY_ONE == 0; }
 
 /* Whether this nlclient may act on `r` now, inside [low, high]. */
 static int supply_allowed(const struct supply_request *r, u32 low, u32 high) {
