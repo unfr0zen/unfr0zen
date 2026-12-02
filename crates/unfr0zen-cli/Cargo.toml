@@ -5,10 +5,13 @@ edition.workspace = true
 description = "unfr0zen: recover a Nest (diamond3) over USB, set up its root volume from the unit, confirm a root shell (terminal)"
 
 [dependencies]
+nest-sensors = { path = "../nestlocal/sensors" }
 unfr0zen-host = { path = "../unfr0zen-host" }
 clap = { version = "4", features = ["derive"] }
 log = "0.4"
 serde_json = "1.0.151"
+tempfile = "3"
+ubifs = "0.1.1"
 
 [target.'cfg(windows)'.dependencies]
 enable-ansi-support = "0.3"

@@ -3,6 +3,7 @@
 //! The terminal front end over unfr0zen-host, which the unfr0zen executable
 //! runs when it is given arguments on Linux and macOS.
 
+mod sensors;
 mod ui;
 
 use std::io::Write;
@@ -107,9 +108,12 @@ struct Args {
     /// install Doom (shareware episode), launched from the DOOM settings entry; hold the button 3 s to quit
     #[arg(long, help_heading = "Root filesystem options")]
     doom: bool,
-    /// regulate from temperatures sent over MQTT, Zigbee or Matter, using one sensor named after the thermostat's room; gen 1 and gen 2 need an nlclient whose RCS input setup finds (5.9.1-6, 5.9.4-5); gen 3 turns off its own Bluetooth, so real Nest Temperature Sensors stop working; needs --mqtt, --matter or --zigbee
+    /// regulate from temperatures sent over MQTT, Zigbee or Matter, using one sensor named after the thermostat's room; gen 1 and gen 2 need an nlclient whose RCS input setup finds (5.9.1-6, 5.9.4-5); paired Nest sensors work alongside it automatically on Thermostat E and with --ble-relay on gen 3; needs --mqtt, --matter or --zigbee
     #[arg(long, help_heading = "Root filesystem options")]
     external_temperature: bool,
+    /// gen 3: keep paired Nest Temperature Sensors working alongside the external thermometer
+    #[arg(long, requires = "external_temperature", help_heading = "Root filesystem options")]
+    ble_relay: bool,
     /// gen 1 and gen 2: show the settings screens in the 3rd generation's dark colours, and the boot logo on black; requires compatible stock palette code
     #[arg(long, help_heading = "Root filesystem options")]
     dark_theme: bool,
@@ -156,6 +160,8 @@ enum Command {
         /// default: nand-<date>-<time>.bin in the current directory
         out: Option<PathBuf>,
     },
+    /// Recover paired Nest Temperature Sensors from a gen 3 or Thermostat E backup into a new private JSON file
+    Sensors { image: PathBuf, out: PathBuf },
     /// Compare IMAGE, a NAND backup, with the NAND
     Verify { image: PathBuf },
     /// Write IMAGE, a backup verified against its .sha256, back to NAND (asks first)
@@ -206,6 +212,7 @@ impl Args {
             themes: self.themes,
             doom: self.doom,
             external_temperature: self.external_temperature,
+            ble_relay: self.ble_relay,
             dark_theme: self.dark_theme,
             ssh: self.ssh,
             ssh_public_key: self.ssh_public_key.clone(),
@@ -292,6 +299,9 @@ pub fn main() {
         }
         return;
     }
+    if let Some(Command::Sensors { image, out }) = &args.command {
+        finish(sensors::export(image, out).map_err(Into::into));
+    }
     let fail =
         |message: String| -> ! { Args::command().error(clap::error::ErrorKind::ValueValidation, message).exit() };
 
@@ -328,7 +338,7 @@ pub fn main() {
             Some(image) => unfr0zen_host::j49::run_image(&config, image, &mut progress),
             None => run(&config, &mut progress, &cancel),
         },
-        Some(Command::Nlclient { .. }) => unreachable!("handled before USB setup"),
+        Some(Command::Sensors { .. } | Command::Nlclient { .. }) => unreachable!("handled before USB setup"),
         Some(Command::Uboot) => boot::uboot(config.wait_usb, config.omap, &mut progress),
         Some(Command::Boot) => unfr0zen_host::flow::boot(config.wait_usb, config.omap, &mut progress),
         Some(Command::Backup { out }) => {
