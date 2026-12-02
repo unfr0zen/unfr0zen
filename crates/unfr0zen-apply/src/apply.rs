@@ -245,19 +245,25 @@ impl NlclientStopped {
     /// run out of memory beside it.
     fn stop() -> Result<NlclientStopped> {
         let stopped = NlclientStopped;
-        let status = Command::new("monit").args(["stop", "nlclient"]).status()?;
+        unmonitor_nlclient()?;
+        log::info!("Stopping nlclient with the firmware's shutdown handler");
+        let status = Command::new("/etc/init.d/nestlabs").arg("monit_stop").status()?;
         if !status.success() {
-            return Err(failure(format!("monit could not stop nlclient ({status})")));
+            return Err(failure(format!("nlclient's stop handler failed ({status})")));
         }
-        // monit stops it in the background: wait for it to be gone.
+        // The handler can finish while the kernel is still releasing nlclient.
         for _ in 0..60 {
-            if !Command::new("pidof").arg("nlclient").output()?.status.success() {
-                log::info!("nlclient stopped for the update");
-                return Ok(stopped);
+            let pid = Command::new("pidof").arg("nlclient").output()?;
+            match pid.status.code() {
+                Some(1) => {
+                    log::info!("nlclient stopped for the update");
+                    return Ok(stopped);
+                }
+                Some(0) => std::thread::sleep(std::time::Duration::from_millis(500)),
+                _ => return Err(failure(format!("could not check whether nlclient stopped ({})", pid.status))),
             }
-            std::thread::sleep(std::time::Duration::from_millis(500));
         }
-        Err(failure("nlclient still runs 30 s after monit stopped it"))
+        Err(failure("nlclient still runs 30 s after its shutdown handler finished"))
     }
 
     fn leave_stopped(self) {
@@ -265,9 +271,35 @@ impl NlclientStopped {
     }
 }
 
+/// Monit queues actions. Wait for it to release nlclient before running the
+/// firmware's stop handler, whose TERM grace period exceeds Monit's timeout.
+fn unmonitor_nlclient() -> Result<()> {
+    let status = Command::new("monit").args(["unmonitor", "nlclient"]).status()?;
+    if !status.success() {
+        return Err(failure(format!("monit could not unmonitor nlclient ({status})")));
+    }
+    for _ in 0..60 {
+        let summary = Command::new("monit").arg("summary").output()?;
+        if !summary.status.success() {
+            return Err(failure(format!("monit could not report its services ({})", summary.status)));
+        }
+        if nlclient_unmonitored(&String::from_utf8_lossy(&summary.stdout)) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    Err(failure("monit did not release nlclient within 30 s"))
+}
+
+fn nlclient_unmonitored(summary: &str) -> bool {
+    summary
+        .lines()
+        .any(|line| line.strip_prefix("Process 'nlclient'").is_some_and(|state| state.trim() == "Not monitored"))
+}
+
 impl Drop for NlclientStopped {
     fn drop(&mut self) {
-        // monit refuses an action while the stop is still its own business
+        // monit refuses an action while it is still processing the previous one
         // ("Other action already in progress"): asked again until it takes it.
         for _ in 0..60 {
             if Command::new("monit").args(["start", "nlclient"]).status().is_ok_and(|s| s.success()) {
@@ -449,4 +481,17 @@ fn run(
         script_data(&post_setup, bundle::POST_SETUP, out, &env)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nlclient_unmonitored;
+
+    #[test]
+    fn waits_for_monit_to_release_nlclient() {
+        assert!(!nlclient_unmonitored(
+            "Process 'nestlocal'   Not monitored\nProcess 'nlclient'    Running - unmonitor pending"
+        ));
+        assert!(nlclient_unmonitored("Process 'nestlocal'    Running\nProcess 'nlclient'    Not monitored\n"));
+    }
 }
