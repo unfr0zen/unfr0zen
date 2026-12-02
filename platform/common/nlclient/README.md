@@ -220,11 +220,16 @@ theme itself is drawn in nlclient's own GPU context by a preloaded library
 ## Gen 1 and gen 2 external temperature input
 
 Selecting external temperature on a gen 1 or gen 2 enables the native RCS input and
-the main menu's Active Sensor chooser. It accepts only the reviewed
-5.9.4-5 stock binary (SHA256
-`67596bb71d0225a3b54966e96cc19bc469c0e593ee72e37bfe96fc30a3741bb7`);
-other binaries fail before device writes. Unlike screen discovery, this
-optional patch uses hash-guarded fixed addresses and object offsets.
+the main menu's Active Sensor chooser. Like the settings screens, the patch
+finds every site, call and object field in the stock binary
+(`external_temperature::discover`): testaccess by its log strings, thread
+name and command table, the dormant RCS sample command by its usage text,
+the native post's association gate, the Active Sensor menu and the Settings
+carousel by `remotecomfortscreen`, the thermostat's RCS temperature by its
+backplate fallback log, the globals' screen and layer tables by their NSPR
+hash calls, the RCS views by their log strings, and nlLayer's fields from
+Legal Info's constructor. A binary missing any of them, or with more than
+one candidate, fails before device writes.
 
 nestlocal registers one cloud-associated virtual sensor, with the same
 persistent identity and room assignment used on gen 3. The TCP transport
@@ -373,7 +378,7 @@ crate, use the Rust example:
 
 ```sh
 cargo run -p unfr0zen-core --bin nlclient -- \
-  .work/firmware/nlclient-gen3-2025 build/custom-screen.o build/nlclient-screen
+  .work/firmware/nlclient-gen3-6.4-8 build/custom-screen.o build/nlclient-screen
 ```
 
 QEMU testing uses a matching isolated NAND. Physical QR scanning, Matter

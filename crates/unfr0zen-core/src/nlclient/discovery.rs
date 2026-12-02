@@ -639,7 +639,7 @@ fn high_level(words: &Words, start: usize, mode: u32) -> Option<u32> {
     None
 }
 
-fn legal_layer_factory(elf: &Elf) -> Result<u32> {
+pub(super) fn legal_layer_factory(elf: &Elf) -> Result<u32> {
     let mut layers = Vec::new();
     for s in &elf.sections {
         if s.kind == 1 && s.flags & 7 == 3 {
@@ -1763,7 +1763,7 @@ mod tests {
 
     #[test]
     fn a_build_without_the_brightness_managers_shape_is_still_set_up() {
-        let Some(data) = sample("nlclient-gen3-2019") else {
+        let Some(data) = sample("nlclient-gen3-5.9.4-5") else {
             eprintln!("No private nlclient sample");
             return;
         };
@@ -1796,14 +1796,14 @@ mod tests {
     #[test]
     fn discovers_the_opentherm_fields_of_each_build() {
         for (name, fields) in [
-            ("nlclient-gen3-2019", Some((0x1594, 0x15a8))),
+            ("nlclient-gen3-5.9.4-5", Some((0x1594, 0x15a8))),
             ("nlclient-gen3-6.0-6", Some((0x159c, 0x15b0))),
             ("nlclient-gen3-6.3-5", Some((0x1650, 0x1664))),
-            ("nlclient-gen3-2025", Some((0x1640, 0x1654))),
+            ("nlclient-gen3-6.4-8", Some((0x1640, 0x1654))),
             ("nlclient-gen3-6.5-14", Some((0x1778, 0x178c))),
             ("nlclient-genE-6.1-9", Some((0x15cc, 0x15e0))),
             ("nlclient-genE-6.5-14", Some((0x1778, 0x178c))),
-            ("nlclient-gen2-2019", None),
+            ("nlclient-gen2-5.9.4-5", None),
         ] {
             let Some(data) = sample(name) else {
                 eprintln!("No private sample {name}");

@@ -171,7 +171,7 @@ SECTIONS {{
 fn stock_sample() -> Option<Vec<u8>> {
     let p = std::env::var_os("NLCLIENT_STOCK")
         .map(PathBuf::from)
-        .unwrap_or_else(|| firmware_dir().join("nlclient-gen3-2025"));
+        .unwrap_or_else(|| firmware_dir().join("nlclient-gen3-6.4-8"));
     match std::fs::read(&p) {
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound

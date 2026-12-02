@@ -6,7 +6,7 @@ fn dark_palette_edits_compose_with_both_screen_patches() {
     let root = Path::new(env!("UNFR0ZEN_ROOT"));
     let firmware =
         std::env::var_os("NLCLIENT_FIRMWARE_DIR").map(PathBuf::from).unwrap_or_else(|| root.join(".work/firmware"));
-    let Ok(stock) = std::fs::read(firmware.join("nlclient-gen2-2019")) else {
+    let Ok(stock) = std::fs::read(firmware.join("nlclient-gen2-5.9.4-5")) else {
         assert!(std::env::var_os("NLCLIENT_REQUIRE_FIRMWARE").is_none(), "strict checks need the j49 sample");
         eprintln!("No private j49 sample; skipping dark theme check");
         return;

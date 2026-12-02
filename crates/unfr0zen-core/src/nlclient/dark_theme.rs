@@ -700,7 +700,7 @@ mod tests {
         let firmware = std::env::var_os("NLCLIENT_FIRMWARE_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::Path::new(env!("UNFR0ZEN_ROOT")).join(".work/firmware"));
-        let Ok(stock) = std::fs::read(firmware.join("nlclient-gen2-2019")) else {
+        let Ok(stock) = std::fs::read(firmware.join("nlclient-gen2-5.9.4-5")) else {
             assert!(std::env::var_os("NLCLIENT_REQUIRE_FIRMWARE").is_none(), "missing gen 2 firmware");
             return;
         };

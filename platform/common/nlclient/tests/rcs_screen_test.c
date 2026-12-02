@@ -23,6 +23,9 @@ static int word_at(void *object, int offset) {
     assert(object == &template_layer && (offset == 0x64 || offset == 0x68));
     return 320;
 }
+#define LAYOUT(name) layout_##name
+enum { layout_GLOBALS_HANDLER = 0xb0, layout_GLOBALS_SETTINGS = 0x98, layout_GLOBALS_REGISTRY = 0x9c };
+enum { layout_LAYER_EVENT_TARGET = 0x14, layout_LAYER_WIDTH = 0x64, layout_LAYER_HEIGHT = 0x68 };
 #define PTR(p, n)  pointer_at((p), (n))
 #define WORD(p, n) word_at((p), (n))
 #include "../src/rcs_screen.c"
