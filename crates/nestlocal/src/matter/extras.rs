@@ -1506,7 +1506,9 @@ mod tests {
 
     #[test]
     fn radiant_and_dhw_require_a_live_opentherm_heat_link() {
+        use super::super::water_heater::HotWater;
         use crate::nlclient::eventlog::Reader;
+        use rs_matter::dm::clusters::decl::thermostat::ClusterHandler as _;
         let unit = nest(
             fields! {
                 "heater_delivery" => "radiator", "radiant_control_enabled" => false,
@@ -1526,7 +1528,7 @@ mod tests {
             {"name":"DomesticHotWaterTankless","type":"integer"}, {"name":"DomesticHotWaterMinSetpoint","type":"decimal"},
             {"name":"DomesticHotWaterMaxSetpoint","type":"decimal"}]});
         watch.line(&format!("{at} %RemoteModulatingBoilerInfo {schema}"));
-        watch.line(&format!("{at} RemoteModulatingBoilerInfo true 1 1 43 61"));
+        watch.line(&format!("{at} RemoteModulatingBoilerInfo true 1 1 28 72"));
         watch.line(&format!(r#"{at} %RemoteModulatingBoilerDiag {{"fields":[{{"name":"Timestamp","type":"integer"}},{{"name":"SourceOn","type":"integer"}}]}}"#));
         watch.line(&format!("{at} RemoteModulatingBoilerDiag {} 1", now.timestamp()));
         watch.tick(now.timestamp());
@@ -1535,8 +1537,13 @@ mod tests {
         }
         let settings = FanSchedule { dataver: Dataver::new(0), nest: unit.clone() };
         let target = settings.setting(DHW_TARGET).unwrap();
-        assert_eq!((target.first_mode, target.choices.len()), (43, 19));
+        assert_eq!((target.first_mode, target.choices.len()), (28, 45));
         assert_eq!(settings.mode(DHW_TARGET).unwrap(), 50);
+        let heater = HotWater::new(Dataver::new(0), unit.clone());
+        assert_eq!(heater.abs_min_heat_setpoint_limit(ctx(8)).unwrap(), 2800);
+        assert_eq!(heater.abs_max_heat_setpoint_limit(ctx(8)).unwrap(), 7200);
+        assert_eq!(heater.min_heat_setpoint_limit(ctx(8)).unwrap(), 2800);
+        assert_eq!(heater.max_heat_setpoint_limit(ctx(8)).unwrap(), 7200);
         unit.apply("radiant_control_enabled", "ON").unwrap();
         unit.apply("true_radiant_max_duration", "4").unwrap();
         unit.apply("opentherm_hot_water_target", "51").unwrap();

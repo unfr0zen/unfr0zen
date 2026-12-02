@@ -453,7 +453,7 @@ fn opentherm_has_separate_state_and_discovery() {
     ]
     .map(|(name, ty)| json!({"name": name, "type": ty}));
     b.opentherm.line(&format!("{logged} %RemoteModulatingBoilerInfo {}", json!({"fields": fields})));
-    b.opentherm.line(&format!("{logged} RemoteModulatingBoilerInfo true 1 1 42 60"));
+    b.opentherm.line(&format!("{logged} RemoteModulatingBoilerInfo true 1 1 35 72"));
     b.opentherm.tick(now.timestamp());
     let dev = fields! {"has_hot_water_temperature" => true, "hot_water_temperature" => 50};
     b.store.merge("device.S", &dev, 0, 0, true);
@@ -466,11 +466,15 @@ fn opentherm_has_separate_state_and_discovery() {
         assert_eq!(config["current_temperature_topic"], "nestlocal/S/opentherm/state");
         assert_eq!(config["temperature_state_topic"], "nestlocal/S/state");
         assert_eq!(config["temperature_command_topic"], "nestlocal/S/set/opentherm_hot_water_target");
-        assert_eq!((config["min_temp"].as_i64(), config["max_temp"].as_i64()), (Some(42), Some(60)));
+        assert_eq!((config["min_temp"].as_i64(), config["max_temp"].as_i64()), (Some(35), Some(72)));
     }
     b.apply("mqtt", "opentherm_hot_water_target", "52.0").unwrap();
     assert_eq!(b.store.get("device.S").unwrap().value["hot_water_temperature"], 52);
-    for invalid in ["52.5", "61"] {
+    for target in [35, 72] {
+        b.apply("mqtt", "opentherm_hot_water_target", &target.to_string()).unwrap();
+        assert_eq!(b.store.get("device.S").unwrap().value["hot_water_temperature"], target);
+    }
+    for invalid in ["52.5", "34", "73"] {
         assert!(b.apply("mqtt", "opentherm_hot_water_target", invalid).is_err());
     }
 }

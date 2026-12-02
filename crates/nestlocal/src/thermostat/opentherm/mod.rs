@@ -398,8 +398,8 @@ impl Snapshot {
         {
             return None;
         }
-        let low = self.values.get("hot_water_min_setpoint")?.as_f64()?.ceil().max(40.0);
-        let high = self.values.get("hot_water_max_setpoint")?.as_f64()?.floor().min(65.0);
+        let low = self.values.get("hot_water_min_setpoint")?.as_f64()?.ceil();
+        let high = self.values.get("hot_water_max_setpoint")?.as_f64()?.floor();
         (low <= high).then_some((low as i32, high as i32))
     }
 }
@@ -550,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn hot_water_control_requires_live_combi_support_and_intersecting_limits() {
+    fn hot_water_control_requires_live_combi_support_and_valid_limits() {
         let dev = crate::fields! {"has_hot_water_temperature" => true, "hot_water_temperature" => 50};
         let mut s = Snapshot {
             live_supply: None,
@@ -559,14 +559,16 @@ mod tests {
             online: true,
             values: crate::fields! {
                 "tankless" => true, "hot_water_capable" => true, "opentherm_capable" => true,
-                "hot_water_min_setpoint" => 39, "hot_water_max_setpoint" => 61.8
+                "hot_water_min_setpoint" => 35.2, "hot_water_max_setpoint" => 72.8
             },
         };
-        assert_eq!(s.hot_water_limits(&dev), Some((40, 61)));
+        assert_eq!(s.hot_water_limits(&dev), Some((36, 72)));
         s.online = false;
         assert_eq!(s.hot_water_limits(&dev), None);
         s.online = true;
-        s.values.insert("hot_water_min_setpoint".into(), 68.into());
+        s.values.insert("hot_water_min_setpoint".into(), 73.into());
+        assert_eq!(s.hot_water_limits(&dev), None);
+        s.values.remove("hot_water_min_setpoint");
         assert_eq!(s.hot_water_limits(&dev), None);
     }
 

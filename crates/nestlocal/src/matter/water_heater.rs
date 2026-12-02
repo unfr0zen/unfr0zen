@@ -45,7 +45,7 @@ pub const DEV_TYPE_WATER_HEATER: DeviceType = DeviceType { dtype: 0x050F, drev: 
 
 /// The schedule's handle.
 const SCHEDULE: &[u8] = b"hotwater";
-/// The hot water setpoint's limits, as the Thermostat cluster advertises them.
+/// The hot water setpoint's limits when no live OpenTherm range is available.
 const MIN: i16 = 3000;
 const MAX: i16 = 7000;
 /// The setpoint shown on a unit that reports none.
@@ -309,12 +309,12 @@ impl thermostat::ClusterHandler for HotWater {
         Ok(reported.flatten().map_or(SETPOINT, |s| s.clamp(MIN, MAX)))
     }
 
-    fn abs_min_heat_setpoint_limit(&self, _ctx: impl ReadContext) -> Result<i16, Error> {
-        Ok(MIN)
+    fn abs_min_heat_setpoint_limit(&self, ctx: impl ReadContext) -> Result<i16, Error> {
+        self.min_heat_setpoint_limit(ctx)
     }
 
-    fn abs_max_heat_setpoint_limit(&self, _ctx: impl ReadContext) -> Result<i16, Error> {
-        Ok(MAX)
+    fn abs_max_heat_setpoint_limit(&self, ctx: impl ReadContext) -> Result<i16, Error> {
+        self.max_heat_setpoint_limit(ctx)
     }
 
     fn min_heat_setpoint_limit(&self, _ctx: impl ReadContext) -> Result<i16, Error> {
