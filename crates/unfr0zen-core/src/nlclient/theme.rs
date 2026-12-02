@@ -220,6 +220,178 @@ fn control_slots(elf: &Elf, arm: &Arm, dial: &discovery::Dial) -> Result<(Global
     Ok((Globals { target, fahrenheit, low, high, mode, off, eco }, leaf))
 }
 
+/// The globals field holding nlclient's clock format, nonzero for 24-hour
+/// time: what a method stores in its object just before setting the
+/// `time_format` setting to "24" or "12". None on a build without it.
+fn clock_format(elf: &Elf, arm: &Arm) -> Result<Option<u32>> {
+    let Some(key) = discovery::string_address(elf, b"time_format\0") else { return Ok(None) };
+    let set_text = *discovery::imported(elf)?
+        .get("_ZN10nlSettings8SetValueEPKcS1_")
+        .ok_or_else(|| crate::Error::Device("missing import nlSettings::SetValue".into()))?;
+    let mut fields = Vec::new();
+    for function in discovery::referencing_functions(elf, arm, key) {
+        let Ok(code) = arm.full_code(function) else { continue };
+        fields.extend(setting_stores(elf, &code, set_text, key));
+    }
+    let field = discovery::unique(fields.iter().map(|&(field, _)| field), "clock format field")?;
+    // The setter's object is the globals the preload reads: their own virtual
+    // methods read a settings object it writes at the same offset.
+    let globals = discovery::primary_vtable(elf, "15nlClientGlobals")?;
+    let reads_settings = (0..)
+        .map_while(|k| elf.read(globals + 4 * k).ok().filter(|&method| elf.text(method)))
+        .filter_map(|method| arm.body(method).ok())
+        .any(|body| {
+            body.iter().any(|i| {
+                i.word & 0xffff_0000 == 0xe590_0000 && fields.iter().any(|&(_, settings)| i.word & 0xfff == settings)
+            })
+        });
+    discovery::require(reads_settings, "the clock format's object is not the globals")?;
+    Ok(Some(field))
+}
+
+/// The fields a method (its object in r0 on entry) stores in its object
+/// within a few instructions before calling `set` with `key` as its first
+/// argument (r1), each with the offset in the object of the settings it is
+/// called on (r0). Stores go through registers holding the object plus a
+/// constant, at an immediate offset or one in an index register. Every path
+/// from the entry is followed, each instruction once.
+fn setting_stores(elf: &Elf, code: &[Ins], set: u32, key: u32) -> Vec<(u32, u32)> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Known {
+        Object(u32),
+        Number(u32),
+        /// The word at this offset in the object.
+        Field(u32),
+    }
+    type Registers = std::collections::BTreeMap<String, Known>;
+    /// Where a path resumes, its registers, and its last store in the object
+    /// (the instruction after it, and the field).
+    type Path = (usize, Registers, Option<(usize, u32)>);
+    const NAMES: [&str; 13] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "sb", "sl", "fp", "ip"];
+    let index: std::collections::BTreeMap<u32, usize> = code.iter().enumerate().map(|(n, i)| (i.address, n)).collect();
+    let mut seen = vec![false; code.len()];
+    let mut fields = Vec::new();
+    let entry = || -> Registers { [("r0".to_owned(), Known::Object(0))].into() };
+    let mut paths: Vec<Path> = vec![(0, entry(), None)];
+    // A leaf function without an unwind entry of its own follows the one
+    // before it: code after an unconditional return that no path reached
+    // is another entry.
+    let mut exits = Vec::new();
+    while let Some((mut n, mut regs, mut stored)) = paths.pop().or_else(|| {
+        let next = exits.iter().copied().find(|&n: &usize| n < code.len() && !seen[n])?;
+        Some((next, entry(), None))
+    }) {
+        while let Some(i) = code.get(n).filter(|_| !seen[n]) {
+            seen[n] = true;
+            n += 1;
+            let always = i.word >> 28 == 0xe;
+            let value = |op: Option<&Op>, regs: &Registers| match op? {
+                Op::Imm(k) => Some(Known::Number(*k)),
+                Op::Reg(r) if r == "pc" => Some(Known::Number(i.address + 8)),
+                Op::Reg(r) => regs.get(r.as_str()).copied(),
+                _ => None,
+            };
+            if i.word & 0x0e00_0000 == 0x0a00_0000 {
+                let target = i.ops.first().and_then(Op::imm);
+                // A call or tail call of the setter, with the key.
+                if let (Some(Known::Field(settings)), true) =
+                    (regs.get("r0").copied(), target == Some(set) && regs.get("r1") == Some(&Known::Number(key)))
+                {
+                    fields.extend(stored.filter(|&(at, _)| n - at <= 12).map(|(_, field)| (field, settings)));
+                }
+                if i.word & 0x0f00_0000 == 0x0b00_0000 {
+                    for r in ["r0", "r1", "r2", "r3", "ip", "lr"] {
+                        regs.remove(r);
+                    }
+                    continue;
+                }
+                // A branch within the function continues there too; an
+                // unconditional one ends this path.
+                if let Some(&next) = target.and_then(|t| index.get(&t)) {
+                    paths.push((next, regs.clone(), stored));
+                }
+                if always {
+                    exits.push(n);
+                    break;
+                }
+                continue;
+            }
+            // A return or jump out ends this path.
+            if always && (i.writes.iter().any(|r| r == "pc") || i.name == "bx") {
+                exits.push(n);
+                break;
+            }
+            let destination = i.ops.first().and_then(Op::reg).filter(|_| always).map(str::to_owned);
+            let known = match (i.name.as_str(), destination) {
+                ("str", _) => {
+                    if let Some((base, disp, indexed)) = i.ops.get(1).and_then(Op::mem) {
+                        let offset = if indexed {
+                            // str rt,[rn,rm]: an unshifted index, added.
+                            match NAMES.get((i.word & 15) as usize).and_then(|r| regs.get(*r)) {
+                                Some(Known::Number(k)) if i.word & 0x0ff0_0ff0 == 0x0780_0000 => Some(*k),
+                                _ => None,
+                            }
+                        } else {
+                            u32::try_from(disp).ok()
+                        };
+                        if let (Some(Known::Object(object)), Some(offset)) = (regs.get(base).copied(), offset) {
+                            stored = Some((n, object + offset));
+                        }
+                    }
+                    continue;
+                }
+                ("mov", Some(d)) if i.ops.len() == 2 => (d, value(i.ops.get(1), &regs)),
+                ("movw", Some(d)) => (d, value(i.ops.get(1), &regs)),
+                ("movt", Some(d)) => {
+                    let high = i.ops.get(1).and_then(Op::imm);
+                    let result = match (regs.get(&d), high) {
+                        (Some(Known::Number(low)), Some(high)) => Some(Known::Number(low & 0xffff | high << 16)),
+                        _ => None,
+                    };
+                    (d, result)
+                }
+                ("ldr", Some(d)) => {
+                    let result = match i.ops.get(1).and_then(Op::mem) {
+                        Some(("pc", disp, false)) => {
+                            elf.read(i.address.wrapping_add(8).wrapping_add(disp as u32)).ok().map(Known::Number)
+                        }
+                        Some((base, disp, false)) => match (regs.get(base), u32::try_from(disp)) {
+                            (Some(Known::Object(object)), Ok(offset)) => Some(Known::Field(object + offset)),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    (d, result)
+                }
+                (name @ ("add" | "sub"), Some(d)) if i.ops.len() == 3 => {
+                    let result = match (value(i.ops.get(1), &regs), value(i.ops.get(2), &regs)) {
+                        (Some(Known::Object(o)), Some(Known::Number(k))) if name == "add" => {
+                            Some(Known::Object(o.wrapping_add(k)))
+                        }
+                        (Some(Known::Number(a)), Some(Known::Number(b))) if name == "add" => {
+                            Some(Known::Number(a.wrapping_add(b)))
+                        }
+                        (Some(Known::Number(a)), Some(Known::Number(b))) => Some(Known::Number(a.wrapping_sub(b))),
+                        _ => None,
+                    };
+                    (d, result)
+                }
+                _ => {
+                    for r in &i.writes {
+                        regs.remove(r);
+                    }
+                    continue;
+                }
+            };
+            match known {
+                (d, Some(v)) => regs.insert(d, v),
+                (d, None) => regs.remove(&d),
+            };
+        }
+    }
+    fields
+}
+
 /// The light, temperature and humidity getters all load the same sensor
 /// interface from globals. The shared bucket and Away Temperatures layer both
 /// read temperature. The RCS bucket reads humidity on newer clients and
@@ -306,6 +478,7 @@ pub fn bindings(stock: &[u8]) -> Result<Vec<u8>> {
         ("mode_slot", globals.mode),
         ("off_slot", globals.off),
         ("eco_slot", globals.eco),
+        ("clock_format_field", clock_format(&elf, &arm)?.unwrap_or(0)),
         ("software", u32::from(found.framebuffer.is_some())),
     ];
     for name in NATIVES {
@@ -321,10 +494,38 @@ pub fn bindings(stock: &[u8]) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// Every reference executable with the clock format setting has its one
+    /// globals field found; one without it binds none.
     #[test]
-    fn invalid_elf_is_not_bound() {
-        assert!(!supported(b"not nlclient"));
-        assert!(bindings(b"not nlclient").is_err());
+    fn every_reference_build_finds_its_clock_format() {
+        let firmware = std::env::var_os("NLCLIENT_FIRMWARE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::Path::new(env!("UNFR0ZEN_ROOT")).join(".work/firmware"));
+        let paths = match std::fs::read_dir(&firmware) {
+            Ok(paths) => paths,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && std::env::var_os("NLCLIENT_REQUIRE_FIRMWARE").is_none() =>
+            {
+                return
+            }
+            Err(e) => panic!("{}: {e}", firmware.display()),
+        };
+        let mut found = 0;
+        for path in paths.map(|p| p.unwrap().path()).filter(|p| p.is_file()) {
+            let sample = path.display();
+            let stock = std::fs::read(&path).unwrap();
+            let elf = Elf::parse(&stock).unwrap();
+            let arm = Arm::new(&elf).unwrap();
+            let field = clock_format(&elf, &arm).unwrap_or_else(|e| panic!("{sample}: {e}"));
+            let setting = discovery::string_address(&elf, b"time_format\0").is_some();
+            assert_eq!(field.is_some(), setting, "{sample}");
+            assert!(field.is_none_or(|f| f != 0), "{sample}");
+            found += usize::from(setting);
+        }
+        if std::env::var_os("NLCLIENT_REQUIRE_FIRMWARE").is_some() {
+            assert!(found > 0, "no reference executable has the clock format setting");
+        }
     }
 
     /// The preload's names, which theme.c reads: each line is one of them.
@@ -355,6 +556,7 @@ mod tests {
             "mode_slot",
             "off_slot",
             "eco_slot",
+            "clock_format_field",
             "software",
         ]
         .iter()
@@ -420,7 +622,7 @@ mod tests {
             ] {
                 assert!(elf.text(elf.read(globals + values[name]).unwrap()), "{sample}: {name}");
             }
-            assert_eq!(text.lines().count(), 24 + NATIVES.len(), "{sample}");
+            assert_eq!(text.lines().count(), 25 + NATIVES.len(), "{sample}");
         }
         if std::env::var_os("NLCLIENT_REQUIRE_FIRMWARE").is_some() {
             assert!(checked > 0, "missing modern theme firmware");

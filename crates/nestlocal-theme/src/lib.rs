@@ -138,6 +138,7 @@ pub struct NativeState {
     hvac: u32,
     leaf: u32,
     range: u32,
+    twelve_hour: u32,
 }
 impl NativeState {
     fn apply(&self, ui: &mut Ui) -> f32 {
@@ -166,6 +167,7 @@ impl NativeState {
             t.humidity = Some(self.humidity);
         }
         t.leaf_on = self.leaf != 0;
+        ui.clock.twelve_hour = self.twelve_hour != 0;
         t.eco = self.mode == 4;
         // The heat-cool end being edited (1, 2) or picked (3, 4) on the dial.
         (t.range, t.range_editing) = match (self.mode, self.range) {
@@ -813,8 +815,11 @@ mod tests {
             hvac: 1,
             leaf: 1,
             range: 5,
+            twelve_hour: 1,
         };
+        assert!(!ui.clock.twelve_hour);
         assert_eq!(state.apply(&mut ui), 21.5);
+        assert!(ui.clock.twelve_hour, "the unit's own clock format");
         assert_eq!(ui.thermostat.unit, "C");
         assert_eq!(ui.thermostat.current, 19.25);
         assert_eq!(ui.thermostat.mode, "heat-cool");
