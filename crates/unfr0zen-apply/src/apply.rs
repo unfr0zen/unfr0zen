@@ -385,6 +385,7 @@ fn run(
         settings.version = bundle.manifest.version.clone();
     }
     let themes = settings.theme;
+    let external_temperature = settings.external_temperature && matches!(target, Device::J49 | Device::Diamond);
     let pki = settings.pki()?;
     let env = [
         ("UNFR0ZEN_ROOT", root.display().to_string()),
@@ -398,9 +399,15 @@ fn run(
     let screen_legacy = bundle.take(bundle::SCREEN_LEGACY);
     let manifest = RefCell::new(serde_json::Value::Null);
     let build_screen = |source: &[u8], sections: &[nlclient::menu::Section]| -> Result<Vec<u8>> {
-        log::info!("Discovering nlclient ABI and linking unfr0zen's settings screens");
         let stock = out.join("nlclient.stock");
-        match link_screen(source, &screen, screen_legacy.as_deref(), sections) {
+        let build = || {
+            if external_temperature {
+                nlclient::external_temperature::check_stock(source)?;
+            }
+            log::info!("Discovering nlclient ABI and linking unfr0zen's settings screens");
+            link_screen(source, &screen, screen_legacy.as_deref(), sections)
+        };
+        match build() {
             Ok(built) => {
                 if themes && !nlclient::theme::supported(source) {
                     fs::write(&stock, source)?;
@@ -410,7 +417,8 @@ fn run(
                 Ok(built.journal)
             }
             Err(error) => {
-                fs::write(&stock, source)?;
+                fs::write(&stock, source)
+                    .map_err(|e| failure(format!("{error}; could not save {}: {e}", stock.display())))?;
                 Err(error)
             }
         }

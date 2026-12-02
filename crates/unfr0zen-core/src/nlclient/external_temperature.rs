@@ -195,10 +195,19 @@ fn screen_bindings(elf: &Elf) -> Result<std::collections::BTreeMap<String, u32>>
 /// the fixed native addresses and client layout; unknown builds fail closed.
 /// The caller includes these edits in the same reversible screen journal.
 pub fn patch(stock: &[u8], output: &mut Vec<u8>, screen_object: &[u8]) -> Result<()> {
-    if sha256_hex(stock) != STOCK_SHA {
-        return device("the external temperature requires the reviewed nlclient 5.9.4-5 binary");
-    }
+    check_stock(stock)?;
     extend(stock, output, screen_object)
+}
+
+/// Checks the stock executable before allocating a linked screen or applying fixed-address edits.
+pub fn check_stock(stock: &[u8]) -> Result<()> {
+    let actual = sha256_hex(stock);
+    if actual != STOCK_SHA {
+        return device(format!(
+            "the external temperature requires the reviewed nlclient 5.9.4-5 binary (SHA-256 {STOCK_SHA}), found SHA-256 {actual}"
+        ));
+    }
+    Ok(())
 }
 
 fn extend(stock: &[u8], output: &mut Vec<u8>, screen_object: &[u8]) -> Result<()> {
@@ -348,7 +357,9 @@ mod tests {
     #[test]
     fn unknown_firmware_is_rejected_without_changing_output() {
         let mut output = b"linked screen".to_vec();
-        assert!(patch(b"unknown firmware", &mut output, b"").is_err());
+        let error = patch(b"unknown firmware", &mut output, b"").unwrap_err().to_string();
+        assert!(error.contains(&sha256_hex(b"unknown firmware")), "{error}");
+        assert!(error.contains(STOCK_SHA), "{error}");
         assert_eq!(output, b"linked screen");
     }
 
