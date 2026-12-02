@@ -59,7 +59,7 @@ fn dispatch(args: &[String]) -> Result<()> {
         [bundle, options, root, out] => {
             let generation = args.iter().find_map(|a| a.strip_prefix("--device="));
             let paths = (Path::new(bundle), Path::new(options), Path::new(root), Path::new(out));
-            run(paths, dry_run, live, remove_bundle, generation, false)
+            run(paths, dry_run, live, remove_bundle, generation)
         }
         _ => {
             eprintln!(
@@ -245,19 +245,25 @@ impl NlclientStopped {
     /// run out of memory beside it.
     fn stop() -> Result<NlclientStopped> {
         let stopped = NlclientStopped;
-        let status = Command::new("monit").args(["stop", "nlclient"]).status()?;
+        unmonitor_nlclient()?;
+        log::info!("Stopping nlclient with the firmware's shutdown handler");
+        let status = Command::new("/etc/init.d/nestlabs").arg("monit_stop").status()?;
         if !status.success() {
-            return Err(failure(format!("monit could not stop nlclient ({status})")));
+            return Err(failure(format!("nlclient's stop handler failed ({status})")));
         }
-        // monit stops it in the background: wait for it to be gone.
+        // The handler can finish while the kernel is still releasing nlclient.
         for _ in 0..60 {
-            if !Command::new("pidof").arg("nlclient").output()?.status.success() {
-                log::info!("nlclient stopped for the update");
-                return Ok(stopped);
+            let pid = Command::new("pidof").arg("nlclient").output()?;
+            match pid.status.code() {
+                Some(1) => {
+                    log::info!("nlclient stopped for the update");
+                    return Ok(stopped);
+                }
+                Some(0) => std::thread::sleep(std::time::Duration::from_millis(500)),
+                _ => return Err(failure(format!("could not check whether nlclient stopped ({})", pid.status))),
             }
-            std::thread::sleep(std::time::Duration::from_millis(500));
         }
-        Err(failure("nlclient still runs 30 s after monit stopped it"))
+        Err(failure("nlclient still runs 30 s after its shutdown handler finished"))
     }
 
     fn leave_stopped(self) {
@@ -265,9 +271,35 @@ impl NlclientStopped {
     }
 }
 
+/// Monit queues actions. Wait for it to release nlclient before running the
+/// firmware's stop handler, whose TERM grace period exceeds Monit's timeout.
+fn unmonitor_nlclient() -> Result<()> {
+    let status = Command::new("monit").args(["unmonitor", "nlclient"]).status()?;
+    if !status.success() {
+        return Err(failure(format!("monit could not unmonitor nlclient ({status})")));
+    }
+    for _ in 0..60 {
+        let summary = Command::new("monit").arg("summary").output()?;
+        if !summary.status.success() {
+            return Err(failure(format!("monit could not report its services ({})", summary.status)));
+        }
+        if nlclient_unmonitored(&String::from_utf8_lossy(&summary.stdout)) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    Err(failure("monit did not release nlclient within 30 s"))
+}
+
+fn nlclient_unmonitored(summary: &str) -> bool {
+    summary
+        .lines()
+        .any(|line| line.strip_prefix("Process 'nlclient'").is_some_and(|state| state.trim() == "Not monitored"))
+}
+
 impl Drop for NlclientStopped {
     fn drop(&mut self) {
-        // monit refuses an action while the stop is still its own business
+        // monit refuses an action while it is still processing the previous one
         // ("Other action already in progress"): asked again until it takes it.
         for _ in 0..60 {
             if Command::new("monit").args(["start", "nlclient"]).status().is_ok_and(|s| s.success()) {
@@ -315,43 +347,28 @@ fn run_from_memory<T>(_: Vec<u8>, _: impl FnOnce(&str) -> std::io::Result<T>) ->
     Err(failure("updates install on the unit"))
 }
 
-/// `generation`: the gen 1 or gen 2 the host read the unit's environment
-/// as, which share one bundle (named for the j49). `remove_bundle`: the
-/// bundle file goes once read, as an initramfs holds it in RAM. `hollow`:
-/// the files the setup only copies are read empty, for a dry run that only
-/// works out nlclient's patch.
+/// The 64 MB units prepare nlclient before loading the installation payload.
 fn run(
-    paths @ (bundle_path, options, root, out): (&Path, &Path, &Path, &Path),
+    (bundle_path, options, root, out): (&Path, &Path, &Path, &Path),
     dry_run: bool,
     live: bool,
     remove_bundle: bool,
     generation: Option<&str>,
-    hollow: bool,
 ) -> Result<()> {
-    // A 64 MB unit updating itself cannot hold the files the setup copies
-    // beside the work on nlclient: a dry run without them does that work
-    // first, and this run takes it (setup::remember_screens). An initramfs
-    // has the unit's memory to itself, and its bundle only once.
-    if !hollow
-        && !remove_bundle
+    fs::create_dir_all(out)?;
+    let mut settings = read_settings(options)?;
+    let split = !remove_bundle
         && matches!(
             device(&Bundle::read_manifest(fs::File::open(bundle_path)?)?.device)?,
             Device::J49 | Device::Diamond
-        )
-    {
-        log::info!("Working out nlclient's patch before reading the files the setup copies");
-        setup::remember_screens();
-        run(paths, true, live, false, generation, true)?;
-    }
-    fs::create_dir_all(out)?;
-    let mut settings = read_settings(options)?;
-    // The overlays this run leaves out are only checked: a 64 MB unit cannot
-    // hold them beside the rest.
-    let mut bundle = Bundle::read_hollow(
-        fs::File::open(bundle_path)?,
-        |name| settings.wants(name),
-        |name| hollow && Bundle::copied(name),
-    )?;
+        );
+    let mut bundle = Bundle::read_some(fs::File::open(bundle_path)?, |name| {
+        if split {
+            matches!(name, bundle::SCREEN | bundle::SCREEN_LEGACY | bundle::RCS_SCREEN | bundle::PRE_SETUP)
+        } else {
+            settings.wants(name)
+        }
+    })?;
     if remove_bundle {
         fs::remove_file(bundle_path)?;
     }
@@ -367,8 +384,7 @@ fn run(
         // The unit's settings are the last run's: this run installs this bundle.
         settings.version = bundle.manifest.version.clone();
     }
-    let options = settings.take_options(&mut bundle)?;
-    let themes = options.theme.is_some();
+    let themes = settings.theme;
     let pki = settings.pki()?;
     let env = [
         ("UNFR0ZEN_ROOT", root.display().to_string()),
@@ -378,19 +394,8 @@ fn run(
     ];
     script(&bundle, bundle::PRE_SETUP, out, &env)?;
 
-    // Setup decides whether nestlocal is written: a run with no integration
-    // still rewrites an installed one. Moved out of the bundle, it costs no
-    // more memory than a run with an integration.
-    let nestlocal_binary = bundle
-        .files
-        .remove(bundle::NESTLOCAL)
-        .map(|(_, data)| data)
-        .ok_or_else(|| failure(format!("bundle: no {}", bundle::NESTLOCAL)))?;
     let screen = bundle.take(bundle::SCREEN).ok_or_else(|| failure(format!("bundle: no {}", bundle::SCREEN)))?;
     let screen_legacy = bundle.take(bundle::SCREEN_LEGACY);
-    // The rest is in options now: the 64 MB OMAP units cannot hold a second copy.
-    let post_setup = bundle.file(bundle::POST_SETUP)?.to_vec();
-    drop(bundle);
     let manifest = RefCell::new(serde_json::Value::Null);
     let build_screen = |source: &[u8], sections: &[nlclient::menu::Section]| -> Result<Vec<u8>> {
         log::info!("Discovering nlclient ABI and linking unfr0zen's settings screens");
@@ -410,13 +415,49 @@ fn run(
             }
         }
     };
+    let mut volume = if live { LocalVolume::live(root) } else { LocalVolume::new(root) };
+    let prepared = if split {
+        log::info!("Preparing nlclient before loading installation files");
+        let temperature = bundle.take(bundle::RCS_SCREEN).unwrap_or_default();
+        let prepared = setup::prepare_screen(&mut volume, target, &settings, &temperature, &build_screen)?;
+        let install = Bundle::read_some(fs::File::open(bundle_path)?, |name| settings.wants(name))?;
+        if install.manifest != bundle.manifest {
+            return Err(failure("the bundle changed during screen preparation"));
+        }
+        bundle = install;
+        Some(prepared)
+    } else {
+        None
+    };
+    let options = settings.take_options(&mut bundle)?;
+    // Setup decides whether nestlocal is written: a run with no integration
+    // still rewrites an installed one. Moved out of the bundle, it costs no
+    // more memory than a run with an integration.
+    let nestlocal_binary = bundle
+        .files
+        .remove(bundle::NESTLOCAL)
+        .map(|(_, data)| data)
+        .ok_or_else(|| failure(format!("bundle: no {}", bundle::NESTLOCAL)))?;
+    let post_setup = bundle.file(bundle::POST_SETUP)?.to_vec();
+    drop(bundle);
     let mut new_pki = || match &pki {
         Some(pki) => Ok(pki.clone()),
         None => nestlocal::generate_pki(),
     };
-    let mut volume = if live { LocalVolume::live(root) } else { LocalVolume::new(root) };
-    let changes =
-        setup::set_up_owned(&mut volume, target, options, nestlocal_binary, &mut new_pki, dry_run, &build_screen)?;
+    let changes = setup::set_up_with_screen(
+        &mut volume,
+        target,
+        options,
+        nestlocal_binary,
+        &mut new_pki,
+        dry_run,
+        |volume, options| match prepared {
+            Some(screen) => Ok(screen),
+            None => {
+                setup::prepare_screen(volume, target, &settings, &options.external_temperature_screen, &build_screen)
+            }
+        },
+    )?;
     let result = json!({
         "changes": changes.iter().map(|c| json!({"name": c.name, "action": c.action, "old": c.old, "new": c.new}))
             .collect::<Vec<_>>(),
@@ -440,4 +481,17 @@ fn run(
         script_data(&post_setup, bundle::POST_SETUP, out, &env)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nlclient_unmonitored;
+
+    #[test]
+    fn waits_for_monit_to_release_nlclient() {
+        assert!(!nlclient_unmonitored(
+            "Process 'nestlocal'   Not monitored\nProcess 'nlclient'    Running - unmonitor pending"
+        ));
+        assert!(nlclient_unmonitored("Process 'nestlocal'    Running\nProcess 'nlclient'    Not monitored\n"));
+    }
 }
