@@ -3522,6 +3522,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nest-sensors"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "roxmltree",
+ "serde",
+ "uuid",
+]
+
+[[package]]
 name = "nestlocal"
 version = "0.1.0"
 dependencies = [
@@ -3548,6 +3559,7 @@ dependencies = [
  "libc",
  "log",
  "md-5",
+ "nest-sensors",
  "png 0.17.16",
  "rand 0.10.3",
  "rs-matter",
@@ -3558,6 +3570,7 @@ dependencies = [
  "sha1 0.10.7",
  "sha2 0.10.9",
  "socket2",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "webpki-roots",
@@ -4934,6 +4947,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "roxmltree"
+version = "0.21.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "rs-matter"
 version = "0.4.1"
 source = "git+https://github.com/project-chip/rs-matter?rev=5bb06ae#5bb06ae79addd57f677d743a54b88481e3576886"
@@ -5822,7 +5844,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.5",
  "windows-sys 0.61.2",

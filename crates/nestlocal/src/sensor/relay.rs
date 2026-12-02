@@ -1,0 +1,486 @@
+//! Relay the DA14580 ROM upload, then multiplex complete GTL messages on the PTY.
+use super::chip::{self, Scan, ACK, SOH, TO_CHIP};
+
+const NAK: u8 = 0x15;
+
+fn gtl_frame(input: &mut Vec<u8>) -> Option<Vec<u8>> {
+    chip::take_frame(input, &[0x05], 0..=usize::from(u16::MAX))
+}
+
+enum Phase {
+    Header,
+    Upload { left: usize, xor: u8 },
+    Checksum(u8),
+    Running,
+}
+struct Relay {
+    phase: Phase,
+    host: Vec<u8>,
+    radio: Vec<u8>,
+    scan: Scan,
+    header_acked: bool,
+}
+
+impl Relay {
+    fn new() -> Self {
+        Self { phase: Phase::Header, host: Vec::new(), radio: Vec::new(), scan: Scan::default(), header_acked: false }
+    }
+
+    fn host_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.host.extend_from_slice(bytes);
+        let mut send = Vec::new();
+        loop {
+            match &mut self.phase {
+                Phase::Header => {
+                    let start = self.host.iter().position(|&b| b == SOH).unwrap_or(self.host.len());
+                    self.host.drain(..start);
+                    if self.host.len() < 3 {
+                        break;
+                    }
+                    let length = u16::from_le_bytes([self.host[1], self.host[2]]);
+                    send.extend(self.host.drain(..3));
+                    // Nest's bootloader version query uses a reserved length.
+                    if length != 0xff7f {
+                        self.phase = Phase::Upload { left: usize::from(length), xor: 0 };
+                    }
+                }
+                Phase::Upload { left, xor } => {
+                    let count = (*left).min(self.host.len());
+                    for b in self.host.drain(..count) {
+                        *xor ^= b;
+                        send.push(b);
+                    }
+                    *left -= count;
+                    if *left > 0 {
+                        break;
+                    }
+                    self.phase = Phase::Checksum(*xor);
+                }
+                Phase::Checksum(_) => {
+                    // The loader waits for the XOR before sending its final ACK.
+                    self.host.clear();
+                    break;
+                }
+                Phase::Running => {
+                    let Some(frame) = gtl_frame(&mut self.host) else { break };
+                    if frame.starts_with(&TO_CHIP) && frame.len() >= 11 {
+                        self.scan.observe(u16::from_le_bytes([frame[9], frame[10]]), &frame[11..]);
+                    }
+                    send.extend(frame);
+                }
+            }
+        }
+        send
+    }
+
+    /// The checksum follows the ROM's header ACK, even if both arrive in one read.
+    fn radio_bytes(&mut self, bytes: &[u8]) -> (Vec<u8>, Option<u8>) {
+        let mut reply = None;
+        let mut send = Vec::new();
+        for &byte in bytes {
+            match self.phase {
+                Phase::Header => send.push(byte),
+                Phase::Upload { .. } | Phase::Checksum(_) if !self.header_acked => {
+                    if byte == NAK {
+                        // Boot ROM NAK: the loader can retry the header.
+                        self.phase = Phase::Header;
+                        self.host.clear();
+                    }
+                    self.header_acked = byte == ACK;
+                    send.push(byte);
+                }
+                Phase::Checksum(want) => {
+                    send.push(byte);
+                    if byte == want {
+                        self.phase = Phase::Running;
+                        reply = Some(ACK);
+                    } else {
+                        self.phase = Phase::Header;
+                        self.header_acked = false;
+                        reply = Some(NAK);
+                    }
+                }
+                Phase::Running => self.radio.push(byte),
+                Phase::Upload { .. } => send.push(byte),
+            }
+        }
+        while let Some(frame) = gtl_frame(&mut self.radio) {
+            send.extend(frame);
+        }
+        (send, reply)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) mod uart {
+    use super::chip::STX;
+    use super::*;
+    use crate::device::Da14580;
+    use crate::sensor::Sensor;
+    use std::collections::VecDeque;
+    use std::fs::{self, File};
+    use std::io::{self, Read, Write};
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn line(uart: &File, firmware: bool) -> io::Result<()> {
+        let fd = uart.as_raw_fd();
+        // SAFETY: tcgetattr initializes termios for the open UART.
+        unsafe {
+            let mut options = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut options) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            libc::cfmakeraw(&mut options);
+            options.c_cflag |= libc::CLOCAL | libc::CREAD;
+            options.c_cflag &= !libc::CRTSCTS;
+            if firmware {
+                options.c_cflag |= libc::CRTSCTS;
+            }
+            let speed = if firmware { libc::B115200 } else { libc::B57600 };
+            libc::cfsetispeed(&mut options, speed);
+            libc::cfsetospeed(&mut options, speed);
+            if libc::tcsetattr(fd, libc::TCSADRAIN, &options) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    fn write(mut file: &File, mut data: &[u8]) -> io::Result<()> {
+        let until = Instant::now() + Duration::from_secs(2);
+        while !data.is_empty() {
+            match file.write(data) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => data = &data[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                    let mut poll = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                    // SAFETY: poll points to a live descriptor.
+                    unsafe {
+                        libc::poll(&mut poll, 1, 25);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_chip(radio: &File, reset: &Path) -> io::Result<Relay> {
+        fs::write(reset, b"1\n")?;
+        std::thread::sleep(Duration::from_millis(1));
+        // SAFETY: radio owns the UART's descriptor.
+        unsafe {
+            libc::tcflush(radio.as_raw_fd(), libc::TCIOFLUSH);
+        }
+        line(radio, false)?;
+        fs::write(reset, b"0\n")?;
+        unsafe {
+            libc::ioctl(radio.as_raw_fd(), libc::TIOCSBRK);
+        }
+        // Hold TX low while the boot ROM samples its UART pads.
+        std::thread::sleep(Duration::from_millis(250));
+        unsafe {
+            libc::ioctl(radio.as_raw_fd(), libc::TIOCCBRK);
+        }
+        Ok(Relay::new())
+    }
+
+    fn session(
+        node: &Path,
+        reset: &Path,
+        mut host: &File,
+        mut events: &File,
+        value: &Path,
+        sensor: &Sensor,
+    ) -> io::Result<()> {
+        let mut radio =
+            fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK).open(node)?;
+        let mut relay = reset_chip(&radio, reset)?;
+        let mut buffer = [0; 512];
+        let mut pending = VecDeque::<u8>::new();
+        let mut frame_wait = Duration::ZERO;
+        loop {
+            let mut polls = [events.as_raw_fd(), host.as_raw_fd(), radio.as_raw_fd()].map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            if !pending.is_empty() {
+                polls[1].events |= libc::POLLOUT;
+                polls[2].events = 0;
+            }
+            let polled_at = Instant::now();
+            // SAFETY: polls holds three initialized descriptors throughout the call.
+            if unsafe { libc::poll(polls.as_mut_ptr(), 3, 250) } < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if pending.is_empty() && !relay.radio.is_empty() {
+                // Count only time spent listening. A full 65535-byte payload takes under six seconds at 115200 baud.
+                frame_wait += polled_at.elapsed();
+            }
+            if polls.iter().any(|p| p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            if polls[0].revents != 0 {
+                if events.read(&mut buffer)? == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                if fs::read(value)?.first() == Some(&b'0') {
+                    pending.clear();
+                    frame_wait = Duration::ZERO;
+                    relay = reset_chip(&radio, reset)?;
+                    continue;
+                }
+            }
+            if polls[1].revents & libc::POLLOUT != 0 {
+                match host.write(pending.as_slices().0) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => {
+                        pending.drain(..n);
+                    }
+                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if polls[1].revents & libc::POLLIN != 0 {
+                let count = host.read(&mut buffer)?;
+                let bytes = relay.host_bytes(&buffer[..count]);
+                write(&radio, &bytes)?;
+            }
+            if polls[2].revents != 0 {
+                let count = radio.read(&mut buffer)?;
+                if matches!(relay.phase, Phase::Running)
+                    && relay.radio.is_empty()
+                    && buffer[..count].starts_with(&[STX])
+                {
+                    return Err(io::Error::other("BLE chip restarted"));
+                }
+                let (bytes, reply) = relay.radio_bytes(&buffer[..count]);
+                if let Some(byte) = reply {
+                    write(&radio, &[byte])?;
+                }
+                if reply == Some(ACK) {
+                    line(&radio, true)?;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if relay.radio.is_empty() || !bytes.is_empty() {
+                    frame_wait = Duration::ZERO;
+                }
+                pending.extend(bytes);
+            }
+            if frame_wait >= Duration::from_secs(8) {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "incomplete BLE radio frame"));
+            }
+            if !pending.is_empty() {
+                continue;
+            }
+            if relay.scan.listening(sensor.id()) {
+                if let Some(report) = sensor.due() {
+                    pending.extend(chip::Chip::advertisement(&report));
+                }
+            } else {
+                sensor.quiet_tick();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn pty_relay_transfers_firmware_and_interleaves_complete_reports() {
+        use std::os::unix::net::UnixStream;
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("radio");
+        let (radio_master, _slave) = crate::sensor::port::open_pty(&node).unwrap();
+        let radio = File::from(radio_master);
+        let link = dir.path().join("nlclient-pty");
+        let (peer, _holder_slave) = crate::sensor::port::open_pty(&link).unwrap();
+        let open_client =
+            || fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(&link).unwrap();
+        let mut client = open_client();
+        let (mut trigger, events) = UnixStream::pair().unwrap();
+        let reset = dir.path().join("reset");
+        let value = dir.path().join("value");
+        fs::write(&value, b"0").unwrap();
+        let sensor =
+            Sensor::open(&dir.path().join("identity"), "S", &dir.path().join("settings"), Duration::from_secs(600))
+                .unwrap();
+        sensor.set(19.5).unwrap();
+        let short_id = (sensor.id() as u16).to_le_bytes();
+        let reset_file = reset.clone();
+        let session = std::thread::spawn(move || {
+            session(&node, &reset, &File::from(peer), &File::from(OwnedFd::from(events)), &value, &sensor)
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while fs::read(&reset_file).unwrap_or_default() != b"0\n" {
+            assert!(Instant::now() < deadline, "relay did not reset the radio");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fn read_bytes(mut file: &File, len: usize) -> Vec<u8> {
+            let mut bytes = vec![0; len];
+            let mut n = 0;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while n < len {
+                match file.read(&mut bytes[n..]) {
+                    Ok(count) => n += count,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                    Err(e) => panic!("{e}"),
+                }
+                assert!(Instant::now() < deadline, "UART read timeout");
+            }
+            bytes
+        }
+        let radio_read = |expected: &[u8]| assert_eq!(read_bytes(&radio, expected.len()), expected);
+        write(&radio, &[STX]).unwrap();
+        assert_eq!(read_bytes(&client, 1), [STX]);
+        client.write_all(&[SOH, 1, 0, 0x11]).unwrap();
+        radio_read(&[SOH, 1, 0, 0x11]);
+        write(&radio, &[ACK, 0x12]).unwrap();
+        radio_read(&[NAK]);
+        assert_eq!(read_bytes(&client, 2), [ACK, 0x12]);
+        client.write_all(&[NAK]).unwrap();
+        client.write_all(&[SOH, 2, 0]).unwrap();
+        radio_read(&[SOH, 2, 0]);
+        write(&radio, &[ACK]).unwrap();
+        assert_eq!(read_bytes(&client, 1), [ACK]);
+        client.write_all(&[0x11, 0x22]).unwrap();
+        radio_read(&[0x11, 0x22]);
+        write(&radio, &[0x33]).unwrap();
+        radio_read(&[ACK]);
+        assert_eq!(read_bytes(&client, 1), [0x33]);
+        client.write_all(&[ACK]).unwrap();
+        drop(client);
+        client = open_client();
+        let foreign = [5, 7, 1, 2, 3, 4, 5, 0, 0];
+        client.write_all(&foreign).unwrap();
+        radio_read(&foreign);
+        write(&radio, &foreign).unwrap();
+        assert_eq!(read_bytes(&client, foreign.len()), foreign);
+        let mut large = vec![5, 7, 1, 2, 3, 4, 5, 0, 128];
+        large.extend((0..32768).map(|i| i as u8));
+        write(&radio, &large).unwrap();
+        std::thread::sleep(Duration::from_millis(2200));
+        assert_eq!(read_bytes(&client, large.len()), large);
+        let real = chip::Chip::advertisement(&[1, 2, 3]);
+        write(&radio, &real[..7]).unwrap();
+        for (op, body) in [(1u16, vec![]), (0x3c, vec![1, short_id[0], short_id[1]]), (9, vec![])] {
+            let mut frame = TO_CHIP.to_vec();
+            frame.extend_from_slice(&((body.len() + 2) as u16).to_le_bytes());
+            frame.extend_from_slice(&op.to_le_bytes());
+            frame.extend(body);
+            client.write_all(&frame).unwrap();
+            radio_read(&frame);
+        }
+        let report = read_bytes(&client, 11 + crate::sensor::beacon::REPORT_LEN);
+        assert_eq!(&report[..7], &chip::TO_HOST);
+        assert_eq!(&report[9..11], &0x11u16.to_le_bytes());
+        write(&radio, &real[7..]).unwrap();
+        assert_eq!(read_bytes(&client, real.len()), real);
+        fs::write(&reset_file, b"pending").unwrap();
+        trigger.write_all(b"x").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while fs::read(&reset_file).unwrap() != b"0\n" {
+            assert!(Instant::now() < deadline, "nlclient reset did not reach the radio");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        client.write_all(&[SOH, 1, 0, 17]).unwrap();
+        radio_read(&[SOH, 1, 0, 17]);
+        write(&radio, &[ACK, 17]).unwrap();
+        radio_read(&[ACK]);
+        assert_eq!(read_bytes(&client, 2), [ACK, 17]);
+        write(&radio, &[5, 0, 0, 0, 0, 0, 0, 255, 255]).unwrap();
+        write(&radio, &foreign).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !session.is_finished() {
+            assert!(Instant::now() < deadline, "incomplete frame held the relay");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(session.join().unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    fn retry_delay(previous: Duration, session: Duration) -> Duration {
+        let maximum = Duration::from_secs(60);
+        if session >= maximum {
+            Duration::from_secs(1)
+        } else {
+            (previous * 2).clamp(Duration::from_secs(1), maximum)
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn retries_back_off_until_a_session_has_been_stable() {
+        let mut delay = Duration::ZERO;
+        for seconds in [1, 2, 4, 8, 16, 32, 60, 60] {
+            delay = retry_delay(delay, Duration::from_millis(300));
+            assert_eq!(delay, Duration::from_secs(seconds));
+        }
+        assert_eq!(retry_delay(delay, Duration::from_secs(60)), Duration::from_secs(1));
+    }
+
+    pub fn run(ble: &Da14580, reset: PathBuf, master: OwnedFd, inotify: OwnedFd, value: PathBuf, sensor: Arc<Sensor>) {
+        let host = File::from(master);
+        let events = File::from(inotify);
+        let mut delay = Duration::ZERO;
+        loop {
+            let started = Instant::now();
+            if let Err(e) = session(Path::new(ble.node), &reset, &host, &events, &value, &sensor) {
+                delay = retry_delay(delay, started.elapsed());
+                crate::logf!("BLE relay: {e}; retrying in {} s", delay.as_secs());
+                std::thread::sleep(delay);
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejected_header_can_be_retried_without_a_reset() {
+        let mut relay = Relay::new();
+        assert_eq!(relay.host_bytes(&[SOH, 4, 0]), [SOH, 4, 0]);
+        assert_eq!(relay.radio_bytes(&[NAK]), (vec![NAK], None));
+        assert_eq!(relay.host_bytes(&[SOH, 1, 0]), [SOH, 1, 0]);
+        assert_eq!(relay.radio_bytes(&[ACK]), (vec![ACK], None));
+        assert_eq!(relay.host_bytes(&[0x15]), [0x15]);
+        assert_eq!(relay.radio_bytes(&[0x15]), (vec![0x15], Some(ACK)));
+    }
+
+    #[test]
+    fn relay_preserves_unknown_gtl_messages_in_both_directions() {
+        let mut relay = Relay::new();
+        relay.host_bytes(&[SOH, 1, 0, 17]);
+        let mut frames = vec![5, 2, 3, 4, 5, 6, 7, 0, 0];
+        frames.extend_from_slice(&TO_CHIP);
+        frames.extend_from_slice(&[1, 0, 5]);
+        frames.extend_from_slice(&[5, 9, 8, 7, 6, 5, 4, 1, 4]);
+        frames.extend([5; 1025]);
+        let mut start = vec![ACK, 17];
+        start.extend_from_slice(&frames[..4]);
+        assert_eq!(relay.radio_bytes(&start), (vec![ACK, 17], Some(ACK)));
+        assert_eq!(relay.radio_bytes(&frames[4..]), (frames.clone(), None));
+        assert!(relay.host_bytes(&frames[..5]).is_empty());
+        assert_eq!(relay.host_bytes(&frames[5..]), frames);
+    }
+
+    #[test]
+    fn upload_checks_the_radio_before_starting_the_application() {
+        let mut relay = Relay::new();
+        assert!(relay.host_bytes(&[SOH, 2]).is_empty());
+        assert_eq!(relay.host_bytes(&[0, 17, 34]), [SOH, 2, 0, 17, 34]);
+        assert_eq!(relay.radio_bytes(&[ACK, 51]), (vec![ACK, 51], Some(ACK)));
+        let frame = chip::Chip::advertisement(&[7; chip::MAX_PAYLOAD - 2]);
+        for byte in &frame[..frame.len() - 1] {
+            assert!(relay.radio_bytes(&[*byte]).0.is_empty())
+        }
+        assert_eq!(relay.radio_bytes(&frame[frame.len() - 1..]).0, frame);
+    }
+}

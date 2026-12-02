@@ -134,6 +134,8 @@ pub fn start(bridge: Arc<Bridge>, store: PathBuf) {
         let flag = changed.clone();
         nest.bridge.store.watch(move |_| flag.store(true, Ordering::Relaxed));
         let flag = changed.clone();
+        nest.bridge.readings.on_change(move || flag.store(true, Ordering::Relaxed));
+        let flag = changed.clone();
         nest.bridge.occupancy.on_change(move || flag.store(true, Ordering::Relaxed));
         let flag = changed.clone();
         nest.bridge.brightness.on_change(move || flag.store(true, Ordering::Relaxed));

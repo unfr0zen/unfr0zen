@@ -4,14 +4,14 @@
 
 use crate::logf;
 
-const STX: u8 = 0x02;
-const SOH: u8 = 0x01;
-const ACK: u8 = 0x06;
+pub(super) const STX: u8 = 0x02;
+pub(super) const SOH: u8 = 0x01;
+pub(super) const ACK: u8 = 0x06;
 /// A GTL message: 0x05, the application's message id, destination, source.
-const TO_CHIP: [u8; 7] = [5, 1, 0xc8, 0x32, 0, 0x3f, 0];
-const TO_HOST: [u8; 7] = [5, 1, 0xc8, 0x3f, 0, 0x32, 0];
-const HEADER: usize = 9;
-const MAX_PAYLOAD: usize = 1024;
+pub(super) const TO_CHIP: [u8; 7] = [5, 1, 0xc8, 0x32, 0, 0x3f, 0];
+pub(super) const TO_HOST: [u8; 7] = [5, 1, 0xc8, 0x3f, 0, 0x32, 0];
+pub(super) const HEADER: usize = 9;
+pub(super) const MAX_PAYLOAD: usize = 1024;
 /// How often the ROM offers to take firmware, ms. The loader reads for STX in
 /// this order of time, and anything else that reaches its GTL reader makes it
 /// start over: the ROM speaks only after a reset.
@@ -51,6 +51,11 @@ enum Mode {
 pub struct Chip {
     mode: Mode,
     input: Vec<u8>,
+    scan: Scan,
+}
+
+#[derive(Default)]
+pub(super) struct Scan {
     role: Option<u8>,
     active: bool,
     /// The sensors nlclient scans for: the low 16 bits of their ids.
@@ -68,16 +73,14 @@ fn frame(op: u16, body: &[u8]) -> Vec<u8> {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl Chip {
     pub fn new() -> Chip {
-        Chip { mode: Mode::Firmware, input: Vec::new(), role: None, active: false, filter: Vec::new() }
+        Chip { mode: Mode::Firmware, input: Vec::new(), scan: Scan::default() }
     }
 
     /// nlclient pulsed the reset line.
     pub fn reset(&mut self) {
         self.mode = Mode::Rom { last_stx: None };
         self.input.clear();
-        self.role = None;
-        self.active = false;
-        self.filter.clear();
+        self.scan = Scan::default();
     }
 
     /// Whether `tick` wants calling soon, and not only when something happens.
@@ -99,7 +102,7 @@ impl Chip {
     /// Whether the firmware is scanning for this sensor: a beacon now reaches
     /// nlclient, and only then.
     pub fn listening(&self, id: u64) -> bool {
-        self.active && self.role == Some(ROLE_CENTRAL) && self.filter.contains(&(id as u16))
+        self.scan.listening(id)
     }
 
     /// The advertisement report as the chip delivers it.
@@ -150,68 +153,26 @@ impl Chip {
 
     /// The next whole GTL message, past anything else (the loader's ACK).
     fn next_frame(&mut self) -> Option<(u16, Vec<u8>)> {
-        loop {
-            match self.input.iter().position(|&b| b == TO_CHIP[0]) {
-                Some(start) => {
-                    self.input.drain(..start);
-                }
-                None => {
-                    self.input.clear();
-                    return None;
-                }
-            }
-            if self.input.len() < HEADER {
-                return None;
-            }
-            let len = usize::from(u16::from_le_bytes([self.input[7], self.input[8]]));
-            if self.input[..7] != TO_CHIP || !(2..=MAX_PAYLOAD).contains(&len) {
-                self.input.remove(0);
-                continue;
-            }
-            if self.input.len() < HEADER + len {
-                return None;
-            }
-            let op = u16::from_le_bytes([self.input[9], self.input[10]]);
-            let body = self.input[HEADER + 2..HEADER + len].to_vec();
-            self.input.drain(..HEADER + len);
-            return Some((op, body));
-        }
+        let frame = take_frame(&mut self.input, &TO_CHIP, 2..=MAX_PAYLOAD)?;
+        Some((u16::from_le_bytes([frame[9], frame[10]]), frame[11..].to_vec()))
     }
 
     fn command(&mut self, command: u16, body: &[u8]) -> Vec<u8> {
+        self.scan.observe(command, body);
         match command {
             op::XTRIM_SET => frame(op::XTRIM_DONE, &[0]),
             op::CONFIGURE_CENTRAL => {
                 logf!("external temperature: nlclient scans for sensors");
-                self.role = Some(ROLE_CENTRAL);
                 frame(op::CONFIGURED, &[ROLE_CENTRAL, SUCCESS])
             }
             op::CONFIGURE_PERIPHERAL => {
                 logf!("external temperature: nlclient advertises");
-                self.role = Some(ROLE_PERIPHERAL);
                 frame(op::CONFIGURED, &[ROLE_PERIPHERAL, SUCCESS])
             }
-            op::ACTIVATE => {
-                self.active = true;
-                frame(op::ACTIVATED, &[SUCCESS])
-            }
-            op::DEACTIVATE => {
-                self.active = false;
-                frame(op::DEACTIVATED, &[SUCCESS])
-            }
+            op::ACTIVATE => frame(op::ACTIVATED, &[SUCCESS]),
+            op::DEACTIVATE => frame(op::DEACTIVATED, &[SUCCESS]),
             // A count and the sensors' ids, answered by nothing.
-            op::SENSOR_FILTER => {
-                self.filter = body
-                    .get(1..)
-                    .unwrap_or_default()
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|id| u16::from_le_bytes(*id))
-                    .collect();
-                Vec::new()
-            }
-            op::SCAN_PARAMETERS => Vec::new(),
+            op::SENSOR_FILTER | op::SCAN_PARAMETERS => Vec::new(),
             other => {
                 logf!(
                     "BLE stand-in: nlclient sent BLE command {other:#04x} ({} bytes), which it does not need here",
@@ -220,6 +181,53 @@ impl Chip {
                 frame(op::UNRECOGNIZED, &[other as u8])
             }
         }
+    }
+}
+
+impl Scan {
+    pub(super) fn listening(&self, id: u64) -> bool {
+        self.active && self.role == Some(ROLE_CENTRAL) && self.filter.contains(&(id as u16))
+    }
+
+    pub(super) fn observe(&mut self, op: u16, body: &[u8]) {
+        match op {
+            op::CONFIGURE_CENTRAL => self.role = Some(ROLE_CENTRAL),
+            op::CONFIGURE_PERIPHERAL => self.role = Some(ROLE_PERIPHERAL),
+            op::ACTIVATE => self.active = true,
+            op::DEACTIVATE => self.active = false,
+            op::SENSOR_FILTER => {
+                self.filter.clear();
+                if let Some((&count, ids)) = body.split_first() {
+                    self.filter
+                        .extend(ids.as_chunks::<2>().0.iter().take(usize::from(count)).map(|p| u16::from_le_bytes(*p)));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Remove one complete GTL frame, retaining a split header or payload for the next read.
+pub(super) fn take_frame(
+    input: &mut Vec<u8>,
+    prefix: &[u8],
+    sizes: std::ops::RangeInclusive<usize>,
+) -> Option<Vec<u8>> {
+    loop {
+        let start = input.iter().position(|b| *b == prefix[0]).unwrap_or(input.len());
+        input.drain(..start);
+        if input.len() < HEADER {
+            return None;
+        }
+        let size = u16::from_le_bytes([input[7], input[8]]) as usize;
+        if !input.starts_with(prefix) || !sizes.contains(&size) {
+            input.drain(..1);
+            continue;
+        }
+        if input.len() < HEADER + size {
+            return None;
+        }
+        return Some(input.drain(..HEADER + size).collect());
     }
 }
 

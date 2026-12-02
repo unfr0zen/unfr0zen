@@ -26,6 +26,7 @@ pub struct Bridge {
     /// nlclient runs with using_wwn_boiler: it heats while it reports
     /// can_heat false (heatlink.rs).
     wwn_boiler: bool,
+    pub readings: Arc<crate::sensor::readings::Readings>,
     /// The stand-in sensor, with -external-temperature (sensor/).
     pub sensor: OnceLock<Arc<crate::sensor::Sensor>>,
     /// The home screen themes, with -themes (nlclient/theme.rs).
@@ -73,6 +74,7 @@ impl Bridge {
             store,
             outdoor,
             wwn_boiler,
+            readings: Arc::default(),
             sensor: OnceLock::new(),
             themes: OnceLock::new(),
             updates: OnceLock::new(),
@@ -105,11 +107,30 @@ impl Bridge {
         self.naming.lock().unwrap().matter_labelled();
     }
 
-    /// What regulates, with the stand-in sensor: it, or the backplate.
+    fn regulating(&self) -> Option<(&'static str, Option<f64>)> {
+        let external = self.sensor.get();
+        let settings = self.store.get(&format!("rcs_settings.{}", self.serial));
+        let field = |name| settings.as_ref()?.value.get(name)?.as_array();
+        let associated = field("associated_rcs_sensors");
+        if external.is_none() && associated.is_none_or(Vec::is_empty) {
+            return None;
+        }
+        if let Some(active) = field("active_rcs_sensors").and_then(|v| v.first()).and_then(Value::as_str) {
+            if let Some(sensor) = external.filter(|s| s.bucket == active) {
+                if sensor.source() == "external" {
+                    return Some(("external", sensor.reading()));
+                }
+            } else if associated.is_some_and(|ids| ids.iter().any(|id| id == active)) {
+                if let Some(temp) = self.readings.temperature(active, chrono::Utc::now().timestamp()) {
+                    return Some(("sensor", Some(temp)));
+                }
+            }
+        }
+        Some(("backplate", None))
+    }
+
     pub fn temperature_source(&self) -> Option<&'static str> {
-        let sensor = self.sensor.get()?;
-        let active = crate::sensor::selected(&self.store, &self.serial, &sensor.bucket);
-        Some(if active { sensor.source() } else { "backplate" })
+        self.regulating().map(|(source, _)| source)
     }
 
     /// What the entities show, from the device and shared buckets, with the
@@ -137,10 +158,8 @@ impl Bridge {
         s.insert("hold".into(), schedule.hold_until.is_some().into());
         s.insert("hold_duration".into(), schedule.hold_minutes.into());
         s.insert("hold_until".into(), schedule.hold_until.map_or(Value::Null, Value::from));
-        if self.temperature_source() == Some("external") {
-            if let Some(reading) = self.sensor.get().and_then(|sensor| sensor.reading()) {
-                s.insert("current_temperature".into(), shown(Some(&reading.into())));
-            }
+        if let Some((_, Some(reading))) = self.regulating() {
+            s.insert("current_temperature".into(), shown(Some(&reading.into())));
         }
         s
     }
@@ -581,6 +600,25 @@ pub mod tests {
             Value::Object(m) => m,
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn only_the_selected_fresh_kr1_overrides_the_shared_temperature() {
+        use crate::nlclient::eventlog::Reader;
+        let bridge = test_bridge();
+        let sensor = "kryptonite.18B4300000000001";
+        let shared = fields! {"current_temperature"=>18.0};
+        let current = || bridge.state(&Fields::new(), &shared)["current_temperature"].clone();
+        bridge.store.merge("rcs_settings.S", &fields! {"associated_rcs_sensors"=>vec![sensor]}, 0, 0, true);
+        let now = chrono::Utc::now();
+        bridge.readings.line(&format!("{} KR1Data \"{}\" 21.5", now.format("%Y-%m-%dT%H:%M:%S"), sensor));
+        assert_eq!(bridge.temperature_source(), Some("backplate"));
+        crate::sensor::select(&bridge.store, "S", sensor);
+        assert_eq!(bridge.temperature_source(), Some("sensor"));
+        assert_eq!(current(), json!(21.5));
+        bridge.readings.tick(now.timestamp() + 693);
+        assert_eq!(bridge.temperature_source(), Some("backplate"));
+        assert_eq!(current(), json!(18));
     }
 
     #[test]

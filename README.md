@@ -60,9 +60,12 @@ in to Home Assistant on your own network.
 <sub>No other model is supported: not the Nest Thermostat 4th Generation, any other Nest thermostat, or another make.</sub>
 
 - **External temperature:** the thermostat regulates from a temperature you send
-  it over MQTT, Matter or Zigbee (any thermometer in Home Assistant). Official
-  Nest Temperature Sensors are not supported: on the 3rd generation the option
-  turns Bluetooth off, and the 1st and 2nd generation never had them.
+  it over MQTT, Matter or Zigbee (any thermometer in Home Assistant).
+- **Official Nest Temperature Sensors:** the 3rd-generation Nest Learning Thermostat and
+  Nest Thermostat E keep the sensors you paired before installing unfr0zen. You
+  can continue using them when the thermostat has Bluetooth access. Pairing a
+  new official sensor after installation is currently unsupported.
+  [Bluetooth options and sensor limits](https://unfr0zen.com/integrations/#paired-sensors)
 - **1st generation:** it has to be opened up to reach USB download mode: see the
   [install guide](https://unfr0zen.com/install/#gen1). It has no Zigbee, no
   Matter over Thread and no USB shell.

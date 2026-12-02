@@ -622,6 +622,10 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
     nest.bridge.opentherm.on_change("matter", move || {
         let _ = readings.try_send(());
     });
+    let paired = changed.clone();
+    nest.bridge.readings.on_change(move || {
+        let _ = paired.try_send(());
+    });
     let occupancy = changed.clone();
     let reading = changed.clone();
     let powered = changed.clone();

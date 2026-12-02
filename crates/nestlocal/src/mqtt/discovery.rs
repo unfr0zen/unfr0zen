@@ -156,6 +156,8 @@ impl Bridge {
         sensor(&mut add, "backplate_temperature", "Backplate temperature", "°C", "temperature", diag());
         if self.sensor.get().is_some() {
             sensor(&mut add, "external_temperature", "External temperature", "°C", "temperature", diag());
+        }
+        if self.temperature_source().is_some() {
             add(
                 "sensor",
                 "temperature_source",
