@@ -44,6 +44,7 @@ pub const FAN: u16 = 4;
 pub const FAN_TIMER: u16 = 5;
 pub const EXTERNAL_TEMPERATURE: u16 = 6;
 pub const TEMPERATURE_SOURCE: u16 = 7;
+pub const PAIRED_SENSOR: u16 = 9;
 /// The first switch's endpoint; the others follow.
 pub const SWITCHES: u16 = 10;
 /// The hot water switches' endpoints, past the others: a Heat Link can
@@ -772,9 +773,7 @@ impl mode_select::ClusterHandler for ExternalTemperature {
     }
 }
 
-/// Which sensor regulates, as a choice of sources: Home Assistant names a Boolean
-/// State only as a door, a leak or rain, and a choice shows these words. The
-/// unit decides, so choosing the other one is refused.
+/// The regulating source (endpoint 7) and the temperature sensor selector (endpoint 9).
 pub struct TemperatureSource {
     pub dataver: Dataver,
     pub nest: Arc<Nest>,
@@ -783,7 +782,7 @@ pub struct TemperatureSource {
 const TEMPERATURE_SOURCES: [&str; 3] = ["backplate", "external", "sensor"];
 
 impl TemperatureSource {
-    fn mode(&self) -> u8 {
+    fn source_mode(&self) -> u8 {
         TEMPERATURE_SOURCES.iter().position(|s| Some(*s) == self.nest.temperature_source()).unwrap_or(0) as u8
     }
 }
@@ -794,8 +793,8 @@ impl mode_select::ClusterHandler for TemperatureSource {
 
     dataver!();
 
-    fn description<P: TLVBuilderParent>(&self, _ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set("Temperature source")
+    fn description<P: TLVBuilderParent>(&self, ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
+        builder.set(if ctx.attr().endpoint_id == PAIRED_SENSOR { "Temperature sensor" } else { "Temperature source" })
     }
 
     fn standard_namespace(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
@@ -804,7 +803,7 @@ impl mode_select::ClusterHandler for TemperatureSource {
 
     fn supported_modes<P: TLVBuilderParent>(
         &self,
-        _ctx: impl ReadContext,
+        ctx: impl ReadContext,
         builder: ArrayAttributeRead<
             mode_select::ModeOptionStructArrayBuilder<P>,
             mode_select::ModeOptionStructBuilder<P>,
@@ -815,31 +814,52 @@ impl mode_select::ClusterHandler for TemperatureSource {
                 $b.label($label)?.mode($mode as u8)?.semantic_tags()?.end()?.end()
             };
         }
+        let options: Vec<(u8, String)> = if ctx.attr().endpoint_id == PAIRED_SENSOR {
+            self.nest.bridge.paired_menu().choices.iter().map(|c| (c.mode, c.display())).collect()
+        } else {
+            TEMPERATURE_SOURCES.iter().enumerate().map(|(i, label)| (i as u8, (*label).into())).collect()
+        };
         match builder {
             ArrayAttributeRead::ReadAll(mut array) => {
-                for (mode, label) in TEMPERATURE_SOURCES.iter().enumerate() {
-                    array = option!(array.push()?, mode, label)?;
+                for (mode, label) in &options {
+                    array = option!(array.push()?, *mode, label)?;
                 }
                 array.end()
             }
-            ArrayAttributeRead::ReadOne(i, item) => match TEMPERATURE_SOURCES.get(usize::from(i)) {
-                Some(label) => option!(item, i, label),
+            ArrayAttributeRead::ReadOne(i, item) => match options.get(usize::from(i)) {
+                Some((mode, label)) => option!(item, *mode, label),
                 None => Err(ErrorCode::ConstraintError.into()),
             },
             ArrayAttributeRead::ReadNone(array) => array.end(),
         }
     }
 
-    fn current_mode(&self, _ctx: impl ReadContext) -> Result<u8, Error> {
-        Ok(self.mode())
+    fn current_mode(&self, ctx: impl ReadContext) -> Result<u8, Error> {
+        if ctx.attr().endpoint_id == PAIRED_SENSOR {
+            let menu = self.nest.bridge.paired_menu();
+            return menu
+                .choices
+                .iter()
+                .find(|c| Some(&c.id) == menu.selected.as_ref())
+                .map(|c| c.mode)
+                .ok_or(ErrorCode::InvalidInState.into());
+        }
+        Ok(self.source_mode())
     }
 
     fn handle_change_to_mode(
         &self,
-        _ctx: impl InvokeContext,
+        ctx: impl InvokeContext,
         request: mode_select::ChangeToModeRequest<'_>,
     ) -> Result<(), Error> {
-        if request.new_mode()? == self.mode() {
+        let mode = request.new_mode()?;
+        let endpoint = ctx.cmd().endpoint_id;
+        if endpoint == PAIRED_SENSOR {
+            let menu = self.nest.bridge.paired_menu();
+            let choice = menu.choices.iter().find(|c| c.mode == mode).ok_or(ErrorCode::ConstraintError)?;
+            return self.nest.apply("paired_sensor", &choice.id).map_err(failed);
+        }
+        if mode == self.source_mode() {
             Ok(())
         } else {
             Err(ErrorCode::InvalidAction.into())
@@ -2178,6 +2198,67 @@ mod tests {
         change(0).unwrap();
         assert_eq!(code(change(1)), ErrorCode::InvalidAction);
         assert_eq!(source.current_mode(ctx(7)).unwrap(), 0);
+    }
+
+    #[test]
+    fn paired_sensor_modes_survive_roster_edits_and_follow_native_choices() {
+        use crate::sensor::paired::offer;
+        let unit = nest(fields! {}, fields! {});
+        let bridge = &unit.bridge;
+        let source = TemperatureSource { dataver: Dataver::new(0), nest: unit.clone() };
+        let descriptor = || super::super::Shape::of(&unit).endpoints(false, false).contains(&PAIRED_SENSOR);
+        let mode = || source.current_mode(ctx(PAIRED_SENSOR)).unwrap();
+        let change = |mode| {
+            source.handle_change_to_mode(
+                ctx(PAIRED_SENSOR),
+                mode_select::ChangeToModeRequest::new(TLVElement::new(&[0x15, 0x24, 0x00, mode, 0x18])),
+            )
+        };
+        let a = ("18B4300000000001", "Office");
+        let b = ("18B4300000000002", "Bedroom");
+        let c = ("18B4300000000003", "Hall");
+        assert!(!descriptor());
+        offer(bridge, &[a, b]);
+        assert!(descriptor());
+        assert_eq!(mode(), 0);
+        let native = "kryptonite.18B430000000000F";
+        bridge.store.merge(&format!("rcs_settings.{}", bridge.serial), &fields! {
+            "associated_rcs_sensors" => [format!("kryptonite.{}", a.0), format!("kryptonite.{}", b.0), native.into()],
+            "active_rcs_sensors" => [native],
+        }, 0, 0, true);
+        assert_eq!(source.current_mode(ctx(PAIRED_SENSOR)).unwrap_err().code(), ErrorCode::InvalidInState);
+        change(2).unwrap();
+        assert_eq!(bridge.paired_menu().selected.as_deref(), Some(b.0));
+        offer(bridge, &[c, b]);
+        assert_eq!(mode(), 2);
+        assert_eq!(code(change(1)), ErrorCode::ConstraintError);
+        bridge.store.merge(
+            &format!("rcs_settings.{}", bridge.serial),
+            &fields! {"active_rcs_sensors"=>[format!("kryptonite.{}", c.0)]},
+            0,
+            0,
+            true,
+        );
+        assert_eq!(mode(), 3);
+        offer(bridge, &[c]);
+        assert!(descriptor());
+        change(0).unwrap();
+        assert_eq!(bridge.paired_menu().selected.as_deref(), Some("backplate"));
+        offer(bridge, &[]);
+        assert!(descriptor());
+        assert_eq!(mode(), 0);
+        change(0).unwrap();
+        assert!(change(3).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        crate::thermostat::bridge::tests::external_sensor(bridge, dir.path());
+        assert!(descriptor());
+        change(255).unwrap();
+        assert_eq!(mode(), 255);
+        offer(bridge, &[b]);
+        change(2).unwrap();
+        assert_eq!(mode(), 2);
+        change(0).unwrap();
+        assert_eq!(mode(), 0);
     }
 
     #[test]

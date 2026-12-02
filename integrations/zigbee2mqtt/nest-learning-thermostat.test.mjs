@@ -322,3 +322,36 @@ test("the temperature lock writes its keypad lockout, range and PIN and reads th
   assert.equal(ranges.convert(null, message(55, 22.2222)).temperature_lock_high, 22.22);
   assert.equal(ranges.convert(null, message(48, 5)), undefined);
 });
+
+test("paired sensor reports combine split lists and track selection by serial", async () => {
+  const converter = definition.fromZigbee.find((c) => c?.cluster === String(0xfc03));
+  const entity = endpoint();
+  const device = { getEndpoint: (id) => (id === 56 ? entity : undefined) };
+  let updates = 0;
+  const meta = { device, deviceExposesChanged: () => updates++ };
+  const report = (data) => converter.convert(null, { device, data }, null, null, meta).paired_sensor;
+  const a = "18B4300000000001";
+  const b = "18B4300000000002";
+  const first = `Bedroom [${a}]`;
+  const second = `Bedroom [${b}]`;
+  assert.equal(report({ 0: b, 1: first }), null);
+  assert.equal(report({ 2: second }), second);
+  assert.equal(report({ 2: second }), second);
+  assert.equal(updates, 2);
+  assert.equal(report({ 0: a }), first);
+  assert.equal(report({ 0: "backplate", 7: "Backplate" }), "Backplate");
+  assert.equal(report({ 0: b, 2: "", 7: "", 1: `External thermometer [${b}]` }), `External thermometer [${b}]`);
+  assert.equal(report({ 1: "", 2: "" }), null);
+  const binary = { device, endpoint: { ID: 28 }, data: { presentValue: false } };
+  const legacy = definition.fromZigbee.find(
+    (c) => c?.cluster === "genBinaryInput" && c.convert(null, binary)?.temperature_source === "backplate",
+  );
+  for (const source of ["sensor", "external", "backplate"]) {
+    assert.equal(converter.convert(null, { device, data: { 8: source } }, null, null, meta).temperature_source, source);
+    assert.equal(legacy.convert(null, binary), undefined);
+  }
+  await writer("paired_sensor").convertSet(null, "paired_sensor", b, meta);
+  assert.equal(entity.writes[0][0], 0xfc03);
+  assert.equal(entity.writes[0][1][0].value, b);
+  assert.equal(entity.writes[0][1][0].type, 0x42);
+});

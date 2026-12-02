@@ -409,6 +409,11 @@ impl Bridge {
         if let Some(source) = self.temperature_source() {
             shown.insert("temperature_source".into(), source.into());
         }
+        let menu = self.paired_menu();
+        if menu.choices.len() > 1 {
+            shown.insert("paired_sensor".into(), menu.selected.into());
+            shown.insert("paired_sensors".into(), serde_json::json!(menu.choices));
+        }
         // How the connection fares, since nestlocal started: in the state a
         // reconnection publishes, so a drop shows at once.
         if let Some(themes) = self.themes() {

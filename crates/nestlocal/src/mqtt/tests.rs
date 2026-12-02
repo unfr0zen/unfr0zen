@@ -660,3 +660,91 @@ async fn bridge_over_a_loopback_broker() {
         published(&mut conn, &mut buf, |t, _| t == "homeassistant/binary_sensor/nestlocal_s/leaf/config").await;
     assert_eq!(serde_json::from_slice::<Value>(&payload).unwrap()["unique_id"], json!("nestlocal_s_leaf"));
 }
+
+#[test]
+fn paired_sensor_discovery_and_commands_follow_the_live_roster() {
+    use crate::sensor::paired::offer;
+    let b = test_bridge();
+    let a = "18B4300000000001";
+    let other = "18B4300000000002";
+    let announced = || {
+        b.announce(&fields! {}, &fields! {});
+        let configs = b.mqtt.announced.lock().unwrap();
+        let (_, config) = configs.as_ref()?.iter().find(|(key, _)| key.ends_with("/paired_sensor/config"))?;
+        Some(serde_json::from_str::<Value>(config).unwrap())
+    };
+    assert!(announced().is_none());
+    offer(&b, &[(a, "Bedroom")]);
+    assert_eq!(announced().unwrap()["options"], json!([format!("Bedroom [{a}]"), "Backplate"]));
+    offer(&b, &[(a, "Bedroom"), (other, "Bedroom")]);
+    let discovery = announced().unwrap();
+    let command = discovery["command_topic"].as_str().unwrap();
+    assert_eq!(command, "nestlocal/S/set/paired_sensor");
+    assert_eq!(discovery["options"], json!([format!("Bedroom [{a}]"), format!("Bedroom [{other}]"), "Backplate"]));
+    assert_eq!(b.shown(&fields! {}, &fields! {})["paired_sensor"], "backplate");
+    b.message(command, a.to_ascii_lowercase().as_bytes());
+    assert_eq!(b.shown(&fields! {}, &fields! {})["paired_sensor"], a);
+    b.message(command, discovery["options"][1].as_str().unwrap().as_bytes());
+    assert_eq!(b.shown(&fields! {}, &fields! {})["paired_sensor"], other);
+    assert_eq!(
+        b.shown(&fields! {}, &fields! {})["paired_sensors"],
+        json!([{"id":a,"label":"Bedroom"},{"id":other,"label":"Bedroom"},{"id":"backplate","label":"Backplate"}])
+    );
+    offer(&b, &[(a, "Office")]);
+    assert_eq!(b.shown(&fields! {}, &fields! {})["paired_sensor"], "backplate");
+    assert_eq!(announced().unwrap()["options"], json!([format!("Office [{a}]"), "Backplate"]));
+    offer(&b, &[]);
+    assert!(announced().is_none());
+    assert!(!b.shown(&fields! {}, &fields! {}).contains_key("paired_sensors"));
+    assert!(b.apply("mqtt", "paired_sensor", other).is_err());
+}
+
+#[test]
+fn external_and_official_sensors_follow_live_file_changes() {
+    use crate::thermostat::bridge::tests::{eventually, external_sensor};
+    let b = test_bridge();
+    let dir = tempfile::tempdir().unwrap();
+    let sensor = external_sensor(&b, dir.path());
+    let external = sensor.bucket.strip_prefix("kryptonite.").unwrap();
+    let mut config = crate::flags::parse(&[]).ok().unwrap();
+    config.serial.clone_from(&b.serial);
+    config.sensors = dir.path().join("sensors.json").to_str().unwrap().into();
+    config.external_temperature_store = dir.path().join("identity").to_str().unwrap().into();
+    config.settings = dir.path().join("settings").to_str().unwrap().into();
+    crate::sensor::paired::start(&config, &b.store, 5);
+    let ids = || b.paired_menu().choices.into_iter().map(|c| c.id).collect::<Vec<_>>();
+    let selected = || b.shown(&fields! {}, &fields! {})["paired_sensor"].clone();
+    assert_eq!(ids(), [external, "backplate"]);
+    b.command("paired_sensor", b"backplate");
+    b.command("external_temperature", b"20");
+    assert_eq!(selected(), "backplate", "an incoming reading must respect the explicit selection");
+    b.command("paired_sensor", external.as_bytes());
+    assert_eq!(selected(), external);
+    let official = "18B4300000000001";
+    std::fs::write(
+        &config.sensors,
+        json!({"sensors":[{"id":official,"label":"Hall","key":"AAAAAAAAAAAAAAAAAAAAAA=="}]}).to_string(),
+    )
+    .unwrap();
+    eventually(|| ids() == [official, external, "backplate"]);
+    b.command("paired_sensor", official.as_bytes());
+    assert_eq!(selected(), official);
+    std::fs::write(
+        &config.settings,
+        format!(
+            r#"<settings>
+  <s key="associated_rcs_sensors" value="kryptonite.{official},"/>
+  <s key="kryptonite.{official}.key" value="AAAAAAAAAAAAAAAAAAAAAA=="/>
+</settings>"#
+        ),
+    )
+    .unwrap();
+    std::fs::remove_file(&config.sensors).unwrap();
+    eventually(|| std::path::Path::new(&config.sensors).exists());
+    assert_eq!(ids(), [official, external, "backplate"]);
+    assert_eq!(selected(), official);
+    std::fs::write(&config.sensors, r#"{"sensors":[]}"#).unwrap();
+    eventually(|| ids() == [external, "backplate"]);
+    assert_eq!(selected(), "backplate");
+    assert!(b.apply("mqtt", "paired_sensor", official).is_err());
+}

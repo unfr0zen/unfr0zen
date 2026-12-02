@@ -29,6 +29,7 @@ pub struct Bridge {
     pub readings: Arc<crate::sensor::readings::Readings>,
     /// The stand-in sensor, with -external-temperature (sensor/).
     pub sensor: OnceLock<Arc<crate::sensor::Sensor>>,
+    sensor_endpoint: OnceLock<()>,
     /// The home screen themes, with -themes (nlclient/theme.rs).
     themes: OnceLock<Arc<crate::nlclient::theme::Catalog>>,
     /// unfr0zen's versions and updates (update/).
@@ -57,6 +58,14 @@ pub struct Bridge {
 }
 
 impl Bridge {
+    /// Keep an advertised Zigbee or Matter endpoint through roster changes and network restarts.
+    pub fn has_sensor_endpoint(&self) -> bool {
+        if self.sensor_endpoint.get().is_none() && self.paired_menu().choices.len() > 1 {
+            let _ = self.sensor_endpoint.set(());
+        }
+        self.sensor_endpoint.get().is_some()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         prefix: &str,
@@ -76,6 +85,7 @@ impl Bridge {
             wwn_boiler,
             readings: Arc::default(),
             sensor: OnceLock::new(),
+            sensor_endpoint: OnceLock::new(),
             themes: OnceLock::new(),
             updates: OnceLock::new(),
             occupancy: Arc::new(Occupancy::default()),
@@ -593,6 +603,20 @@ pub mod tests {
             false,
             defaults(),
         )
+    }
+
+    pub fn external_sensor(b: &Arc<Bridge>, dir: &std::path::Path) -> Arc<crate::sensor::Sensor> {
+        let sensor = crate::sensor::Sensor::open(
+            &dir.join("identity"),
+            &b.serial,
+            &dir.join("settings"),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        b.store.merge(&format!("link.{}", b.serial), &crate::fields! {"structure" => "structure.home"}, 0, 0, false);
+        crate::sensor::ensure_buckets(&b.store, &b.serial, &sensor.bucket, None);
+        b.attach_sensor(sensor.clone());
+        sensor
     }
 
     pub(crate) fn obj(v: Value) -> Fields {

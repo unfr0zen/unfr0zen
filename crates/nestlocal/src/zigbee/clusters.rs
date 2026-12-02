@@ -119,6 +119,9 @@ pub const HOT_WATER: u16 = 0xFC01;
 /// any other level on, which takes a PIN set first; endpoints 54 and 55
 /// hold its range.
 pub const LOCK: u16 = 0xFC02;
+const PAIRED_SENSOR_ENDPOINT: u8 = 56;
+const PAIRED_SENSOR: u16 = 0xFC03;
+const SENSOR_ATTRIBUTES: &[u16] = &[0, 1, 2, 3, 4, 5, 6, 7, 8];
 const LOCK_PIN: u16 = 0x0000;
 const HOT_WATER_ATTRIBUTES: &[u16] = &[0x0000, 0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0006];
 const OUTDOOR_TEMPERATURE: u16 = 0x0000;
@@ -427,6 +430,13 @@ impl Nest {
                 endpoints.push(Endpoint { id, device: SIMPLE_SENSOR, clusters: vec![BINARY_INPUT] });
             }
         }
+        if bridge.has_sensor_endpoint() {
+            endpoints.push(Endpoint {
+                id: PAIRED_SENSOR_ENDPOINT,
+                device: SIMPLE_SENSOR,
+                clusters: vec![PAIRED_SENSOR],
+            });
+        }
         if bridge.sensor.get().is_some() {
             endpoints.push(Endpoint {
                 id: TEMPERATURE_SOURCE_ENDPOINT,
@@ -437,10 +447,7 @@ impl Nest {
         Nest { bridge, endpoints, weather: Mutex::new(BTreeMap::new()) }
     }
 
-    /// The endpoints the unit's equipment calls for now, when they differ
-    /// from these and keep all of them: equipment reported after Zigbee
-    /// started, such as a Heat Link's hot water. Equipment that goes keeps
-    /// its endpoints until nestlocal restarts, as on Matter.
+    /// Add endpoints as they become available. Keep served endpoints until restart.
     pub fn grown(&self) -> Option<Vec<Endpoint>> {
         let now = Nest::new(self.bridge.clone()).endpoints;
         let kept = self
@@ -475,6 +482,7 @@ impl Nest {
                     FAN | HUMIDITY | TEMPERATURE => &[0x0000],
                     DISPLAY => &[0x0000, 0x0001],
                     ANALOG_OUTPUT | ANALOG_INPUT | BINARY_INPUT | BINARY_OUTPUT => &[0x0055],
+                    PAIRED_SENSOR => SENSOR_ATTRIBUTES,
                     HOT_WATER => HOT_WATER_ATTRIBUTES,
                     _ => continue,
                 };
@@ -1176,6 +1184,7 @@ impl Clusters for Nest {
             BINARY_INPUT | BINARY_OUTPUT => BINARY_ATTRIBUTES,
             WEATHER => WEATHER_ATTRIBUTES.as_slice(),
             HOT_WATER => HOT_WATER_ATTRIBUTES,
+            PAIRED_SENSOR => SENSOR_ATTRIBUTES,
             LOCK => &[LOCK_PIN],
             _ => return None,
         })
@@ -1259,6 +1268,12 @@ impl Clusters for Nest {
                     _ => bridge::switch_on(&self.view().dev, key),
                 })
             }),
+            (PAIRED_SENSOR, 0) => Some(Value::Str(self.bridge.paired_menu().selected.unwrap_or_default())),
+            (PAIRED_SENSOR, 8) => Some(Value::Str(self.bridge.temperature_source().unwrap_or("backplate").into())),
+            (PAIRED_SENSOR, a @ 1..=7) => {
+                let menu = self.bridge.paired_menu();
+                Some(Value::Str(menu.choices.get(usize::from(a - 1)).map(|c| c.display()).unwrap_or_default()))
+            }
             (WEATHER, a) => self.weather(a),
             (HOT_WATER, day @ 0x0000..=0x0006) => {
                 let hw = self.bridge.hot_water_schedule().map(|o| o.value).unwrap_or_default();
@@ -1286,6 +1301,7 @@ impl Clusters for Nest {
                 1..=5 => self.apply("temperature_lock", "ON"),
                 _ => status::INVALID_VALUE,
             },
+            (PAIRED_SENSOR, 0, Value::Str(id)) => self.apply("paired_sensor", &id),
             (LOCK, LOCK_PIN, Value::Str(pin)) => self.apply("temperature_lock_pin", &pin),
             (ANALOG_OUTPUT, a, v) => self.write_analog_output(endpoint, a, v),
             (ANALOG_INPUT, 0x0055, Value::F32(hours)) if endpoint == FILTER_RUNTIME_ENDPOINT => {
@@ -1340,6 +1356,53 @@ mod tests {
         bridge.store.merge(&format!("device.{}", bridge.serial), &dev, 0, 0, true);
         bridge.store.merge(&format!("shared.{}", bridge.serial), &sh, 0, 0, true);
         Nest::new(bridge)
+    }
+
+    #[test]
+    fn paired_sensor_endpoint_keeps_its_descriptor_and_updates_choices() {
+        use crate::sensor::paired::offer;
+        let mut n = nest(fields! {}, fields! {});
+        let a = ("18B4300000000001", "Office");
+        let b = ("18B4300000000002", "温".repeat(40));
+        offer(&n.bridge, &[a, (b.0, &b.1)]);
+        n.endpoints = n.grown().unwrap();
+        assert_eq!(n.attributes(PAIRED_SENSOR_ENDPOINT, PAIRED_SENSOR), Some(SENSOR_ATTRIBUTES));
+        assert!(n.reported().contains(&(PAIRED_SENSOR_ENDPOINT, PAIRED_SENSOR, SENSOR_ATTRIBUTES)));
+        let read = |i| n.read(PAIRED_SENSOR_ENDPOINT, PAIRED_SENSOR, i).unwrap();
+        assert_eq!(read(0), Value::Str("backplate".into()));
+        assert_eq!(read(1), Value::Str(format!("Office [{}]", a.0)));
+        assert!(super::super::zcl::report(1, PAIRED_SENSOR, &[(2, read(2))]).len() <= super::super::zcl::MAX_FRAME);
+        assert_eq!(
+            n.write(PAIRED_SENSOR_ENDPOINT, PAIRED_SENSOR, 0, Value::Str(b.0.to_ascii_lowercase())),
+            status::SUCCESS
+        );
+        assert_eq!(read(0), Value::Str(b.0.into()));
+        assert_eq!(read(8), Value::Str("backplate".into()), "still waiting for its first reading");
+        use crate::nlclient::eventlog::Reader;
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S");
+        n.bridge.readings.line(&format!("{now} KR1Data \"kryptonite.{}\" 22.5", b.0));
+        assert_eq!(read(8), Value::Str("sensor".into()));
+        assert_eq!(
+            n.write(PAIRED_SENSOR_ENDPOINT, PAIRED_SENSOR, 0, Value::Str("18B4300000000010".into())),
+            status::INVALID_VALUE
+        );
+        offer(&n.bridge, &[a]);
+        assert_eq!(read(0), Value::Str("backplate".into()));
+        assert_eq!(read(2), Value::Str("Backplate".into()));
+        offer(&n.bridge, &[]);
+        assert_eq!(read(0), Value::Str("backplate".into()));
+        assert_eq!(read(1), Value::Str("Backplate".into()));
+        assert_eq!(read(2), Value::Str(String::new()));
+        assert!(n.grown().is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let sensor = crate::thermostat::bridge::tests::external_sensor(&n.bridge, dir.path());
+        n.endpoints = n.grown().expect("the custom thermometer adds its reading endpoint");
+        assert!(n.has(PAIRED_SENSOR_ENDPOINT, PAIRED_SENSOR));
+        let id = sensor.bucket.strip_prefix("kryptonite.").unwrap();
+        assert_eq!(n.write(PAIRED_SENSOR_ENDPOINT, PAIRED_SENSOR, 0, Value::Str(id.into())), status::SUCCESS);
+        assert_eq!(n.read(PAIRED_SENSOR_ENDPOINT, PAIRED_SENSOR, 0), Some(Value::Str(id.into())));
+        offer(&n.bridge, &[a]);
+        assert_eq!(n.read(PAIRED_SENSOR_ENDPOINT, PAIRED_SENSOR, 3), Some(Value::Str("Backplate".into())));
     }
 
     #[test]
