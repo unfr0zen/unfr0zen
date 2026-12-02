@@ -315,7 +315,7 @@ impl Bridge {
                 "True Radiant early start limit",
                 fields! {
                     "command_topic" => format!("{set}{topic}"), "value_template" => tmpl(topic),
-                    "min" => 0, "max" => 5, "step" => 1, "mode" => "box",
+                    "min" => 1, "max" => 5, "step" => 1, "mode" => "slider",
                     "unit_of_measurement" => "h", "device_class" => "duration", "entity_category" => "config",
                 },
             );

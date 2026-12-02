@@ -457,9 +457,22 @@ fn opentherm_has_separate_state_and_discovery() {
     b.opentherm.line(&format!("{logged} %RemoteModulatingBoilerInfo {}", json!({"fields": fields})));
     b.opentherm.line(&format!("{logged} RemoteModulatingBoilerInfo true 1 1 35 72"));
     b.opentherm.tick(now.timestamp());
-    let dev = fields! {"has_hot_water_temperature" => true, "hot_water_temperature" => 50};
+    let dev = fields! {
+        "has_hot_water_temperature" => true, "hot_water_temperature" => 50,
+        "radiant_control_enabled" => true, "max_nighttime_preconditioning_seconds" => 3600
+    };
     b.store.merge("device.S", &dev, 0, 0, true);
     b.announce(&dev, &sh);
+    let radiant: Value = serde_json::from_str(
+        &b.mqtt.announced.lock().unwrap().as_ref().unwrap()
+            ["homeassistant/number/nestlocal_s/true_radiant_max_duration/config"],
+    )
+    .unwrap();
+    assert_eq!(radiant["mode"], "slider");
+    assert_eq!(
+        (radiant["min"].as_i64(), radiant["max"].as_i64(), radiant["step"].as_i64()),
+        (Some(1), Some(5), Some(1))
+    );
     for key in ["dhw", "boiler_dhw"] {
         let topic = format!("homeassistant/climate/nestlocal_s/{key}/config");
         let config: Value = serde_json::from_str(&b.mqtt.announced.lock().unwrap().as_ref().unwrap()[&topic]).unwrap();
