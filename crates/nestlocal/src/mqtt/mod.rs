@@ -1,0 +1,449 @@
+//! The Home Assistant side: MQTT discovery for the thermostat, one JSON
+//! state topic every entity reads from, and command topics that change
+//! buckets. A changed bucket goes to nlclient on its held subscribe; what
+//! the unit then does comes back through its own PUTs, so Home Assistant
+//! shows what the unit did, not what was asked.
+//!
+//!   <prefix>/<serial>/availability     online while nlclient calls in and the
+//!                                      broker has nestlocal, else offline
+//!                                      (retained, will)
+//!   <prefix>/<serial>/state            the computed state (retained)
+//!   <prefix>/<serial>/opentherm/state  read-only boiler state (retained)
+//!   <prefix>/<serial>/opentherm/availability  freshness of boiler diagnostics
+//!   <prefix>/<serial>/raw/<bucket>     each bucket, whole (retained)
+//!   <prefix>/<serial>/heating_times    the schedule by day, thermostat/schedule.rs's
+//!                                      shown (retained); set/heating_times
+//!                                      replaces the days it names
+//!   <prefix>/<serial>/hot_water_times  the hot water schedule by day,
+//!                                      thermostat/hotwater.rs's shown (retained) while
+//!                                      the unit has hot water control and
+//!                                      nlclient has synced it, else empty;
+//!                                      set/hot_water_times likewise
+//!   <prefix>/<serial>/set/<command>    Home Assistant's commands
+//!   <prefix>/<serial>/set/raw/<bucket> merge a JSON object into a bucket
+//!                                      (anything the entities don't cover)
+//!   <prefix>/<serial>/update           unfr0zen's installed and latest
+//!                                      versions (retained, update/)
+//!   <prefix>/<serial>/set/update       install installs the latest; an
+//!                                      http(s) URL, the bundle there
+//!   <prefix>/<serial>/set/theme        the home screen theme to show, by its
+//!                                      id or label (with -themes, nlclient/theme.rs)
+
+mod client;
+mod discovery;
+pub mod tls;
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+use tokio::sync::{mpsc, Notify};
+
+use crate::cloud::json::{num, truthy, Fields};
+use crate::cloud::liveness::Liveness;
+use crate::cloud::store::Object;
+use crate::logf;
+use crate::system::clock;
+use crate::thermostat::bridge::{eco_targets, hot_water_boost, hot_water_boost_step, Bridge};
+use crate::thermostat::commands::LOCK_PIN_HASH;
+
+pub(crate) struct State {
+    pub(crate) base: String,
+    discovery: String,
+    live: Option<Arc<Liveness>>,
+    boiler_published: Mutex<Option<crate::thermostat::opentherm::Snapshot>>,
+    client: OnceLock<client::Client>,
+    /// The unit's wakes since nestlocal started (system/wake.rs).
+    wakes: AtomicU64,
+    announced: Mutex<Option<BTreeMap<String, String>>>, // discovery topic -> config last published
+    /// <base>/hot_water_times as last published; None: not since connecting.
+    hot_water_times: Mutex<Option<String>>,
+    /// The entities are removed, waiting out RENAME_WAIT.
+    renaming: AtomicBool,
+    time_asked: Mutex<Option<SystemTime>>, // when ask_time last asked, wall clock
+    time_ok: mpsc::Sender<()>,             // Home Assistant answered in time
+    time_ok_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    /// Has keep_boost look at the running hot water boost again: a bucket
+    /// changed, or the unit woke.
+    boost_check: Notify,
+}
+
+impl State {
+    pub(crate) fn new(prefix: &str, discovery: &str, serial: &str, live: Option<Arc<Liveness>>) -> Self {
+        let (time_ok, time_ok_rx) = mpsc::channel(1);
+        Self {
+            base: format!("{prefix}/{serial}"),
+            discovery: discovery.into(),
+            live,
+            boiler_published: Mutex::new(None),
+            client: OnceLock::new(),
+            wakes: AtomicU64::new(0),
+            announced: Mutex::new(None),
+            hot_water_times: Mutex::new(None),
+            renaming: AtomicBool::new(false),
+            time_asked: Mutex::new(None),
+            time_ok,
+            time_ok_rx: Mutex::new(Some(time_ok_rx)),
+            boost_check: Notify::new(),
+        }
+    }
+}
+
+impl Bridge {
+    pub(crate) fn publish_update(&self) {
+        if let Some(updates) = self.updates() {
+            self.publish(&format!("{}/update", self.mqtt.base), true, updates.state().to_string().as_bytes());
+        }
+    }
+
+    /// Connects to the broker, and from then on publishes every change and
+    /// takes Home Assistant's commands.
+    pub fn run(
+        self: &Arc<Self>,
+        broker: &client::Broker,
+        user: &str,
+        password: &str,
+        tls: Option<Arc<rustls::ClientConfig>>,
+    ) {
+        let options = client::Options {
+            client_id: format!("nestlocal-{}", self.serial),
+            user: (!user.is_empty()).then(|| user.to_string()),
+            password: password.into(),
+            will: (format!("{}/availability", self.mqtt.base), b"offline".to_vec()),
+            tls,
+        };
+        let (client, connection) = client::Client::new(broker.clone(), options);
+        let _ = self.mqtt.client.set(client);
+        let bridge = self.clone();
+        self.store.watch(move |o| bridge.changed(o));
+        let bridge = Arc::downgrade(self);
+        self.occupancy.on_change(move || {
+            if let Some(bridge) = bridge.upgrade() {
+                bridge.publish_state();
+            }
+        });
+        let bridge = Arc::downgrade(self);
+        self.opentherm.on_change("mqtt", move || {
+            if let Some(bridge) = bridge.upgrade() {
+                bridge.publish_state();
+            }
+        });
+        let bridge = Arc::downgrade(self);
+        self.brightness.on_change(move || {
+            if let Some(bridge) = bridge.upgrade() {
+                bridge.publish_state();
+            }
+        });
+        let bridge = Arc::downgrade(self);
+        self.power.on_change(move || {
+            if let Some(bridge) = bridge.upgrade() {
+                bridge.publish_state();
+            }
+        });
+        if let Some(live) = &self.mqtt.live {
+            let bridge = self.clone();
+            live.on_change(move |alive| bridge.publish_availability(alive));
+        }
+        tokio::spawn(self.clone().keep_time());
+        tokio::spawn(self.clone().keep_boost());
+        tokio::spawn(connection.run(self.clone()));
+    }
+
+    /// Asks Home Assistant for the time (its time automation); the answer
+    /// comes to <base>/set/time.
+    fn ask_time(&self) {
+        let Some(c) = self.mqtt.client.get().filter(|c| c.is_connected()) else {
+            return;
+        };
+        // The wall clock, not the monotonic one: that one stops while the
+        // unit sleeps, and an answer that waited out a sleep must count as
+        // late.
+        *self.mqtt.time_asked.lock().unwrap() = Some(SystemTime::now());
+        c.publish(&format!("{}/time/request", self.mqtt.base), b"", 0, false);
+    }
+
+    /// Takes Home Assistant's answer, seconds since 1970, if it is prompt.
+    pub fn time_answer(&self, arg: &str) -> Result<(), String> {
+        let seconds =
+            arg.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 1e9).ok_or("expected seconds since 1970")?;
+        let Some(asked) = self.mqtt.time_asked.lock().unwrap().take() else {
+            return Ok(()); // not asked
+        };
+        if clock::answer(asked, UNIX_EPOCH + Duration::from_secs_f64(seconds), "Home Assistant") {
+            let _ = self.mqtt.time_ok.try_send(());
+        }
+        Ok(())
+    }
+
+    /// Asks Home Assistant for the time every minute until it answers, then
+    /// every 6 hours.
+    async fn keep_time(self: Arc<Self>) {
+        let Some(mut answered) = self.mqtt.time_ok_rx.lock().unwrap().take() else {
+            return;
+        };
+        loop {
+            self.ask_time();
+            tokio::select! {
+                Some(()) = answered.recv() => tokio::time::sleep(clock::RECHECK).await,
+                _ = tokio::time::sleep(clock::RETRY) => {}
+            }
+        }
+    }
+
+    /// Publishes the state when the running hot water boost's length steps
+    /// down or ends, which no bucket change marks. The boost ends on the
+    /// wall clock and tokio's timers stop while the unit sleeps: each wake
+    /// looks again.
+    async fn keep_boost(self: Arc<Self>) {
+        let mut seen = None;
+        loop {
+            let dev = self.store.get(&format!("device.{}", self.serial)).map(|o| o.value).unwrap_or_default();
+            if boost_stepped(&dev, &mut seen) {
+                self.publish_state();
+            }
+            let step = hot_water_boost_step(&dev).map(|left| Duration::from_secs_f64(left + 1.0));
+            tokio::select! {
+                _ = self.mqtt.boost_check.notified() => {}
+                _ = tokio::time::sleep(step.unwrap_or(Duration::ZERO)), if step.is_some() => {}
+            }
+        }
+    }
+
+    fn connected(&self) {
+        logf!("mqtt: connected");
+        *self.mqtt.announced.lock().unwrap() = None;
+        *self.mqtt.hot_water_times.lock().unwrap() = None;
+        *self.mqtt.boiler_published.lock().unwrap() = None;
+        if let Some(c) = self.mqtt.client.get() {
+            c.subscribe(&format!("{}/set/#", self.mqtt.base));
+            c.subscribe("homeassistant/status");
+        }
+        self.publish_availability(self.mqtt.live.as_ref().is_some_and(|l| l.alive()));
+        self.ask_time();
+        for o in self.store.all() {
+            self.publish_raw(&o);
+        }
+        self.publish_state();
+        self.publish_update();
+    }
+
+    fn message(&self, topic: &str, payload: &[u8]) {
+        if topic == "homeassistant/status" {
+            if payload == b"online" {
+                // Home Assistant restarted: announce again, and rename again
+                // if it may have missed the last.
+                self.naming.lock().unwrap().home_assistant_started();
+                *self.mqtt.announced.lock().unwrap() = None;
+                *self.mqtt.boiler_published.lock().unwrap() = None;
+                self.publish_state();
+            }
+        } else if topic == format!("{}/set/update", self.mqtt.base) {
+            let text = String::from_utf8_lossy(payload);
+            match (self.updates(), crate::update::request(&text)) {
+                (Some(updates), Some(request)) => updates.install(request),
+                _ => logf!("mqtt: update {text:?}: install, or a bundle's http(s) URL"),
+            }
+        } else if topic == format!("{}/set/theme", self.mqtt.base) {
+            let name = String::from_utf8_lossy(payload);
+            match self.themes() {
+                Some(themes) => {
+                    if let Err(e) = themes.pick(&name) {
+                        logf!("mqtt: theme: {e}");
+                    }
+                }
+                None => logf!("mqtt: theme {name:?}: themes are not installed (-themes)"),
+            }
+        } else if topic.starts_with(&format!("{}/set/", self.mqtt.base)) {
+            self.command(topic, payload);
+        }
+    }
+
+    /// The unit woke (system/wake.rs): the connection checks its keepalive.
+    pub fn woke(&self) {
+        self.mqtt.wakes.fetch_add(1, Ordering::Relaxed);
+        self.mqtt.boost_check.notify_one();
+        if let Some(c) = self.mqtt.client.get() {
+            c.woke();
+        }
+    }
+
+    /// Whether `topic` sets the boiler's supply limit. A retained one is an
+    /// old command the broker replays on every subscription, which must not
+    /// move the boiler's limit again: the handler drops it.
+    fn supply_command(&self, topic: &str) -> bool {
+        topic.strip_prefix(&self.mqtt.base) == Some("/set/opentherm_live_supply_limit")
+    }
+
+    /// Whether the connection, an update or a supply write needs the unit
+    /// awake for now (system/wake.rs).
+    pub fn holds_awake(&self) -> bool {
+        self.mqtt.client.get().is_some_and(client::Client::holds_awake)
+            || self.updates().is_some_and(|u| u.installing())
+            || self.opentherm.writing()
+    }
+
+    fn publish_availability(&self, alive: bool) {
+        if let Some(c) = self.mqtt.client.get() {
+            c.publish(
+                &format!("{}/availability", self.mqtt.base),
+                if alive { "online" } else { "offline" }.as_bytes(),
+                1,
+                true,
+            );
+        }
+    }
+
+    /// Whether the publish was queued.
+    fn publish(&self, topic: &str, retain: bool, payload: &[u8]) -> bool {
+        self.mqtt.client.get().is_some_and(|c| c.publish(topic, payload, 0, retain))
+    }
+
+    fn changed(&self, o: &Object) {
+        self.publish_raw(o);
+        self.publish_state();
+        self.mqtt.boost_check.notify_one();
+    }
+
+    fn publish_raw(&self, o: &Object) {
+        let typ = o.key.split_once('.').map_or(o.key.as_str(), |(t, _)| t);
+        // The lock PIN's hash stays on the unit: four digits are soon guessed from it.
+        let mut value = o.value.clone();
+        value.remove(LOCK_PIN_HASH);
+        self.publish(&format!("{}/raw/{typ}", self.mqtt.base), true, Value::Object(value).to_string().as_bytes());
+        if o.key == format!("schedule.{}", self.serial) {
+            let configured = self.configured_schedule();
+            let o = configured.as_ref().unwrap_or(o);
+            let times = crate::thermostat::schedule::shown(&o.value);
+            self.publish(
+                &format!("{}/schedule", self.mqtt.base),
+                true,
+                crate::thermostat::schedule::schedule_json(&o.value, &times).to_string().as_bytes(),
+            );
+            self.publish(&format!("{}/heating_times", self.mqtt.base), true, times.to_string().as_bytes());
+        }
+    }
+
+    /// What nlclient runs with since thermostat/heatlink.rs restarted it.
+    pub(crate) fn publish_state(&self) {
+        self.publish_boiler();
+        let buckets = self.buckets();
+        let (Some(dev), Some(sh)) = (buckets.get("device"), buckets.get("shared")) else {
+            return; // the unit has not reported yet
+        };
+        self.announce(dev, sh);
+        let shown = self.shown(dev, sh);
+        self.publish(&format!("{}/state", self.mqtt.base), true, Value::Object(shown).to_string().as_bytes());
+        self.publish_hot_water_times(dev);
+    }
+
+    /// The boiler is a linked device, with its own state and freshness.
+    fn publish_boiler(&self) {
+        let snapshot = self.opentherm.snapshot();
+        let mut last = self.mqtt.boiler_published.lock().unwrap();
+        if last.as_ref() == Some(&snapshot) {
+            return;
+        }
+        let state = Value::Object(snapshot.values.clone()).to_string();
+        let sent = self.publish(&format!("{}/opentherm/state", self.mqtt.base), true, state.as_bytes());
+        let available = if snapshot.available() { b"online".as_slice() } else { b"offline".as_slice() };
+        if self.publish(&format!("{}/opentherm/availability", self.mqtt.base), true, available) && sent {
+            *last = Some(snapshot);
+        }
+    }
+
+    /// The hot water schedule, only on a unit with hot water control: an
+    /// empty retained message clears it otherwise. Sent when it changes.
+    fn publish_hot_water_times(&self, dev: &Fields) {
+        let times = match self.hot_water_schedule() {
+            Some(hw) if truthy(dev.get("has_hot_water_control")) => {
+                crate::thermostat::hotwater::shown(&hw.value).to_string()
+            }
+            _ => String::new(),
+        };
+        let mut last = self.mqtt.hot_water_times.lock().unwrap();
+        // Remembered once queued: one dropped goes again with the next state.
+        if last.as_deref() != Some(times.as_str())
+            && self.publish(&format!("{}/hot_water_times", self.mqtt.base), true, times.to_string().as_bytes())
+        {
+            *last = Some(times);
+        }
+    }
+
+    /// The state, with what no bucket holds: occupancy, the brightness the
+    /// unit shows, outside power and the stand-in sensor.
+    fn shown(&self, dev: &Fields, sh: &Fields) -> Fields {
+        let mut shown = self.state(dev, sh);
+        if let Some((heat, cool)) = eco_targets(&shown) {
+            let low = heat.map_or(Value::Null, num);
+            let high = cool.map_or(Value::Null, num);
+            match shown["mode"].as_str() {
+                Some("heat") => {
+                    shown.insert("target".into(), low);
+                }
+                Some("cool") => {
+                    shown.insert("target".into(), high);
+                }
+                Some("heat_cool") => {
+                    shown.insert("target_low".into(), low);
+                    shown.insert("target_high".into(), high);
+                }
+                _ => {}
+            }
+        }
+        shown.insert("occupancy".into(), self.occupancy.occupied().into());
+        let (brightness, automatic) = crate::nlclient::brightness::reported(dev, self.brightness.shown());
+        shown.insert("screen_brightness".into(), brightness.map_or(Value::Null, Value::from));
+        shown.insert("screen_brightness_auto".into(), automatic.into());
+        shown.insert("external_power".into(), self.power.external().map_or(Value::Null, Value::from));
+        if let Some(sensor) = self.sensor.get() {
+            shown.insert("external_temperature".into(), sensor.reading().map_or(Value::Null, Value::from));
+            shown.insert("temperature_source".into(), self.temperature_source().map_or(Value::Null, Value::from));
+        }
+        // How the connection fares, since nestlocal started: in the state a
+        // reconnection publishes, so a drop shows at once.
+        if let Some(themes) = self.themes() {
+            shown.insert("theme".into(), themes.shown().into());
+            let offered = themes.offered().into_iter().map(|(id, label)| serde_json::json!({"id": id, "label": label}));
+            shown.insert("themes".into(), Value::Array(offered.collect()));
+        }
+        let (reconnects, last_end) = self.mqtt.client.get().map(client::Client::diagnostics).unwrap_or_default();
+        shown.insert("mqtt_reconnects".into(), reconnects.into());
+        shown.insert("mqtt_last_disconnect".into(), last_end.map_or(Value::Null, Value::from));
+        shown.insert("wakes".into(), self.mqtt.wakes.load(Ordering::Relaxed).into());
+        shown
+    }
+
+    /// Handles one command: the change it makes is merged into this unit's
+    /// bucket, which then reaches nlclient on its held subscribe.
+    pub fn command(&self, topic: &str, payload: &[u8]) {
+        let name = topic.strip_prefix(&format!("{}/set/", self.mqtt.base)).unwrap_or(topic);
+        let arg = String::from_utf8_lossy(payload).trim().to_string();
+        let _ = self.apply("mqtt", name, &arg);
+    }
+}
+
+impl client::Handler for Bridge {
+    fn connected(&self) {
+        Bridge::connected(self);
+    }
+    fn message(&self, topic: &str, payload: &[u8], retained: bool) {
+        if retained && self.supply_command(topic) {
+            return logf!("mqtt: {topic}: ignored a retained supply limit, publish it unretained");
+        }
+        Bridge::message(self, topic, payload);
+    }
+}
+
+/// Whether the boost length shown differs from the one `seen` holds, which
+/// it then takes; the first look sees no change.
+fn boost_stepped(dev: &Fields, seen: &mut Option<Option<i64>>) -> bool {
+    let now = Some(hot_water_boost(dev));
+    let stepped = seen.is_some() && *seen != now;
+    *seen = now;
+    stepped
+}
+
+#[cfg(test)]
+mod tests;

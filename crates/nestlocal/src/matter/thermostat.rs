@@ -16,8 +16,8 @@
 //! The live schedule comes from the unit's active mode. Matter can keep
 //! three additional schedules and activate one in its matching mode.
 
-use crate::json::Fields;
-use crate::schedule::{Catalog, SavedWeek};
+use crate::cloud::json::Fields;
+use crate::thermostat::schedule::{Catalog, SavedWeek};
 
 use std::sync::Arc;
 
@@ -40,7 +40,7 @@ use rs_matter::with;
 
 use super::schedules::{self as msch, day_bit, Pending, Schedules, Transition, Writer, SCHEDULES};
 use super::{centi, failed, Nest, View};
-use crate::schedule::{self, Kind};
+use crate::thermostat::schedule::{self, Kind};
 
 /// The unit's setpoint range, as the MQTT climate entity has it.
 const MIN: i16 = 900;
@@ -253,7 +253,7 @@ impl Thermostat {
         Self { dataver, nest, equipment, schedules: Schedules::default() }
     }
 
-    fn snapshot(&self) -> Result<crate::store::Object, ErrorCode> {
+    fn snapshot(&self) -> Result<crate::cloud::store::Object, ErrorCode> {
         self.nest.bridge.configured_schedule().ok_or(ErrorCode::InvalidInState)
     }
     /// The mode and transitions a controller can read and replace.
@@ -505,7 +505,7 @@ impl Thermostat {
 
     fn install(
         &self,
-        original: &crate::store::Object,
+        original: &crate::cloud::store::Object,
         next: Catalog,
         replacement: Option<&Fields>,
     ) -> Result<(), ErrorCode> {
@@ -600,7 +600,7 @@ impl Thermostat {
     fn occupied(&self) -> (i16, i16) {
         let view = self.nest.view();
         let (heat, cool) = self.regular_targets(&view);
-        let Some((eco_heat, eco_cool)) = crate::bridge::eco_targets(&view.state) else {
+        let Some((eco_heat, eco_cool)) = crate::thermostat::bridge::eco_targets(&view.state) else {
             return (heat, cool);
         };
         let (eco_heat, eco_cool) = match view.mode() {
@@ -1221,7 +1221,7 @@ mod tests {
     use serde_json::json;
 
     /// A unit with the equipment its fields give.
-    fn thermostat(dev: crate::json::Fields, sh: crate::json::Fields) -> Thermostat {
+    fn thermostat(dev: crate::cloud::json::Fields, sh: crate::cloud::json::Fields) -> Thermostat {
         let nest = nest(dev, sh);
         let equipment = Equipment::of(&nest);
         Thermostat::new(Dataver::new(0), nest, equipment)
@@ -1393,7 +1393,9 @@ mod tests {
         assert_eq!(field(&t.nest, "shared", "target_temperature_type"), json!("heat"));
         // nlclient takes heat, then emergency heat follows.
         t.nest.bridge.store.merge("shared.S", &fields! {"target_change_pending" => false}, 0, 0, true);
-        crate::bridge::tests::eventually(|| t.system_mode(ctx(1)).unwrap() == SystemModeEnum::EmergencyHeat);
+        crate::thermostat::bridge::tests::eventually(|| {
+            t.system_mode(ctx(1)).unwrap() == SystemModeEnum::EmergencyHeat
+        });
         t.set_system_mode(ctx(1), SystemModeEnum::Heat).unwrap();
         assert_eq!(t.system_mode(ctx(1)).unwrap(), SystemModeEnum::Heat);
         assert_eq!(field(&t.nest, "device", "emer_heat_enable"), json!(false));
@@ -1567,7 +1569,7 @@ mod tests {
 
     #[test]
     fn writes_before_the_unit_reported_are_refused() {
-        let bridge = crate::bridge::tests::test_bridge();
+        let bridge = crate::thermostat::bridge::tests::test_bridge();
         let t = Thermostat::new(Dataver::new(0), std::sync::Arc::new(Nest { bridge }), Equipment::Both);
         assert_eq!(code(t.set_system_mode(ctx(1), SystemModeEnum::Heat)), ErrorCode::ConstraintError);
         assert_eq!(code(t.set_occupied_heating_setpoint(ctx(1), 2000)), ErrorCode::ConstraintError);
@@ -2123,9 +2125,9 @@ mod tests {
     fn distinct_ranges(t: &Thermostat, days: usize, per_day: usize) {
         let bridge = &t.nest.bridge;
         let key = format!("schedule.{}", bridge.serial);
-        let week: crate::json::Fields = (0..days)
+        let week: crate::cloud::json::Fields = (0..days)
             .map(|d| {
-                let day: crate::json::Fields = (0..per_day)
+                let day: crate::cloud::json::Fields = (0..per_day)
                     .map(|i| {
                         let low = 10.0 + (d * per_day + i) as f64 * 0.1;
                         let e = json!({"entry_type": "setpoint", "time": (i * 120 + 1) * 60, "temp-min": low,
@@ -2164,9 +2166,9 @@ mod tests {
         // A heating week of its 70 transitions, each different, fits too.
         let heat = thermostat(fields! {}, fields! {"can_heat" => true});
         let key = format!("schedule.{}", heat.nest.bridge.serial);
-        let week: crate::json::Fields = (0..7)
+        let week: crate::cloud::json::Fields = (0..7)
             .map(|d| {
-                let day: crate::json::Fields = (0..10)
+                let day: crate::cloud::json::Fields = (0..10)
                     .map(|i| {
                         let temp = 10.0 + (d * 10 + i) as f64 * 0.1;
                         (
@@ -2195,7 +2197,7 @@ mod tests {
         let bridge = &t.nest.bridge;
         let key = format!("schedule.{}", bridge.serial);
         let entry = json!({"entry_type": "setpoint", "time": 23400, "temp": 20.5, "type": "HEAT"});
-        let days: crate::json::Fields = (0..7).map(|d| (d.to_string(), json!({"1": entry}))).collect();
+        let days: crate::cloud::json::Fields = (0..7).map(|d| (d.to_string(), json!({"1": entry}))).collect();
         bridge.store.merge(&key, &fields! {"schedule_mode" => "HEAT", "days" => days, "ver" => 2}, 0, 0, true);
         assert_eq!(schedules(&t)[0].3, [(0x7F, 390, Some(2050), None)]);
     }

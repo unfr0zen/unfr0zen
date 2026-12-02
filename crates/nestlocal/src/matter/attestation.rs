@@ -46,7 +46,7 @@ const GEN3: Attestation = Attestation { product: 0x8001, own: None };
 /// The attestation of the device named `device`, as its product says.
 pub fn of(device: &str) -> &'static Attestation {
     static ALL: [Attestation; 4] = [GEN3, GEN2, GEN1, ONYX];
-    let product = crate::package::product(device);
+    let product = crate::update::package::product(device);
     ALL.iter().find(|a| a.product == product).expect("every product has a DAC")
 }
 

@@ -9,10 +9,10 @@ use rs_matter::tlv::Nullable;
 use rs_matter::with;
 use serde_json::Value;
 
-use crate::opentherm::{Kind, Watch, MATTER_ATTRIBUTES, METRICS};
+use crate::thermostat::opentherm::{Kind, Watch, MATTER_ATTRIBUTES, METRICS};
 
 pub const ENDPOINT: u16 = 64;
-const ID: u32 = (crate::package::VENDOR as u32) << 16 | 0xfc00;
+const ID: u32 = (crate::update::package::VENDOR as u32) << 16 | 0xfc00;
 pub const CLUSTER: Cluster<'static> = Cluster {
     id: ID,
     revision: 1,

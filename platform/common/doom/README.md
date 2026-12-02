@@ -20,7 +20,7 @@ On the unit:
   (`platform/common/nlclient/README.md`) and plays; with an nlclient patched
   before the hand-over, it stops nlclient, plays and starts it again.
   nestlocal runs it when the screen leaves `/var/run/unfr0zen/doom.request`
-  (`crates/nestlocal/src/doom.rs`).
+  (`crates/nestlocal/src/nlclient/doom.rs`).
 - `/media/data/doom`: Doom's settings, saves and log.
 
 The game:

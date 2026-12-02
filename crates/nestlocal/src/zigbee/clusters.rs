@@ -32,9 +32,9 @@
 //!       bridge::HEAT_STAGES then COOL_STAGES order (30 heat stage 1 to 39
 //!       cool stage 3); Thermostat's running state also has the second stages
 //!   40  how long the screen stays lit after the last interaction, seconds:
-//!       Analog Output (screen.rs)
+//!       Analog Output (nlclient/screen.rs)
 //!   41  whether the screen stays on: Binary Output, in SWITCHES
-//!   42  the screen's brightness, %: Analog Output (brightness.rs)
+//!   42  the screen's brightness, %: Analog Output (nlclient/brightness.rs)
 //!   43  whether the screen's brightness is automatic: Binary Output, in
 //!       SWITCHES
 //!   44  the hot water boost's length, minutes (with hot water control):
@@ -53,7 +53,7 @@
 //!   55  the temperature lock's high, °C: Analog Output; the same low and
 //!       high lock one temperature
 //!
-//! The Thermostat cluster's weekly schedule is the unit's (schedule.rs): Set
+//! The Thermostat cluster's weekly schedule is the unit's (thermostat/schedule.rs): Set
 //! Weekly Schedule replaces the days it names, Get Weekly Schedule answers
 //! with a response for each group of identical days. A range schedule carries
 //! both setpoints. Clear Weekly Schedule empties every day.
@@ -66,13 +66,13 @@ use std::sync::{Arc, LazyLock, Mutex};
 use chrono::{DateTime, FixedOffset};
 use serde_json::Value as Json;
 
-use crate::bridge::{self, Bridge};
-use crate::json::{number, sprint, truthy, Fields};
-use crate::weather::{HAForecast, HAWeather};
+use crate::cloud::json::{number, sprint, truthy, Fields};
+use crate::cloud::weather::{HAForecast, HAWeather};
+use crate::thermostat::bridge::{self, Bridge};
 
 use super::zcl::{status, Answer, Clusters, Value, HOLD_EXPIRY};
-use crate::hotwater;
-use crate::schedule::{self, Kind};
+use crate::thermostat::hotwater;
+use crate::thermostat::schedule::{self, Kind};
 
 pub const BASIC: u16 = 0x0000;
 pub const POWER: u16 = 0x0001;
@@ -99,7 +99,7 @@ pub const TIME: u16 = 0x000A;
 ///   0x0005  external temperature int16, 0.01 °C: the stand-in sensor's
 ///           reading (sensor/), as MQTT's set/external_temperature
 ///   0x0006  motion               bool: writing true reports motion seen
-///           elsewhere to nlclient (motion.rs), as MQTT's set/motion; reads
+///           elsewhere to nlclient (thermostat/motion.rs), as MQTT's set/motion; reads
 ///           false
 ///   0x1hhf  hourly forecast, hour hh (0-23): f = 0 its time (UTCTime; none
 ///           leaves the hour out), 1 temperature (int16), 2 humidity (uint8)
@@ -847,18 +847,18 @@ impl Nest {
             SCREEN_TIMEOUT_ENDPOINT => (
                 "Screen timeout",
                 SECONDS,
-                *crate::screen::SECONDS.start() as f32,
-                *crate::screen::SECONDS.end() as f32,
-                crate::screen::seconds(&dev) as f64,
+                *crate::nlclient::screen::SECONDS.start() as f32,
+                *crate::nlclient::screen::SECONDS.end() as f32,
+                crate::nlclient::screen::seconds(&dev) as f64,
             ),
             SCREEN_BRIGHTNESS_ENDPOINT => {
-                let (percent, _) = crate::brightness::reported(&dev, self.bridge.brightness.shown());
+                let (percent, _) = crate::nlclient::brightness::reported(&dev, self.bridge.brightness.shown());
                 (
                     "Screen brightness",
                     PERCENT,
-                    *crate::brightness::PERCENTS.start() as f32,
-                    *crate::brightness::PERCENTS.end() as f32,
-                    percent.unwrap_or(crate::brightness::DEFAULT_PERCENT) as f64,
+                    *crate::nlclient::brightness::PERCENTS.start() as f32,
+                    *crate::nlclient::brightness::PERCENTS.end() as f32,
+                    percent.unwrap_or(crate::nlclient::brightness::DEFAULT_PERCENT) as f64,
                 )
             }
             HOT_WATER_BOOST_ENDPOINT => {
@@ -867,9 +867,17 @@ impl Nest {
             }
             AUX_LOCKOUT_ENDPOINT | COMPRESSOR_LOCKOUT_ENDPOINT => {
                 let (description, key, (low, high)) = if endpoint == AUX_LOCKOUT_ENDPOINT {
-                    ("Aux heat lockout temperature", "heat_pump_aux_threshold", crate::commands::AUX_LOCKOUT)
+                    (
+                        "Aux heat lockout temperature",
+                        "heat_pump_aux_threshold",
+                        crate::thermostat::commands::AUX_LOCKOUT,
+                    )
                 } else {
-                    ("Compressor lockout temperature", "heat_pump_comp_threshold", crate::commands::COMPRESSOR_LOCKOUT)
+                    (
+                        "Compressor lockout temperature",
+                        "heat_pump_comp_threshold",
+                        crate::thermostat::commands::COMPRESSOR_LOCKOUT,
+                    )
                 };
                 let celsius = number(self.view().state.get(key)).unwrap_or(high);
                 (description, CELSIUS, low as f32, high as f32, celsius)
@@ -880,13 +888,14 @@ impl Nest {
                 } else {
                     ("Temperature lock high", "temperature_lock_high")
                 };
-                let (low, high) = crate::commands::LOCK;
+                let (low, high) = crate::thermostat::commands::LOCK;
                 let celsius = number(self.view().state.get(key)).unwrap_or(low);
                 (description, CELSIUS, low as f32, high as f32, celsius)
             }
             HEAT_PUMP_BALANCE_ENDPOINT => {
                 let level = dev.get("heatpump_savings").and_then(Json::as_str).unwrap_or("off");
-                let index = crate::commands::HEAT_PUMP_BALANCE.iter().position(|l| *l == level).unwrap_or(0);
+                let index =
+                    crate::thermostat::commands::HEAT_PUMP_BALANCE.iter().position(|l| *l == level).unwrap_or(0);
                 ("Heat Pump Balance", NO_UNITS, 0.0, 3.0, index as f64)
             }
             _ => ("Target humidity", PERCENT, 10.0, 60.0, number(dev.get("target_humidity")).unwrap_or(35.0)),
@@ -968,7 +977,10 @@ impl Nest {
                 self.apply("temperature_lock_high", &v.to_string())
             }
             (0x0055, Value::F32(v)) if endpoint == HEAT_PUMP_BALANCE_ENDPOINT => {
-                match crate::commands::HEAT_PUMP_BALANCE.get(v as usize).filter(|_| v.fract() == 0.0 && v >= 0.0) {
+                match crate::thermostat::commands::HEAT_PUMP_BALANCE
+                    .get(v as usize)
+                    .filter(|_| v.fract() == 0.0 && v >= 0.0)
+                {
                     Some(level) => self.apply("heatpump_savings", level),
                     None => status::INVALID_VALUE,
                 }
@@ -1195,7 +1207,7 @@ impl Clusters for Nest {
             // Percent, in halves.
             (POWER, 0x0021) => {
                 let volts = number(self.view().dev.get("battery_level"));
-                Some(Value::U8(volts.map_or(0xFF, |v| crate::power::percent(v) * 2)))
+                Some(Value::U8(volts.map_or(0xFF, |v| crate::system::power::percent(v) * 2)))
             }
             (IDENTIFY, 0x0000) => Some(Value::U16(0)),
             (THERMOSTAT, a) => self.thermostat(a),
@@ -1209,7 +1221,9 @@ impl Clusters for Nest {
                 Some(Value::Enum8(u8::from(fahrenheit)))
             }
             // The keypad lockout: the temperature lock, level 1 when on.
-            (DISPLAY, 0x0001) => Some(Value::Enum8(u8::from(truthy(self.view().dev.get(crate::commands::LOCK_ON))))),
+            (DISPLAY, 0x0001) => {
+                Some(Value::Enum8(u8::from(truthy(self.view().dev.get(crate::thermostat::commands::LOCK_ON)))))
+            }
             (LOCK, LOCK_PIN) => Some(Value::Str(String::new())),
             (HUMIDITY, 0x0000) => {
                 let humidity = number(self.view().dev.get("current_humidity"));
@@ -1239,7 +1253,7 @@ impl Clusters for Nest {
             (BINARY_OUTPUT, 0x0055) => self.switch(endpoint).map(|(key, _)| {
                 Value::Bool(match key {
                     "screen_brightness_auto" => {
-                        crate::brightness::reported(&self.view().dev, self.bridge.brightness.shown()).1
+                        crate::nlclient::brightness::reported(&self.view().dev, self.bridge.brightness.shown()).1
                     }
                     "schedule_enabled" | "hold" => truthy(self.view().state.get(key)),
                     _ => bridge::switch_on(&self.view().dev, key),
@@ -1322,7 +1336,7 @@ mod tests {
     use crate::fields;
 
     fn nest(dev: Fields, sh: Fields) -> Nest {
-        let bridge = crate::bridge::tests::test_bridge();
+        let bridge = crate::thermostat::bridge::tests::test_bridge();
         bridge.store.merge(&format!("device.{}", bridge.serial), &dev, 0, 0, true);
         bridge.store.merge(&format!("shared.{}", bridge.serial), &sh, 0, 0, true);
         Nest::new(bridge)
@@ -1792,7 +1806,7 @@ mod tests {
         assert_eq!(n.read(40, ANALOG_OUTPUT, 0x0075), Some(Value::Enum16(SECONDS)));
         assert_eq!(n.write(40, ANALOG_OUTPUT, 0x0055, Value::F32(119.6)), status::SUCCESS);
         assert_eq!(n.read(40, ANALOG_OUTPUT, 0x0055), Some(Value::F32(120.0)));
-        assert_eq!(n.view().dev[crate::screen::TIMEOUT], 120);
+        assert_eq!(n.view().dev[crate::nlclient::screen::TIMEOUT], 120);
         for bad in [5.0, 601.0] {
             assert_eq!(n.write(40, ANALOG_OUTPUT, 0x0055, Value::F32(bad)), status::INVALID_VALUE, "{bad}");
         }
@@ -1800,7 +1814,7 @@ mod tests {
         assert_eq!(n.read(41, BINARY_OUTPUT, 0x0055), Some(Value::Bool(false)));
         assert_eq!(n.write(41, BINARY_OUTPUT, 0x0055, Value::Bool(true)), status::SUCCESS);
         assert_eq!(n.read(41, BINARY_OUTPUT, 0x0055), Some(Value::Bool(true)));
-        assert_eq!(crate::screen::milliseconds(&n.view().dev), Some(crate::screen::ALWAYS_ON_MS));
+        assert_eq!(crate::nlclient::screen::milliseconds(&n.view().dev), Some(crate::nlclient::screen::ALWAYS_ON_MS));
         assert!(n.reported().contains(&(40, ANALOG_OUTPUT, &[0x0055][..])));
         assert!(n.reported().contains(&(41, BINARY_OUTPUT, &[0x0055][..])));
     }
@@ -1819,16 +1833,16 @@ mod tests {
         assert_eq!(n.read(42, ANALOG_OUTPUT, 0x0055), Some(Value::F32(66.0)));
         assert_eq!(n.write(42, ANALOG_OUTPUT, 0x0055, Value::F32(39.6)), status::SUCCESS);
         assert_eq!(n.read(42, ANALOG_OUTPUT, 0x0055), Some(Value::F32(40.0)));
-        assert_eq!(crate::brightness::request(&n.view().dev).as_deref(), Some("40"));
+        assert_eq!(crate::nlclient::brightness::request(&n.view().dev).as_deref(), Some("40"));
         for bad in [-1.0, 101.0] {
             assert_eq!(n.write(42, ANALOG_OUTPUT, 0x0055, Value::F32(bad)), status::INVALID_VALUE, "{bad}");
         }
         assert_eq!(n.write(43, BINARY_OUTPUT, 0x0055, Value::Bool(true)), status::SUCCESS);
         assert_eq!(n.read(43, BINARY_OUTPUT, 0x0055), Some(Value::Bool(true)));
         assert_eq!(n.read(42, ANALOG_OUTPUT, 0x0055), Some(Value::F32(40.0)), "the manual percentage, kept");
-        assert_eq!(crate::brightness::request(&n.view().dev).as_deref(), Some("auto"));
+        assert_eq!(crate::nlclient::brightness::request(&n.view().dev).as_deref(), Some("auto"));
         // What the unit shows wins, as its state file reports it.
-        n.bridge.brightness.set_shown(Some(crate::brightness::Shown::Percent(70)));
+        n.bridge.brightness.set_shown(Some(crate::nlclient::brightness::Shown::Percent(70)));
         assert_eq!(n.read(43, BINARY_OUTPUT, 0x0055), Some(Value::Bool(false)));
         assert_eq!(n.read(42, ANALOG_OUTPUT, 0x0055), Some(Value::F32(70.0)));
         assert!(n.reported().contains(&(42, ANALOG_OUTPUT, &[0x0055][..])));
@@ -2138,7 +2152,7 @@ mod tests {
         // Emergency heat: SystemMode 0x05, which heat ends.
         assert_eq!(n.write(1, THERMOSTAT, 0x001C, Value::Enum8(0x05)), status::SUCCESS);
         n.bridge.store.merge("shared.S", &fields! {"target_change_pending" => false}, 0, 0, true);
-        crate::bridge::tests::eventually(|| n.read(1, THERMOSTAT, 0x001C) == Some(Value::Enum8(0x05)));
+        crate::thermostat::bridge::tests::eventually(|| n.read(1, THERMOSTAT, 0x001C) == Some(Value::Enum8(0x05)));
         assert_eq!(n.read(53, BINARY_OUTPUT, 0x0055), Some(Value::Bool(true)));
         assert_eq!(n.write(1, THERMOSTAT, 0x001C, Value::Enum8(0x04)), status::SUCCESS);
         assert_eq!(n.read(1, THERMOSTAT, 0x001C), Some(Value::Enum8(0x04)));
@@ -2253,7 +2267,7 @@ mod tests {
         let n = nest(fields! {"temperature_scale" => "C"}, fields! {"can_heat" => true});
         let (mut rx, _sub) = n.bridge.store.subscribe();
         let device = format!("device.{}", n.bridge.serial);
-        let resent = |rx: &mut tokio::sync::mpsc::Receiver<Vec<crate::store::Object>>| {
+        let resent = |rx: &mut tokio::sync::mpsc::Receiver<Vec<crate::cloud::store::Object>>| {
             std::iter::from_fn(|| rx.try_recv().ok()).flatten().filter(|o| o.key == device).count()
         };
         assert_eq!(n.command(1, IDENTIFY, 0x00, &[0, 0]), status::SUCCESS.into());
@@ -2291,7 +2305,7 @@ mod tests {
         let n = nest(fields! {}, fields! {});
         assert_eq!(n.read(1, WEATHER, MOTION), Some(Value::Bool(false)));
         assert_ne!(n.write(1, WEATHER, MOTION, Value::Bool(true)), status::SUCCESS, "no backplate UART");
-        let (motion, sent) = crate::motion::counting();
+        let (motion, sent) = crate::thermostat::motion::counting();
         let _ = n.bridge.motion.set(motion);
         assert_eq!(n.write(1, WEATHER, MOTION, Value::Bool(false)), status::SUCCESS);
         assert_eq!(sent.load(Ordering::Relaxed), 0, "false reports nothing");
@@ -2331,7 +2345,7 @@ mod tests {
         let without = nest(fields! {}, fields! {});
         assert!(without.attributes(TEMPERATURE_SOURCE_ENDPOINT, BINARY_INPUT).is_none());
 
-        let bridge = crate::bridge::tests::test_bridge();
+        let bridge = crate::thermostat::bridge::tests::test_bridge();
         bridge.store.merge(&format!("link.{}", bridge.serial), &fields! {"structure" => "structure.home"}, 0, 0, false);
         let dir = std::env::temp_dir().join(format!("nestlocal-zb-source-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2372,7 +2386,10 @@ mod tests {
         assert_eq!(n.read(1, THERMOSTAT, 0x0001), Some(Value::I16(-340)));
         assert_eq!(answer(), None, "an answer without humidity");
         assert_eq!(n.write(1, WEATHER, OUTDOOR_HUMIDITY, Value::U8(82)), status::SUCCESS);
-        assert_eq!(answer(), Some(crate::json::canonical(json!({"current": {"temp_c": -3.4, "humidity": 82.0}}))));
+        assert_eq!(
+            answer(),
+            Some(crate::cloud::json::canonical(json!({"current": {"temp_c": -3.4, "humidity": 82.0}})))
+        );
         // Written over the air, with the manufacturer code: the conditions,
         // the first hour and the first day (1790679723 is 2026-09-29 11:02:03 UTC).
         let utc = |unix: u32| (unix - 946_684_800).to_le_bytes();
@@ -2395,7 +2412,7 @@ mod tests {
         assert_eq!(serve(&n, 1, WEATHER, &frame), Some(vec![0x1C, 0xD6, 0x10, 7, 0x04, 0x00]));
         assert_eq!(
             answer(),
-            Some(crate::json::canonical(json!({
+            Some(crate::cloud::json::canonical(json!({
                 "current": {"temp_c": -3.4, "humidity": 82.0, "icon": "partlycloudy", "sunrise": 1790679723_i64, "sunset": 1790722504_i64},
                 "forecast": {
                     "hourly": [{"hour": 1, "time": 1790697600_i64, "temp_c": 22.8, "humidity": 66.0}],

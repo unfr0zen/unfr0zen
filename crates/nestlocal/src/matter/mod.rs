@@ -86,9 +86,9 @@ use rs_matter::utils::select::Coalesce;
 use rs_matter::{clusters, devices, BasicCommData, Matter, MATTER_PORT};
 use serde_json::Value;
 
-use crate::bridge::{self, Bridge};
-use crate::json::{number, sprint, truthy, Fields};
+use crate::cloud::json::{number, sprint, truthy, Fields};
 use crate::logf;
+use crate::thermostat::bridge::{self, Bridge};
 
 use extras::{
     Backplate, Battery, Display, ExternalTemperature, Fan, FanSchedule, FanTimer, HeatPump, HeatPumpSettings,
@@ -137,7 +137,7 @@ impl Nest {
     /// whether it is automatic.
     pub fn brightness(&self) -> (Option<i64>, bool) {
         let dev = self.bridge.buckets().get("device").cloned().unwrap_or_default();
-        crate::brightness::reported(&dev, self.bridge.brightness.shown())
+        crate::nlclient::brightness::reported(&dev, self.bridge.brightness.shown())
     }
 
     /// The buckets and the computed state, as of now.
@@ -246,7 +246,7 @@ pub fn sleep_blocked() -> bool {
     SLEEP_BLOCKED.load(std::sync::atomic::Ordering::SeqCst)
         || ble::sleep_blocked()
         || ota::busy()
-        || (THREAD_REQUIRED.load(std::sync::atomic::Ordering::SeqCst) && !crate::thread_sleep::ready())
+        || (THREAD_REQUIRED.load(std::sync::atomic::Ordering::SeqCst) && !crate::system::thread_sleep::ready())
 }
 
 /// The first wait before Matter starts again after stopping, doubled on
@@ -487,7 +487,7 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
     let attestation = attestation::of(crate::device::current().name);
     let installed = nest.bridge.updates().and_then(|u| u.installed()).unwrap_or("").to_string();
     let info: &'static BasicInfoConfig = Box::leak(Box::new(BasicInfoConfig {
-        vid: crate::package::VENDOR,
+        vid: crate::update::package::VENDOR,
         pid: attestation.product,
         hw_ver: crate::device::current().generation.into(),
         hw_ver_str: leak(crate::device::current().generation.to_string()),
@@ -521,7 +521,7 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
             nest.bridge.matter_labelled();
         }
     }
-    if let Err(e) = crate::settings_ui::matter_codes(&comm, info.pid, DiscoveryCapabilities::IP) {
+    if let Err(e) = crate::nlclient::settings_ui::matter_codes(&comm, info.pid, DiscoveryCapabilities::IP) {
         logf!("matter UI: {e}");
     }
 
@@ -707,7 +707,7 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
                 } else {
                     DiscoveryCapabilities::IP
                 };
-                if let Err(e) = crate::settings_ui::matter_codes(&comm, info.pid, capabilities) {
+                if let Err(e) = crate::nlclient::settings_ui::matter_codes(&comm, info.pid, capabilities) {
                     logf!("matter UI: {e}");
                 }
             }
@@ -743,19 +743,19 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
                     }
                 }
             }
-            let reset = crate::settings_ui::take_request("matter-reset");
+            let reset = crate::nlclient::settings_ui::take_request("matter-reset");
             if reset {
                 SLEEP_BLOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
-                crate::settings_ui::status("matter", "Removing controllers...");
+                crate::nlclient::settings_ui::status("matter", "Removing controllers...");
                 for index in replacement.forget(&matter, &kv, &im).await.inspect_err(|_| {
-                    crate::settings_ui::status("matter", "Unavailable. Could not forget controllers.");
+                    crate::nlclient::settings_ui::status("matter", "Unavailable. Could not forget controllers.");
                 })? {
                     im.notify_fabric_removed(index);
                 }
                 im.notify_all_changed();
                 let _ = refresh_mdns.try_send(());
             }
-            let requested = crate::settings_ui::take_request("matter");
+            let requested = crate::nlclient::settings_ui::take_request("matter");
             if requested && !reset {
                 SLEEP_BLOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
                 replacement.begin(&matter, &kv)?;
@@ -778,7 +778,7 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
                 std::sync::atomic::Ordering::SeqCst,
             );
             let paired = pairing::has_committed_fabrics(&matter, &kv)?;
-            crate::settings_ui::status(
+            crate::nlclient::settings_ui::status(
                 "matter",
                 if matches!(matter.comm_window_state(), CommWindowState::Closed) {
                     if paired {
@@ -1471,7 +1471,7 @@ impl log::Log for Log {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::json::Fields;
+    use crate::cloud::json::Fields;
     use rs_matter::dm::{
         AttrDetails, AttrId, ClusterId, CmdDetails, EmptyHandler, EndptId, EventId, EventNumber, InvokeContext,
         MatchContext, Metadata, OperationContext, OwnAttrChangeNotifier, OwnEventEmitter, ReadContext, WriteContext,
@@ -1497,7 +1497,7 @@ mod tests {
 
     /// The unit with these buckets, as the cluster handlers see it.
     pub(super) fn nest(dev: Fields, sh: Fields) -> Arc<Nest> {
-        let bridge = crate::bridge::tests::test_bridge();
+        let bridge = crate::thermostat::bridge::tests::test_bridge();
         bridge.store.merge(&format!("device.{}", bridge.serial), &dev, 0, 0, true);
         bridge.store.merge(&format!("shared.{}", bridge.serial), &sh, 0, 0, true);
         Arc::new(Nest { bridge })
@@ -1732,7 +1732,9 @@ mod tests {
         assert!(after.windows(2).all(|pair| pair[0] < pair[1]));
         for &(id, key, _) in extras::BOILER_TEMPERATURES {
             assert!(!before.contains(&id) && after.contains(&id));
-            assert!(crate::opentherm::METRICS.iter().any(|metric| metric.key == key && metric.unit == "°C"));
+            assert!(crate::thermostat::opentherm::METRICS
+                .iter()
+                .any(|metric| metric.key == key && metric.unit == "°C"));
         }
     }
 

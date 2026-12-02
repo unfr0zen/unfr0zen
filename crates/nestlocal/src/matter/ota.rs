@@ -4,11 +4,11 @@
 //! unit asks it for an image newer than the unfr0zen it runs (Basic
 //! Information's SoftwareVersion, update::matter_version), downloads it over
 //! BDX and, once the provider says to apply it, gives this unit's bundle to
-//! the update engine (update.rs), which checks it against its manifest and
+//! the update engine (update/), which checks it against its manifest and
 //! the release key, then restarts. After the restart it tells the provider
 //! the update was applied.
 //!
-//! The image is the release's package for this unit's device (package.rs),
+//! The image is the release's package for this unit's device (update/package.rs),
 //! the one MQTT's updates install too: each generation is a product of its
 //! own, so the provider offers it its own device's.
 
@@ -29,7 +29,7 @@ use rs_matter::Matter;
 use serde::{Deserialize, Serialize};
 
 use crate::logf;
-use crate::package::{Expected, Unwrap};
+use crate::update::package::{Expected, Unwrap};
 use crate::update::{self, Updates};
 
 /// The endpoint the requestor is on.

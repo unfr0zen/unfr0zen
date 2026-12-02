@@ -1,0 +1,632 @@
+use super::*;
+use crate::cloud::store::tests::temp_store;
+use crate::cloud::weather::Outdoor;
+use crate::fields;
+use crate::thermostat::bridge::tests::{obj, test_bridge};
+use crate::thermostat::bridge::{state, switch_on};
+use crate::thermostat::naming::Naming;
+use serde_json::json;
+
+#[test]
+fn only_the_supply_limit_command_is_kept_from_retained_replays() {
+    let b = test_bridge();
+    assert!(b.supply_command("nestlocal/S/set/opentherm_live_supply_limit"));
+    for topic in [
+        "nestlocal/T/set/opentherm_live_supply_limit",
+        "nestlocal/S/set/mode",
+        "nestlocal/S/set/opentherm_hot_water_target",
+        "homeassistant/status",
+    ] {
+        assert!(!b.supply_command(topic), "{topic}");
+    }
+}
+
+#[test]
+fn mqtt_targets_follow_the_active_eco_limits() {
+    let b = test_bridge();
+    let mut dev = obj(json!({
+        "away_temperature_low": 16,
+        "away_temperature_high": 29,
+        "away_temperature_low_enabled": true,
+        "away_temperature_high_enabled": true,
+    }));
+    let mut sh = obj(json!({
+        "target_temperature": 22, "target_temperature_low": 20, "target_temperature_high": 24,
+    }));
+    for (mode, preset, cool_enabled, targets) in [
+        ("range", "schedule", true, [json!(22), json!(20), json!(24)]),
+        ("range", "manual-eco", true, [json!(22), json!(16), json!(29)]),
+        ("range", "auto-eco", false, [json!(22), json!(16), Value::Null]),
+        ("range", "schedule", false, [json!(22), json!(20), json!(24)]),
+        ("heat", "manual-eco", true, [json!(16), json!(20), json!(24)]),
+        ("cool", "manual-eco", true, [json!(29), json!(20), json!(24)]),
+        ("cool", "manual-eco", false, [Value::Null, json!(20), json!(24)]),
+    ] {
+        dev.insert("eco".into(), json!({"mode": preset}));
+        dev.insert("away_temperature_high_enabled".into(), cool_enabled.into());
+        sh.insert("target_temperature_type".into(), mode.into());
+        let shown = b.shown(&dev, &sh);
+        for (key, target) in ["target", "target_low", "target_high"].into_iter().zip(targets) {
+            assert_eq!(shown[key], target, "{mode}, {preset}, {key}");
+        }
+    }
+}
+
+#[test]
+fn time_answers() {
+    let b = test_bridge();
+    let mut answered = b.mqtt.time_ok_rx.lock().unwrap().take().unwrap();
+    let now = || format!("{:.3}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64());
+    b.time_answer(&now()).unwrap();
+    assert!(answered.try_recv().is_err(), "took an answer nobody asked for");
+    *b.mqtt.time_asked.lock().unwrap() = Some(SystemTime::now() - Duration::from_secs(10));
+    b.time_answer(&now()).unwrap();
+    assert!(answered.try_recv().is_err(), "took a late answer");
+    *b.mqtt.time_asked.lock().unwrap() = Some(SystemTime::now());
+    b.time_answer(&now()).unwrap();
+    assert!(answered.try_recv().is_ok(), "did not take a prompt answer");
+    assert!(b.time_answer("unavailable").is_err(), "took a payload that is not a time");
+}
+
+#[test]
+fn discovery_follows_the_equipment() {
+    let b = test_bridge();
+    let dev = obj(json!({"has_fan": true, "temperature_scale": "F", "model_version": "Display-3.4"}));
+    let sh = obj(json!({"can_heat": true, "can_cool": false}));
+    b.announce(&dev, &sh);
+    let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
+    let climate: Value = serde_json::from_str(&configs["homeassistant/climate/nestlocal_s/thermostat/config"]).unwrap();
+    assert_eq!(climate["modes"], json!(["off", "heat"]));
+    assert_eq!(climate["precision"], json!(0.1));
+    assert_eq!(climate["temp_step"], json!(1));
+    assert_eq!(climate["name"], Value::Null);
+    assert!(climate.get("state_topic").is_none() && climate.get("temperature_low_command_topic").is_none());
+    assert!(configs.contains_key("homeassistant/binary_sensor/nestlocal_s/heating/config"));
+    assert!(!configs.contains_key("homeassistant/binary_sensor/nestlocal_s/cooling/config"));
+    assert!(configs.contains_key("homeassistant/select/nestlocal_s/fan_timer_duration/config"));
+    let eco: Value =
+        serde_json::from_str(&configs["homeassistant/number/nestlocal_s/away_temperature_low/config"]).unwrap();
+    assert_eq!(
+        (&eco["unit_of_measurement"], &eco["device_class"]),
+        (&json!("°C"), &json!("temperature")),
+        "Home Assistant shows it in its own unit"
+    );
+    assert_eq!(eco["step"], json!(1), "Home Assistant takes the step in its own unit");
+}
+
+#[test]
+fn the_hot_water_schedule_shows_only_on_a_unit_with_hot_water() {
+    let b = test_bridge();
+    let sent = |b: &Bridge| b.mqtt.hot_water_times.lock().unwrap().clone();
+    let interval = json!({"start_day": 0, "start_time": 21600, "end_day": 0, "end_time": 28800});
+    b.store.merge(
+        "custom_schedule.hotwater",
+        &fields! {"mode" => "hotwater", "intervals" => json!([interval])},
+        0,
+        0,
+        true,
+    );
+    b.publish_hot_water_times(&Fields::new());
+    assert_eq!(sent(&b), None, "not remembered as sent while not connected");
+    let (client, _connection) = client::Client::connected_for_tests();
+    let _ = b.mqtt.client.set(client);
+    b.publish_hot_water_times(&Fields::new());
+    assert_eq!(sent(&b).as_deref(), Some(""), "cleared without hot water control");
+    b.publish_hot_water_times(&fields! {"has_hot_water_control" => true});
+    let shown: Value = serde_json::from_str(&sent(&b).unwrap()).unwrap();
+    assert_eq!(shown["days"]["mon"], json!([{"on": "06:00", "off": "08:00"}]));
+    b.store.merge("custom_schedule.hotwater", &fields! {"mode" => "heat"}, 0, 0, true);
+    b.publish_hot_water_times(&fields! {"has_hot_water_control" => true});
+    assert_eq!(sent(&b).as_deref(), Some(""), "cleared without the schedule");
+}
+
+#[test]
+fn a_boost_stepping_down_or_ending_is_seen_once() {
+    let now = chrono::Utc::now().timestamp();
+    let boost = |left: i64| obj(json!({"hot_water_boost_time_to_end": now + left}));
+    let mut seen = None;
+    assert!(!boost_stepped(&boost(2220), &mut seen), "the first look");
+    assert!(!boost_stepped(&boost(2210), &mut seen), "37 min shown still");
+    assert!(boost_stepped(&boost(2160), &mut seen), "down to 36 min");
+    assert!(!boost_stepped(&boost(2150), &mut seen));
+    assert!(boost_stepped(&boost(-1), &mut seen), "ended");
+    assert!(!boost_stepped(&Fields::new(), &mut seen), "none, as before");
+}
+
+#[test]
+fn hot_water_controls_come_with_the_equipment_and_read_its_fields() {
+    let announced = |dev: Fields| {
+        let b = test_bridge();
+        b.announce(&dev, &Fields::new());
+        let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
+        [("number", "hot_water_boost"), ("switch", "hot_water_schedule")]
+            .map(|(component, key)| configs.keys().any(|t| t.contains(component) && t.contains(key)))
+    };
+    assert_eq!(announced(Fields::new()), [false, false]);
+    assert_eq!(announced(obj(json!({"has_hot_water_control": true}))), [true, true]);
+
+    let now = chrono::Utc::now().timestamp();
+    let read = |dev: Value| {
+        let s = state(&obj(dev), &Fields::new());
+        (s["hot_water_boost"].as_i64().unwrap(), s["hot_water_schedule"].as_bool().unwrap())
+    };
+    assert_eq!(read(json!({})), (0, true), "a unit that has said nothing follows its schedule");
+    assert_eq!(read(json!({"hot_water_mode": "off", "hot_water_boost_time_to_end": 0})), (0, false));
+    for (left, shown) in [(60, 1), (90, 2), (1800, 30), (1830, 31), (2220, 37), (4500, 75), (90000, 1500)] {
+        assert_eq!(read(json!({"hot_water_boost_time_to_end": now + left})).0, shown, "{left} s left");
+    }
+    assert_eq!(read(json!({"hot_water_boost_time_to_end": now - 5})).0, 0, "a boost that ended");
+    assert!(switch_on(&obj(json!({"hot_water_boost_time_to_end": now + 60})), "hot_water_boost"));
+    assert!(!switch_on(&obj(json!({"hot_water_mode": "off"})), "hot_water_schedule"));
+    assert!(switch_on(&obj(json!({"learning_mode": true})), "learning_mode"));
+}
+
+/// Equipment with everything discovery can announce.
+fn everything() -> (Fields, Fields) {
+    (
+        obj(json!({"has_fan": true, "has_air_filter": true, "has_hot_water_control": true, "has_humidifier": true,
+                "has_dehumidifier": true, "has_x2_heat": true, "has_x3_heat": true, "has_aux_heat": true,
+                "has_alt_heat": true, "has_x2_alt_heat": true, "has_emer_heat": true, "has_x2_cool": true,
+                "has_x3_cool": true, "fan_timer_duration": 900, "filter_runtime_sec": 7200,
+                "fan_mode": "duty-cycle", "fan_duty_cycle": 1800, "fan_duty_start_time": 0,
+                "fan_duty_end_time": 82800, "temperature_scale": "C", "has_heat_pump": true,
+                "heat_pump_aux_threshold": 4.5, "heat_pump_aux_threshold_enabled": true,
+                "heat_pump_comp_threshold": -31.5, "heat_pump_comp_threshold_enabled": false,
+                "heatpump_savings": "balanced", "emer_heat_enable": false})),
+        obj(json!({"can_heat": true, "can_cool": true, "target_temperature_type": "range"})),
+    )
+}
+
+#[test]
+fn every_entity_reads_the_state_and_commands_what_commands_take() {
+    let b = test_bridge();
+    let (dev, sh) = everything();
+    b.store.merge("device.S", &dev, 0, 0, true);
+    b.store.merge("shared.S", &sh, 0, 0, true);
+    b.store.merge(
+        "schedule.S",
+        &fields! {"schedule_mode" => "RANGE", "days" => json!({"0":{"0":{"time":0,"temp-min":18,"temp-max":25}}})},
+        0,
+        0,
+        true,
+    );
+    b.announce(&dev, &sh);
+    let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
+    let s = b.shown(&dev, &sh);
+    let mut ids = std::collections::BTreeSet::new();
+    for (topic, config) in &configs {
+        let c: Value = serde_json::from_str(config).unwrap();
+        let id = c["unique_id"].as_str().unwrap();
+        assert!(ids.insert(id.to_string()), "{topic}: unique_id {id} used twice");
+        let component = topic.split('/').nth(1).unwrap();
+        assert_eq!(c["default_entity_id"], json!(format!("{component}.{id}")), "{topic}");
+        assert!(c.get("object_id").is_none(), "{topic}");
+        let key = id.strip_prefix("nestlocal_s_").unwrap_or_else(|| panic!("{topic}: unique_id {id}"));
+        assert!(topic.ends_with(&format!("/nestlocal_s/{key}/config")), "{topic}");
+        assert_eq!(c["availability_topic"], json!("nestlocal/S/availability"), "{topic}");
+        assert_eq!(c["qos"], json!(1), "{topic}: commands the broker queues while the unit is away");
+        assert_eq!(c["device"]["identifiers"], json!(["nestlocal_s"]), "{topic}");
+        for (k, v) in c.as_object().unwrap() {
+            let Some(v) = v.as_str() else { continue };
+            // Every key a template reads, the state has.
+            for (i, _) in v.match_indices("value_json.") {
+                let field: String = v[i + 11..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                assert!(s.contains_key(&field), "{topic}: {k} reads {field}, which the state lacks");
+            }
+            if k.ends_with("state_topic") {
+                assert_eq!(v, "nestlocal/S/state", "{topic}: {k}");
+            }
+            // Every command topic names a command (for a payload the
+            // entity would send).
+            if k.ends_with("command_topic") {
+                let name = v.strip_prefix("nestlocal/S/set/").unwrap_or_else(|| panic!("{topic}: {k} {v}"));
+                let arg = match name {
+                    "mode" => "heat",
+                    "preset" => "eco",
+                    "fan_mode" => "auto",
+                    "fan_timer_duration" | "fan_schedule_minutes" | "hold_duration" => "30",
+                    "fan_schedule_start" | "fan_schedule_end" => "07:00",
+                    "temperature_scale" => "F",
+                    "target_humidity" => "40",
+                    "screen_timeout" | "screen_brightness" => "60",
+                    "clear_schedule" | "wake_screen" | "motion" => "PRESS",
+                    n if n.ends_with("_enabled") => "ON",
+                    "away_temperature_high" => "28",
+                    "heat_pump_aux_threshold" => "5",
+                    "heat_pump_comp_threshold" => "-10",
+                    "heatpump_savings" => "max-savings",
+                    // Locking takes a PIN set first.
+                    "temperature_lock" => "OFF",
+                    "temperature_lock_pin" => "1234",
+                    n if n.starts_with("target")
+                        || n.starts_with("away_temperature_")
+                        || n.starts_with("temperature_lock_") =>
+                    {
+                        "20"
+                    }
+                    _ => "ON",
+                };
+                if matches!(name, "hold" | "hold_duration" | "schedule_enabled") {
+                    let arg = c.get("payload_press").and_then(Value::as_str).unwrap_or(arg);
+                    assert!(b.apply("test", name, arg).is_ok(), "{topic}: {name} {arg}");
+                } else {
+                    assert!(b.fields(name, arg).is_ok(), "{topic}: {k} {name} {arg}: {:?}", b.fields(name, arg));
+                }
+            }
+        }
+    }
+    // Every select's options are ones its command takes, and the state
+    // shows the unit's own value as one of them.
+    for (topic, config) in configs.iter().filter(|(topic, _)| topic.starts_with("homeassistant/select/")) {
+        let select: Value = serde_json::from_str(config).unwrap();
+        let name = select["command_topic"].as_str().unwrap().strip_prefix("nestlocal/S/set/").unwrap();
+        let options = select["options"].as_array().unwrap();
+        for option in options {
+            assert!(b.fields(name, option.as_str().unwrap()).is_ok(), "{topic}: {option}");
+        }
+        assert!(options.contains(&s[name]), "{topic}: state {}", s[name]);
+    }
+    assert_eq!(s["filter_runtime_h"], json!(2));
+}
+
+#[test]
+fn the_themes_are_a_select_whose_options_follow_the_folder() {
+    let b = test_bridge();
+    let (dev, sh) = everything();
+    let themes = Arc::new(crate::nlclient::theme::Catalog::default());
+    b.attach_themes(themes.clone());
+    let select = |b: &Bridge| -> Value {
+        *b.mqtt.announced.lock().unwrap() = None;
+        b.announce(&dev, &sh);
+        let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
+        serde_json::from_str(&configs["homeassistant/select/nestlocal_s/theme/config"]).unwrap()
+    };
+    assert_eq!(select(&b)["options"], json!([]), "none known before the theme thread reports");
+    // The test catalog is filled as the theme thread fills it.
+    let offered = |extra: bool| {
+        let mut v = vec![("stock".to_string(), "Stock".to_string()), ("lcd".to_string(), "LCD".to_string())];
+        if extra {
+            v.push(("analog".to_string(), "Analog".to_string()));
+        }
+        v
+    };
+    crate::nlclient::theme::tests::set(&themes, offered(false), "lcd");
+    let config = select(&b);
+    assert_eq!(config["options"], json!(["Stock", "LCD"]));
+    assert_eq!(config["command_topic"], json!("nestlocal/S/set/theme"));
+    let s = b.shown(&dev, &sh);
+    assert_eq!(s["theme"], json!("LCD"));
+    assert_eq!(s["themes"], json!([{"id": "stock", "label": "Stock"}, {"id": "lcd", "label": "LCD"}]));
+    assert!(config["options"].as_array().unwrap().contains(&s["theme"]));
+    crate::nlclient::theme::tests::set(&themes, offered(true), "lcd");
+    assert_eq!(select(&b)["options"], json!(["Stock", "LCD", "Analog"]), "a theme added is offered");
+}
+
+#[test]
+fn the_state_shows_the_brightness_the_unit_shows_else_the_fields() {
+    let b = test_bridge();
+    let dev = obj(json!({crate::nlclient::brightness::PERCENT: 30, crate::nlclient::brightness::AUTO: false}));
+    let shown = |b: &Bridge| {
+        let s = b.shown(&dev, &Fields::new());
+        (s["screen_brightness"].clone(), s["screen_brightness_auto"].clone())
+    };
+    assert_eq!(shown(&b), (json!(30), json!(false)));
+    b.brightness.set_shown(Some(crate::nlclient::brightness::Shown::Auto));
+    assert_eq!(shown(&b), (json!(30), json!(true)));
+    b.brightness.set_shown(Some(crate::nlclient::brightness::Shown::Percent(90)));
+    assert_eq!(shown(&b), (json!(90), json!(false)));
+    assert_eq!(b.shown(&Fields::new(), &Fields::new())["screen_brightness"], json!(90));
+    b.brightness.set_shown(None);
+    assert_eq!(b.shown(&Fields::new(), &Fields::new())["screen_brightness"], Value::Null, "nothing set or shown");
+    assert_eq!(b.shown(&Fields::new(), &Fields::new())["screen_brightness_auto"], json!(true));
+}
+
+#[test]
+fn the_state_shows_the_battery_percentage_and_outside_power() {
+    let b = test_bridge();
+    let shown = |b: &Bridge, dev: &Fields| {
+        let s = b.shown(dev, &Fields::new());
+        (s["battery"].clone(), s["external_power"].clone())
+    };
+    assert_eq!(shown(&b, &Fields::new()), (Value::Null, Value::Null), "nothing reported or read");
+    let dev = obj(json!({"battery_level": 3.7}));
+    b.power.set(Some(true));
+    assert_eq!(shown(&b, &dev), (json!(50), json!(true)));
+    b.power.set(Some(false));
+    assert_eq!(shown(&b, &dev), (json!(50), json!(false)));
+    let (dev, sh) = everything();
+    b.announce(&dev, &sh);
+    let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
+    let battery: Value = serde_json::from_str(&configs["homeassistant/sensor/nestlocal_s/battery/config"]).unwrap();
+    assert_eq!((&battery["device_class"], &battery["unit_of_measurement"]), (&json!("battery"), &json!("%")));
+    let plug: Value =
+        serde_json::from_str(&configs["homeassistant/binary_sensor/nestlocal_s/external_power/config"]).unwrap();
+    assert_eq!(plug["device_class"], json!("plug"));
+}
+
+#[test]
+fn number_entities_offer_what_their_commands_take() {
+    let b = test_bridge();
+    let (dev, sh) = everything();
+    b.store.merge("device.S", &dev, 0, 0, true);
+    b.store.merge("shared.S", &sh, 0, 0, true);
+    b.store.merge(
+        "schedule.S",
+        &fields! {"schedule_mode" => "RANGE", "days" => json!({"0":{"0":{"time":0,"temp-min":18,"temp-max":25}}})},
+        0,
+        0,
+        true,
+    );
+    b.announce(&dev, &sh);
+    let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
+    let numbers: Vec<Value> = configs
+        .iter()
+        .filter(|(topic, _)| topic.starts_with("homeassistant/number/"))
+        .map(|(_, c)| serde_json::from_str(c).unwrap())
+        .collect();
+    assert_eq!(numbers.len(), 11);
+    for c in numbers {
+        let name = c["command_topic"].as_str().unwrap().strip_prefix("nestlocal/S/set/").unwrap();
+        let (min, max) = (c["min"].as_f64().unwrap(), c["max"].as_f64().unwrap());
+        for (v, ok) in [(min, true), (max, true), (min - 0.5, false), (max + 0.5, false)] {
+            let accepted = if name == "hold_duration" {
+                b.apply("test", name, &v.to_string()).is_ok()
+            } else {
+                b.fields(name, &v.to_string()).is_ok()
+            };
+            assert_eq!(accepted, ok, "{name} {v}");
+        }
+    }
+}
+
+/// The next PUBLISH the loopback broker gets that matches: its topic,
+/// payload and retain flag.
+async fn published(
+    broker: &mut tokio::net::TcpStream,
+    buf: &mut bytes::BytesMut,
+    want: impl Fn(&str, &[u8]) -> bool,
+) -> (String, Vec<u8>, bool) {
+    let read = async {
+        loop {
+            let (header, body) = client::tests::read_packet(broker, buf).await;
+            if header >> 4 != 3 {
+                continue;
+            }
+            let (topic, payload) = client::tests::publish_of(header, &body);
+            if want(&topic, &payload) {
+                return (topic, payload, header & 1 == 1);
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), read).await.expect("no such publish")
+}
+
+#[test]
+fn opentherm_has_separate_state_and_discovery() {
+    use crate::nlclient::eventlog::Reader;
+    let b = test_bridge();
+    let dev = Fields::new();
+    let sh = Fields::new();
+    b.announce(&dev, &sh);
+    assert!(!b.mqtt.announced.lock().unwrap().as_ref().unwrap().keys().any(|t| t.contains("/opentherm_")));
+    let now = chrono::Utc::now();
+    let logged = now.format("%Y-%m-%dT%H:%M:%S");
+    b.opentherm.line(&format!(
+        r#"{logged} %RemoteModulatingBoilerInfo {{"fields":[{{"name":"OpenThermCapable","type":"boolean"}}]}}"#
+    ));
+    b.opentherm.line(&format!("{logged} RemoteModulatingBoilerInfo true"));
+    b.opentherm.line(&format!(
+        r#"{logged} %RemoteModulatingBoilerDiag {{"fields":[{{"name":"Timestamp","type":"integer"}},{{"name":"SourceOn","type":["integer","null"]}},{{"name":"BoilerSupplyWaterOutTemp","type":["decimal","null"]}}]}}"#
+    ));
+    b.opentherm.line(&format!("{logged} RemoteModulatingBoilerDiag {} 1 55.5", now.timestamp()));
+    b.opentherm.tick(now.timestamp());
+    let snapshot = b.opentherm.snapshot();
+    assert!(snapshot.online);
+    assert_eq!(snapshot.values["flow_temperature"], json!(55.5));
+    assert!(snapshot.values["pressure"].is_null());
+    assert!(!b.shown(&dev, &sh).contains_key("flow_temperature"));
+    b.announce(&dev, &sh);
+    let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        configs.keys().filter(|t| t.contains("/opentherm_")).count(),
+        crate::thermostat::opentherm::METRICS.len()
+    );
+    let config: Value =
+        serde_json::from_str(&configs["homeassistant/binary_sensor/nestlocal_s/opentherm_flame/config"]).unwrap();
+    assert_eq!(config["device"]["identifiers"], json!(["nestlocal_s_boiler"]));
+    assert_eq!(config["device"]["via_device"], "nestlocal_s");
+    assert_eq!(config["state_topic"], "nestlocal/S/opentherm/state");
+    assert_eq!(config["availability_mode"], "all");
+    assert!(config.get("command_topic").is_none());
+    assert!(config.get("availability_topic").is_none());
+    let counter: Value =
+        serde_json::from_str(&configs["homeassistant/sensor/nestlocal_s/opentherm_burner_hours/config"]).unwrap();
+    assert_eq!(counter["state_class"], "total_increasing");
+    assert_eq!(counter["availability_topic"], "nestlocal/S/availability");
+
+    let fields = [
+        ("OpenThermCapable", "boolean"),
+        ("DomesticHotWaterCapable", "integer"),
+        ("DomesticHotWaterTankless", "integer"),
+        ("DomesticHotWaterMinSetpoint", "decimal"),
+        ("DomesticHotWaterMaxSetpoint", "decimal"),
+    ]
+    .map(|(name, ty)| json!({"name": name, "type": ty}));
+    b.opentherm.line(&format!("{logged} %RemoteModulatingBoilerInfo {}", json!({"fields": fields})));
+    b.opentherm.line(&format!("{logged} RemoteModulatingBoilerInfo true 1 1 42 60"));
+    b.opentherm.tick(now.timestamp());
+    let dev = fields! {"has_hot_water_temperature" => true, "hot_water_temperature" => 50};
+    b.store.merge("device.S", &dev, 0, 0, true);
+    b.announce(&dev, &sh);
+    for key in ["dhw", "boiler_dhw"] {
+        let topic = format!("homeassistant/climate/nestlocal_s/{key}/config");
+        let config: Value = serde_json::from_str(&b.mqtt.announced.lock().unwrap().as_ref().unwrap()[&topic]).unwrap();
+        assert!(config["device"].get("sw_version").is_none());
+        assert!(!config["device"].get("model").is_some_and(Value::is_null));
+        assert_eq!(config["current_temperature_topic"], "nestlocal/S/opentherm/state");
+        assert_eq!(config["temperature_state_topic"], "nestlocal/S/state");
+        assert_eq!(config["temperature_command_topic"], "nestlocal/S/set/opentherm_hot_water_target");
+        assert_eq!((config["min_temp"].as_i64(), config["max_temp"].as_i64()), (Some(42), Some(60)));
+    }
+    b.apply("mqtt", "opentherm_hot_water_target", "52.0").unwrap();
+    assert_eq!(b.store.get("device.S").unwrap().value["hot_water_temperature"], 52);
+    for invalid in ["52.5", "61"] {
+        assert!(b.apply("mqtt", "opentherm_hot_water_target", invalid).is_err());
+    }
+}
+
+#[tokio::test]
+async fn numeric_boost_discovery_retires_legacy_control_types() {
+    let b = test_bridge();
+    b.store.merge("device.S", &fields! {"has_hot_water_control" => true}, 0, 0, true);
+    b.store.merge("shared.S", &Fields::new(), 0, 0, true);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let broker = client::Broker::parse(&format!("tcp://{}", listener.local_addr().unwrap())).unwrap();
+    b.run(&broker, "", "", None);
+    let (mut conn, _) = listener.accept().await.unwrap();
+    let mut buf = bytes::BytesMut::new();
+    client::tests::read_packet(&mut conn, &mut buf).await;
+    tokio::io::AsyncWriteExt::write_all(&mut conn, &[0x20, 2, 0, 0]).await.unwrap();
+    let (_, payload, retain) =
+        published(&mut conn, &mut buf, |t, _| t == "homeassistant/number/nestlocal_s/opentherm_supply_limit/config")
+            .await;
+    assert!(payload.is_empty() && retain, "the next-start supply limit is removed");
+    let (_, payload, retain) =
+        published(&mut conn, &mut buf, |t, _| t == "homeassistant/select/nestlocal_s/hot_water_boost/config").await;
+    assert!(payload.is_empty() && retain);
+    let (_, payload, retain) =
+        published(&mut conn, &mut buf, |t, _| t == "homeassistant/switch/nestlocal_s/hot_water_boost/config").await;
+    assert!(payload.is_empty() && retain);
+    let (_, payload, retain) =
+        published(&mut conn, &mut buf, |t, _| t == "homeassistant/number/nestlocal_s/hot_water_boost/config").await;
+    let config: Value = serde_json::from_slice(&payload).unwrap();
+    assert!(retain);
+    assert_eq!(
+        (config["min"].as_i64(), config["max"].as_i64(), config["step"].as_i64()),
+        (Some(0), Some(120), Some(1))
+    );
+    assert_eq!(config["command_topic"], "nestlocal/S/set/hot_water_boost");
+    assert!(config.get("options").is_none());
+}
+
+#[test]
+fn discovery_takes_the_names_given() {
+    let named =
+        Naming::load("/nonexistent/nestlocal-ha.json", "S", Some("Nest FamRm".into()), Some("nest_famrm".into()));
+    let b =
+        Bridge::new("nestlocal", "homeassistant", "S", temp_store(), Arc::new(Outdoor::default()), None, false, named);
+    let (dev, sh) = everything();
+    // Not connected: nothing to remove the old entities from, so nothing is announced.
+    b.announce(&dev, &sh);
+    assert!(b.mqtt.announced.lock().unwrap().is_none());
+    let wanted = b.naming.lock().unwrap().wanted.clone();
+    b.naming.lock().unwrap().announced = wanted;
+    b.announce(&dev, &sh);
+    let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
+    let climate: Value = serde_json::from_str(&configs["homeassistant/climate/nestlocal_s/thermostat/config"]).unwrap();
+    assert_eq!(climate["default_entity_id"], json!("climate.nest_famrm_thermostat"));
+    assert_eq!(climate["unique_id"], json!("nestlocal_s_thermostat"), "Home Assistant's entity stays the same one");
+    assert_eq!(climate["device"]["name"], json!("Nest FamRm"));
+    assert_eq!(climate["device"]["identifiers"], json!(["nestlocal_s"]));
+}
+
+#[tokio::test]
+async fn a_new_root_removes_the_entities_then_announces_them_again() {
+    let dir = std::env::temp_dir().join(format!("nestlocal-rename-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = dir.join("ha.json").to_string_lossy().into_owned();
+    let _ = std::fs::remove_file(&store);
+    let named = Naming::load(&store, "S", None, Some("nest_famrm".into()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b =
+        Bridge::new("nestlocal", "homeassistant", "S", temp_store(), Arc::new(Outdoor::default()), None, false, named);
+    let (dev, sh) = everything();
+    b.store.merge("device.S", &dev, 0, 0, true);
+    b.store.merge("shared.S", &sh, 0, 0, true);
+    let broker = client::Broker::parse(&format!("tcp://{}", listener.local_addr().unwrap())).unwrap();
+    b.run(&broker, "", "", None);
+    let (mut conn, _) = listener.accept().await.unwrap();
+    let mut buf = bytes::BytesMut::new();
+    client::tests::read_packet(&mut conn, &mut buf).await; // CONNECT
+    tokio::io::AsyncWriteExt::write_all(&mut conn, &[0x20, 2, 0, 0]).await.unwrap();
+
+    let climate = "homeassistant/climate/nestlocal_s/thermostat/config";
+    let (_, payload, retain) = published(&mut conn, &mut buf, |t, _| t == climate).await;
+    assert!(payload.is_empty() && retain, "the old entity is not removed first");
+    assert!(std::fs::read(&store).is_err(), "the new root is saved before Home Assistant has it");
+    let (_, payload, retain) = published(&mut conn, &mut buf, |t, _| t == climate).await;
+    assert!(retain);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&payload).unwrap()["default_entity_id"],
+        json!("climate.nest_famrm_thermostat")
+    );
+    let saved: Value = serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        json!({"device": "Nest Thermostat", "root": "nest_famrm", "unconfirmed": true, "matter_label": null})
+    );
+
+    // Home Assistant starts: it may have missed that, so it is done again.
+    let set = |topic: &str, payload: &[u8]| client::tests::publish_packet(topic, payload);
+    tokio::io::AsyncWriteExt::write_all(&mut conn, &set("homeassistant/status", b"online")).await.unwrap();
+    let (_, payload, _) = published(&mut conn, &mut buf, |t, _| t == climate).await;
+    assert!(payload.is_empty(), "not removed again for a Home Assistant that may have missed it");
+    let (_, payload, _) = published(&mut conn, &mut buf, |t, _| t == climate).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&payload).unwrap()["default_entity_id"],
+        json!("climate.nest_famrm_thermostat")
+    );
+    let saved: Value = serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
+    assert_eq!(saved["unconfirmed"], json!(false));
+
+    // Once it surely has it, a restart only announces.
+    tokio::io::AsyncWriteExt::write_all(&mut conn, &set("homeassistant/status", b"online")).await.unwrap();
+    let (_, payload, _) = published(&mut conn, &mut buf, |t, _| t == climate).await;
+    assert!(!payload.is_empty(), "removed again after Home Assistant had it");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn bridge_over_a_loopback_broker() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = test_bridge();
+    let (dev, sh) = everything();
+    b.store.merge("device.S", &dev, 0, 0, true);
+    b.store.merge("shared.S", &sh, 0, 0, true);
+    let broker = client::Broker::parse(&format!("tcp://{}", listener.local_addr().unwrap())).unwrap();
+    b.run(&broker, "", "", None);
+    let (mut conn, _) = listener.accept().await.unwrap();
+    let mut buf = bytes::BytesMut::new();
+    client::tests::read_packet(&mut conn, &mut buf).await; // CONNECT
+    tokio::io::AsyncWriteExt::write_all(&mut conn, &[0x20, 2, 0, 0]).await.unwrap();
+
+    // On connecting: availability (offline: no nlclient to vouch for the
+    // unit), discovery and the state, all retained.
+    let (_, payload, retain) = published(&mut conn, &mut buf, |t, _| t == "nestlocal/S/availability").await;
+    assert_eq!((payload.as_slice(), retain), (&b"offline"[..], true));
+    let cooling = "homeassistant/binary_sensor/nestlocal_s/cooling/config";
+    let (_, payload, retain) = published(&mut conn, &mut buf, |t, _| t == cooling).await;
+    assert!(retain && !payload.is_empty());
+    let (_, payload, _) = published(&mut conn, &mut buf, |t, _| t == "nestlocal/S/state").await;
+    assert_eq!(serde_json::from_slice::<Value>(&payload).unwrap()["mode"], json!("heat_cool"));
+
+    // A command changes the bucket; the bridge publishes the bucket and
+    // the state again.
+    let set = |topic: &str, payload: &[u8]| client::tests::publish_packet(topic, payload);
+    tokio::io::AsyncWriteExt::write_all(&mut conn, &set("nestlocal/S/set/target_low", b" 18.7 \n")).await.unwrap();
+    let (_, payload, _) = published(&mut conn, &mut buf, |t, _| t == "nestlocal/S/raw/shared").await;
+    let raw: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!((&raw["target_temperature_low"], &raw["target_change_pending"]), (&json!(18.5), &json!(true)));
+
+    // Equipment that can no longer cool: its entities are removed.
+    tokio::io::AsyncWriteExt::write_all(&mut conn, &set("nestlocal/S/set/raw/shared", br#"{"can_cool": false}"#))
+        .await
+        .unwrap();
+    let (_, payload, retain) = published(&mut conn, &mut buf, |t, _| t == cooling).await;
+    assert!(payload.is_empty() && retain, "cooling entity not removed");
+    // Home Assistant back: everything announced again, the unchanged too.
+    tokio::io::AsyncWriteExt::write_all(&mut conn, &set("homeassistant/status", b"online")).await.unwrap();
+    let (_, payload, _) =
+        published(&mut conn, &mut buf, |t, _| t == "homeassistant/binary_sensor/nestlocal_s/leaf/config").await;
+    assert_eq!(serde_json::from_slice::<Value>(&payload).unwrap()["unique_id"], json!("nestlocal_s_leaf"));
+}

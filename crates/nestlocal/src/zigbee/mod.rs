@@ -12,7 +12,7 @@
 //! settings menu leaves the previous network and forgets its credentials.
 //! Changes go to the coordinator as attribute reports, whatever reporting it
 //! configured; the unit's clock is set from the coordinator's Time cluster,
-//! which Zigbee2MQTT and ZHA serve (clock.rs has the other sources). The
+//! which Zigbee2MQTT and ZHA serve (system/clock.rs has the other sources). The
 //! coordinator's OTA server installs unfr0zen's updates (ota.rs).
 
 mod beeper;
@@ -21,8 +21,8 @@ mod ezsp;
 mod network;
 mod ota;
 mod radio;
-pub use nestlocal::radio_wakeup as wakeup;
-use nestlocal::spi;
+use nestlocal::radio::spi;
+pub use nestlocal::radio::wakeup;
 pub use ota::busy as updating;
 mod zcl;
 
@@ -32,8 +32,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::bridge::Bridge;
-use crate::{clock, logf};
+use crate::thermostat::bridge::Bridge;
+use crate::{logf, system::clock};
 
 use clusters::{Nest, THERMOSTAT, THERMOSTAT_ENDPOINT, TIME};
 use ezsp::{id, status, Aps, Callback, Ezsp, Incoming, Network, Reader};
@@ -123,7 +123,7 @@ pub fn start(bridge: Arc<Bridge>, store: PathBuf) {
         // The radio starts once nlclient has said what the unit is; until then the
         // settings screen says what Zigbee waits for (liveness logs a long wait).
         if !reported(&bridge) {
-            crate::settings_ui::status("zigbee", "Waiting for the thermostat to report.");
+            crate::nlclient::settings_ui::status("zigbee", "Waiting for the thermostat to report.");
         }
         while !reported(&bridge) {
             std::thread::sleep(Duration::from_secs(5));
@@ -159,7 +159,7 @@ pub fn start(bridge: Arc<Bridge>, store: PathBuf) {
                 Err(e) => {
                     ota.offline();
                     logf!("zigbee: {e}");
-                    crate::settings_ui::status("zigbee", "Radio unavailable. Try again.");
+                    crate::nlclient::settings_ui::status("zigbee", "Radio unavailable. Try again.");
                 }
             }
             std::thread::sleep(JOIN_RETRY);
@@ -215,7 +215,7 @@ fn run(
         next_time: Instant::now() + FIRST_REPORT,
     };
     let mut asked = false;
-    crate::settings_ui::status(
+    crate::nlclient::settings_ui::status(
         "zigbee",
         if up { "Paired" } else { "Not paired. Permit joining, then enable pairing." },
     );
@@ -223,12 +223,12 @@ fn run(
         if !up {
             ota.offline();
         }
-        let request_age = crate::settings_ui::take_request_age("zigbee");
+        let request_age = crate::nlclient::settings_ui::take_request_age("zigbee");
         if let Some(age) = request_age {
             let now = Instant::now();
             // Include time queued behind an existing scan or radio operation.
             attempt.begin(now, age);
-            crate::settings_ui::status("zigbee", "Pairing... permit joining on coordinator");
+            crate::nlclient::settings_ui::status("zigbee", "Pairing... permit joining on coordinator");
             logf!("zigbee: pairing requested from settings");
             beeper::beep();
             if up {
@@ -250,14 +250,14 @@ fn run(
             if attempt.looked_long_enough(Instant::now()) {
                 attempt.timeout();
                 logf!("zigbee: no network found; pairing from the settings menu looks again");
-                crate::settings_ui::status("zigbee", "Not paired. Permit joining, then enable pairing.");
+                crate::nlclient::settings_ui::status("zigbee", "Not paired. Permit joining, then enable pairing.");
                 continue;
             }
             if attempt.expired(Instant::now()) {
                 // End the actual radio attempt, not just its loading screen.
                 leave(&mut ezsp)?;
                 attempt.timeout();
-                crate::settings_ui::status("zigbee", "Pairing timed out. Permit joining and retry.");
+                crate::nlclient::settings_ui::status("zigbee", "Pairing timed out. Permit joining and retry.");
                 continue;
             }
             if !asked {
@@ -270,7 +270,7 @@ fn run(
                     .deadline
                     .map_or(Instant::now() + JOIN_RETRY, |end| end.min(Instant::now() + Duration::from_secs(1)));
                 while Instant::now() < retry {
-                    if std::path::Path::new(crate::settings_ui::DIR).join("zigbee.request").exists() {
+                    if std::path::Path::new(crate::nlclient::settings_ui::DIR).join("zigbee.request").exists() {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(200));
@@ -283,7 +283,7 @@ fn run(
                 continue;
             }
             attempt.deadline = None;
-            crate::settings_ui::status("zigbee", "Paired successfully");
+            crate::nlclient::settings_ui::status("zigbee", "Paired successfully");
             server.next_full = Instant::now() + FIRST_REPORT;
             server.next_time = server.next_full;
             keep(&mut ezsp, store);
@@ -297,7 +297,7 @@ fn run(
                         up = false;
                         asked = false;
                         attempt.look(Instant::now());
-                        crate::settings_ui::status("zigbee", "Network disconnected");
+                        crate::nlclient::settings_ui::status("zigbee", "Network disconnected");
                     }
                     _ => server.callback(&mut ezsp, nest, ota, callback)?,
                 }
@@ -526,7 +526,7 @@ fn leave(ezsp: &mut Ezsp) -> Result<bool, String> {
 fn pairing_progress(deadline: Option<Instant>) {
     if let Some(end) = deadline {
         let seconds = end.saturating_duration_since(Instant::now()).as_secs();
-        crate::settings_ui::status("zigbee", &format!("Pairing... {seconds}s remaining"));
+        crate::nlclient::settings_ui::status("zigbee", &format!("Pairing... {seconds}s remaining"));
     }
 }
 fn wait_for_network(ezsp: &mut Ezsp) -> Result<bool, String> {
@@ -823,7 +823,7 @@ mod tests {
 
     #[test]
     fn the_coordinators_time_sets_the_clock_when_it_is_the_answer_to_the_last_ask() {
-        let nest = Nest::new(crate::bridge::tests::test_bridge());
+        let nest = Nest::new(crate::thermostat::bridge::tests::test_bridge());
         let mut server = Server {
             sequence: 0,
             reported: BTreeMap::new(),
@@ -860,7 +860,7 @@ mod tests {
 
     #[test]
     fn broadcasts_and_multicasts_get_answers_but_no_default_responses() {
-        let nest = Nest::new(crate::bridge::tests::test_bridge());
+        let nest = Nest::new(crate::thermostat::bridge::tests::test_bridge());
         let message = |kind: u8, payload: &[u8]| Incoming {
             kind,
             aps: Aps {

@@ -17,9 +17,9 @@ const FLAGS: &[(&str, Kind, &str, &str)] = &[
     ("cert", Kind::Text, "/etc/nestlocal/server.crt", "TLS certificate (signed by the CA added to ca-bundle.pem)"),
     ("discovery", Kind::Text, "homeassistant", "Home Assistant discovery prefix"),
     ("device-name-file", Kind::Text, "", "file holding the unit's name in Home Assistant and Matter (its NodeLabel), <serial> standing for the unit's serial; empty keeps the last, at first \"Nest Thermostat\""),
-    ("doom", Kind::Bool, "false", "offer Doom in the settings menu's DOOM entry and launch it from there (doom.rs)"),
+    ("doom", Kind::Bool, "false", "offer Doom in the settings menu's DOOM entry and launch it from there (nlclient/doom.rs)"),
     ("themes", Kind::Bool, "false", "offer customizable home screen themes in the settings menu's THEMES entry, drawn in nlclient by the theme preload (theme/)"),
-    ("event-log", Kind::Text, crate::eventlog::EVENT_LOG, "nlclient event log (alternate path for simulation)"),
+    ("event-log", Kind::Text, crate::nlclient::eventlog::EVENT_LOG, "nlclient event log (alternate path for simulation)"),
     ("external-temperature", Kind::Bool, "false", "regulate from an external thermometer's readings, as a Nest Temperature Sensor nlclient hears (sensor/); gen 1 and gen 2 need the nlclient RCS input patch"),
     ("external-temperature-store", Kind::Text, "/media/data/nestlocal-sensor.json", "where the stand-in sensor's identity is kept"),
     ("external-temperature-timeout", Kind::Duration, "30m", "how long the last reading counts; nlclient goes back to the backplate about 11.5 minutes after that"),
@@ -41,7 +41,7 @@ const FLAGS: &[(&str, Kind, &str, &str)] = &[
     ("mqtt-password-file", Kind::Text, "", "file holding the MQTT password (kept off the command line)"),
     ("mqtt-tls", Kind::Bool, "false", "connect to the broker over TLS (-mqtt's tcp:// becomes ssl://)"),
     ("mqtt-user", Kind::Text, "", "MQTT user name, empty for none"),
-    ("ntp-server", Kind::Text, "pool.ntp.org", "NTP server to set the unit's clock from when it is off (clock.rs), empty for none"),
+    ("ntp-server", Kind::Text, "pool.ntp.org", "NTP server to set the unit's clock from when it is off (system/clock.rs), empty for none"),
     ("origin", Kind::Text, "https://127.0.0.1", "base URL handed to the device in /entry"),
     ("update-store", Kind::Text, "/media/data/nestlocal-update.json", "where the latest release the last check found is kept"),
     ("releases", Kind::Text, crate::update::RELEASES, "where to ask for the latest unfr0zen release (GitHub's API, or a server answering as it does)"),
@@ -53,7 +53,7 @@ const FLAGS: &[(&str, Kind, &str, &str)] = &[
     ("state", Kind::Text, "/media/data/nestlocal.json", "bucket store"),
     ("syslog", Kind::Bool, "false", "log to syslog instead of stderr"),
     ("topic", Kind::Text, "nestlocal", "MQTT topic prefix"),
-    ("wake-iface", Kind::Text, "wlan0", "WiFi interface the broker's packets wake the sleeping unit on (wake.rs); empty for none, which also lets the unit sleep with -matter"),
+    ("wake-iface", Kind::Text, "wlan0", "WiFi interface the broker's packets wake the sleeping unit on (system/wake.rs); empty for none, which also lets the unit sleep with -matter"),
     ("v", Kind::Bool, "false", "log every request and answer"),
 ];
 
@@ -155,7 +155,7 @@ pub fn usage() -> String {
         match kind {
             Kind::Text if !default.is_empty() => out += &format!(" (default {default:?})"),
             Kind::Duration => {
-                out += &format!(" (default {})", crate::logger::duration(parse_duration(default).unwrap()))
+                out += &format!(" (default {})", crate::system::logger::duration(parse_duration(default).unwrap()))
             }
             _ => {}
         }
