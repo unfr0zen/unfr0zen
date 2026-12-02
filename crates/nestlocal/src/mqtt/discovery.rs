@@ -645,7 +645,7 @@ impl Bridge {
             // The boiler is a device of its own, reached through the thermostat.
             let thermostat = device["name"].as_str().unwrap_or("Nest");
             let boiler = fields! {
-                "name" => format!("{thermostat} Domestic hot water"), "model" => "Domestic hot water via Heat Link (OpenTherm)",
+                "name" => format!("{thermostat} OpenTherm Boiler"), "model" => "Boiler via Heat Link (OpenTherm)",
                 "identifiers" => [format!("{id}_boiler")], "via_device" => id.as_str(),
             };
             if let Some((low, high)) = boiler_state.hot_water_limits(dev) {

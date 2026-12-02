@@ -434,6 +434,8 @@ fn opentherm_has_separate_state_and_discovery() {
     let config: Value =
         serde_json::from_str(&configs["homeassistant/binary_sensor/nestlocal_s/opentherm_flame/config"]).unwrap();
     assert_eq!(config["device"]["identifiers"], json!(["nestlocal_s_boiler"]));
+    assert_eq!(config["device"]["name"], "Nest Thermostat OpenTherm Boiler");
+    assert_eq!(config["device"]["model"], "Boiler via Heat Link (OpenTherm)");
     assert_eq!(config["device"]["via_device"], "nestlocal_s");
     assert_eq!(config["state_topic"], "nestlocal/S/opentherm/state");
     assert_eq!(config["availability_mode"], "all");
@@ -463,6 +465,7 @@ fn opentherm_has_separate_state_and_discovery() {
         let config: Value = serde_json::from_str(&b.mqtt.announced.lock().unwrap().as_ref().unwrap()[&topic]).unwrap();
         assert!(config["device"].get("sw_version").is_none());
         assert!(!config["device"].get("model").is_some_and(Value::is_null));
+        assert_eq!(config["name"], "Domestic hot water");
         assert_eq!(config["current_temperature_topic"], "nestlocal/S/opentherm/state");
         assert_eq!(config["temperature_state_topic"], "nestlocal/S/state");
         assert_eq!(config["temperature_command_topic"], "nestlocal/S/set/opentherm_hot_water_target");
