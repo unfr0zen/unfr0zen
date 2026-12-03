@@ -151,7 +151,15 @@ fn check_nlclient(objects: &Path, stock: &Path) -> Result<()> {
         }
         checked += 1;
     }
-    println!("{}: {checked} settings configurations passed", stock.display());
+    // The Heat Link check a radio nestlocal holds silences, over the screen.
+    let built = link_screen(&source, &modern, legacy.as_deref(), &[])?;
+    let mut output = built.output.clone();
+    nlclient::heat_link::patch(&source, &mut output).map_err(|e| failure(format!("Heat Link check: {e}")))?;
+    let patch = nlclient::Patch::parse(&nlclient::Patch::journal(&source, &output)?)?;
+    if output == built.output || patch.apply(&source, false)? != output || patch.apply_owned(output, true)? != source {
+        return Err(failure("Heat Link check: patch or undo differs"));
+    }
+    println!("{}: {checked} settings configurations and the Heat Link check passed", stock.display());
     Ok(())
 }
 
@@ -386,6 +394,7 @@ fn run(
     }
     let themes = settings.theme;
     let external_temperature = settings.external_temperature && matches!(target, Device::J49 | Device::Diamond);
+    let heat_link = setup::silences_heat_link(target, &settings);
     let pki = settings.pki()?;
     let env = [
         ("UNFR0ZEN_ROOT", root.display().to_string()),
@@ -403,6 +412,11 @@ fn run(
         let build = || {
             if external_temperature {
                 nlclient::external_temperature::check_stock(source)?;
+            }
+            // The Heat Link check is patched after the screen: a build it
+            // refuses fails here, where its stock executable is saved.
+            if heat_link {
+                nlclient::heat_link::site(source)?;
             }
             log::info!("Discovering nlclient ABI and linking unfr0zen's settings screens");
             link_screen(source, &screen, screen_legacy.as_deref(), sections)

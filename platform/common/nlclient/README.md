@@ -151,6 +151,24 @@ account. The lock lives in the device bucket's `temperature_lock`,
 `temperature_lock_low_temp` and `temperature_lock_high_temp`, which nestlocal
 also sets.
 
+## The Heat Link check
+
+A Heat Link model (a gen 2 on a Heat Link base, gen 3 Display-3.x and
+Display-5.x, Thermostat E) whose radio nestlocal holds for Zigbee or Thread
+never reaches its Heat Link, and nlclient's wiring check then stops it on a
+Heat Link error (H71 and its neighbours). One function raises them all: it
+calls the error collector it is given (virtual slot 8), then raises each
+error by its index in nlclient's wiring error names, from
+`errorheatlinkconnectionnoheat` (5.6-7 numbers them one past its table).
+Its first check, the thermostat's power (`errorheatlinkconnectionnopower`),
+stays: with Zigbee or Thread the setup makes the function return where that
+check's paths meet (`crates/unfr0zen-core/src/nlclient/heat_link.rs`), where
+6.4-8 returns for a Works With Nest boiler; 6.5-14 has no such mode. One
+word, `pop` or, in a frame pointer build, `ldmdb r11`, restoring what its
+prologue saved; discovery checks nothing between moves sp (or, with a frame
+pointer, r11 and the r12 it is set from) before that point.
+A build with no such function, or more than one, is refused before writes.
+
 ## Screen hand-over
 
 While the process whose pid is in `/var/run/unfr0zen/screen.owner` is alive,
