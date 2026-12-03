@@ -187,7 +187,11 @@ data:
             <p>Home Assistant's Matter server offers a local package only with its test-net DCL option on. Put the packages in its OTA provider folder (<code>--ota-provider-dir</code>, <code>updates</code> in the Matter Server app's config folder); it imports them at start and removes the files. The thermostat's firmware update entity then offers the new version.</p>
             <div class="note">A 1st or 2nd generation unit paired over Matter before this version reports a new product ID after the update; if a controller stops reaching it, pair it again.</div>
             <h3>Bluetooth commissioning</h3>
-            <p>The Thermostat E and 3rd generation units with the supported DA14580 Bluetooth firmware also pair over Bluetooth. Bluetooth advertises only while the pairing window is open; traffic goes over Wi-Fi or Thread. On the 3rd generation, nestlocal loads the unit's own radio firmware into RAM, the stock image unchanged, and the thermostat's own Bluetooth is turned off for it: real Nest Temperature Sensors stop working, and the Nest app cannot pair with it over Bluetooth. The Thermostat E shares its Bluetooth with the thermostat's own, which stays on. The 1st and 2nd generation pair over IP.</p>
+            <p>Thermostat E can pair over Bluetooth, as can 3rd generation thermostats with supported DA14580 firmware. Bluetooth advertises only while the pairing window is open. Matter traffic goes over Wi-Fi or Thread. The 1st and 2nd generation pair over IP.</p>
+            <ul>
+                <li><b>3rd generation.</b> With supported firmware, nestlocal loads the unit's own radio firmware into RAM and gives Matter control of Bluetooth. While Matter owns the radio, the thermostat cannot receive Nest Temperature Sensor readings or pair with the Nest app over Bluetooth.</li>
+                <li><b>Thermostat E.</b> Matter shares Bluetooth with the thermostat, so the thermostat’s own Bluetooth stays on.</li>
+            </ul>
             <h3>Sleep</h3>
             <p>Experimental. The thermostat sleeps between Matter messages and wakes for a controller's: unicast UDP to port 5540, and on the 3rd generation also a DNS-SD lookup of the unit and an IPv6 neighbour solicitation for its addresses. nestlocal adds these to the wake patterns Nest's sleep daemon gives the Wi-Fi chip. The 1st and 2nd generation's chip lets no multicast through while the unit sleeps, so it answers lookups when it wakes on its own. Each wake reports to the controllers' subscriptions, which they keep through its sleep. It stays awake while commissioning. With more fabrics than the chip has room for, lookups of other Matter devices wake it too.</p>
 
@@ -196,10 +200,11 @@ data:
                 <table>
                     <thead><tr><th>App</th><th>CLI</th></tr></thead>
                     <tbody>
-                        <tr><td data-label="App"><b>Thread support</b>, under Matter</td><td data-label="CLI"><code>--matter-thread</code></td></tr>
+                        <tr><td data-label="App"><b>Thread</b>, under Set up → Integrations → Onboard radio (requires Matter)</td><td data-label="CLI"><code>--matter-thread</code></td></tr>
                     </tbody>
                 </table>
             </div>
+            <p>Choose <b>Nest default</b> to keep the radio available for Heat Link. Turning Matter off while Thread is selected returns the radio to Nest default.</p>
             <p>The thermostat joins a Thread mesh as a router and serves Matter over it, beside Wi-Fi; the commissioner supplies the credentials. Needs Matter. Takes the radio from Nest's Thread firmware (Heat Link), so not with Zigbee. On the 2nd generation nestlocal flashes a Thread image and keeps the unit awake while Thread runs. Design and device details: <a href="https://github.com/unfr0zen/unfr0zen/blob/main/platform/common/radio/thread/README.md" target="_blank" rel="noopener">platform/common/radio/thread/README.md</a>.</p>
 
             <h2 id="zigbee"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></svg>Zigbee</h2>
@@ -207,7 +212,7 @@ data:
                 <table>
                     <thead><tr><th>App</th><th>CLI</th></tr></thead>
                     <tbody>
-                        <tr><td data-label="App"><b>Zigbee</b>, under Set up → Integrations</td><td data-label="CLI"><code>--zigbee</code></td></tr>
+                        <tr><td data-label="App"><b>Zigbee</b>, under Set up → Integrations → Onboard radio</td><td data-label="CLI"><code>--zigbee</code></td></tr>
                     </tbody>
                 </table>
             </div>

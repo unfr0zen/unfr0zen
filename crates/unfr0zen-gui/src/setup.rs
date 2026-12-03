@@ -893,9 +893,15 @@ fn card_with(
     shown
 }
 
-/// One of the review step's two backup answers: a card with a radio mark,
+/// A choice card with a radio mark,
 /// outlined in the accent when chosen.
-fn choice_card(ui: &mut egui::Ui, chosen: bool, title: &str, about: &str, badge: Option<&str>) -> egui::Response {
+pub(crate) fn choice_card(
+    ui: &mut egui::Ui,
+    chosen: bool,
+    title: &str,
+    about: &str,
+    badge: Option<&str>,
+) -> egui::Response {
     let fill = if chosen { ACCENT_TINT } else { CARD };
     let stroke = egui::Stroke::new(2.0, if chosen { ACCENT } else { egui::Color32::TRANSPARENT });
     let inner = egui::Frame::new()
@@ -930,6 +936,7 @@ fn choice_card(ui: &mut egui::Ui, chosen: bool, title: &str, about: &str, badge:
             });
         });
     let response = ui.interact(inner.response.rect, ui.id().with(title), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), chosen, title));
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

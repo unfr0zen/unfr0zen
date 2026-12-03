@@ -29,8 +29,7 @@ pub struct Form {
     device_name: String,
     ha_entity_root: String,
     pub matter: MatterCode,
-    matter_thread: bool,
-    zigbee: bool,
+    radio: Radio,
     wwn_boiler: bool,
     pub ssh: bool,
     pub usb_shell: bool,
@@ -52,6 +51,15 @@ pub struct Form {
     pub ssh_password_login: bool,
     /// Why the last Create a key for me failed.
     ssh_key_error: Option<String>,
+}
+
+/// The firmware selected for the onboard radio.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Radio {
+    #[default]
+    Nest,
+    Thread,
+    Zigbee,
 }
 
 /// A file chosen with the platform's picker: the path, and the dialog a
@@ -199,8 +207,8 @@ impl Form {
             device_name: self.device_name.clone(),
             ha_entity_root: self.ha_entity_root.clone(),
             matter: self.matter.on,
-            matter_thread: self.matter_thread,
-            zigbee: self.zigbee,
+            matter_thread: self.radio == Radio::Thread,
+            zigbee: self.radio == Radio::Zigbee,
             wwn_boiler: self.wwn_boiler,
             ssh: self.ssh,
             ssh_password_login: self.ssh_password_login,
@@ -233,8 +241,11 @@ impl Form {
         form.device_name = r.device_name;
         form.ha_entity_root = r.ha_entity_root;
         form.matter.on = r.matter;
-        form.matter_thread = r.matter_thread;
-        form.zigbee = r.zigbee;
+        form.radio = match (r.zigbee, r.matter && r.matter_thread) {
+            (true, false) => Radio::Zigbee,
+            (false, true) => Radio::Thread,
+            _ => Radio::Nest,
+        };
         form.wwn_boiler = r.wwn_boiler;
         form.ssh = r.ssh;
         form.ssh_password_login = r.ssh_password_login;
@@ -278,7 +289,7 @@ impl Form {
 
     /// Whether nestlocal takes the radio from a Heat Link.
     fn holds_radio(&self) -> bool {
-        self.zigbee || (self.matter.on && self.matter_thread)
+        self.radio == Radio::Zigbee || (self.matter.on && self.radio == Radio::Thread)
     }
 
     /// What the run is given: each option as its switch stands, and off
@@ -301,9 +312,9 @@ impl Form {
             device_name: self.names_device().then(|| text(self.device_name.trim())).flatten(),
             ha_entity_root: self.mqtt.on.then(|| text(self.ha_entity_root.trim())).flatten(),
             matter: self.matter.on,
-            matter_thread: self.matter.on && self.matter_thread,
+            matter_thread: self.matter.on && self.radio == Radio::Thread,
             matter_code: self.matter.on.then(|| self.matter.code.clone()),
-            zigbee: self.zigbee,
+            zigbee: self.radio == Radio::Zigbee,
             wwn_boiler: self.wwn_boiler && self.holds_radio(),
             themes: self.themes,
             doom: self.doom,
@@ -388,7 +399,7 @@ impl Form {
 
     /// Whether any integration is chosen; with none, the step is skipped.
     pub fn any_integration(&self) -> bool {
-        self.mqtt.on || self.matter.on || self.zigbee
+        self.mqtt.on || self.matter.on || self.radio == Radio::Zigbee
     }
 
     /// What to do once the unit is set up, for Done: put it back, then a
@@ -404,10 +415,93 @@ impl Form {
                 crate::tr!("setup.next_matter_about", code = self.matter.code.trim()),
             ));
         }
-        if self.zigbee {
+        if self.radio == Radio::Zigbee {
             steps.push((crate::tr!("setup.next_zigbee"), crate::tr!("setup.next_zigbee_about").to_string()));
         }
         steps
+    }
+
+    fn matter_and_radio_ui(&mut self, ui: &mut egui::Ui) {
+        crate::group(ui, crate::tr!("setup.matter_and_zigbee"));
+        crate::option_card(
+            ui,
+            &mut self.matter.on,
+            true,
+            crate::tr!("form.matter"),
+            crate::tr!("setup.matter_about"),
+            |ui| {
+                crate::field(
+                    ui,
+                    crate::tr!("form.matter.pairing_code"),
+                    egui::TextEdit::singleline(&mut self.matter.code).hint_text(DEFAULT_MATTER_CODE),
+                    FIELD_WIDTH,
+                )
+                .on_hover_text(crate::tr!("form.matter.pairing_code_hint"));
+            },
+        );
+        if !self.matter.on && self.radio == Radio::Thread {
+            self.radio = Radio::Nest;
+        }
+
+        ui.label(egui::RichText::new(crate::tr!("form.radio")).font(crate::medium(15.0)));
+        crate::muted_line(ui, crate::tr!("form.radio.about"));
+        let choices = [
+            (Radio::Nest, crate::tr!("form.radio.nest"), crate::tr!("form.radio.nest_hint")),
+            (
+                Radio::Thread,
+                crate::tr!("form.matter.thread"),
+                if self.matter.on {
+                    crate::tr!("form.matter.thread_hint")
+                } else {
+                    crate::tr!("form.matter.thread_disabled_hint")
+                },
+            ),
+            (Radio::Zigbee, crate::tr!("form.zigbee"), crate::tr!("setup.zigbee_about")),
+        ];
+        let mut choice = |ui: &mut egui::Ui, (mode, title, about)| {
+            ui.add_enabled_ui(mode != Radio::Thread || self.matter.on, |ui| {
+                if crate::setup::choice_card(ui, self.radio == mode, title, about, None).clicked() {
+                    self.radio = mode;
+                }
+            });
+        };
+        if ui.available_width() >= 540.0 {
+            ui.columns(choices.len(), |columns| {
+                for (column, option) in columns.iter_mut().zip(choices) {
+                    choice(column, option);
+                }
+            });
+        } else {
+            for option in choices {
+                choice(ui, option);
+            }
+        }
+        ui.add_space(8.0);
+        crate::card(ui, |ui| {
+            crate::muted_line(ui, crate::tr!("form.radio.result"));
+            let route = match (self.matter.on, self.radio) {
+                (true, Radio::Nest) => crate::tr!("form.radio.wifi"),
+                (true, Radio::Thread) => crate::tr!("form.radio.wifi_thread"),
+                (true, Radio::Zigbee) => crate::tr!("form.radio.wifi_zigbee"),
+                (false, Radio::Zigbee) => crate::tr!("form.zigbee"),
+                (false, _) => crate::tr!("form.radio.off"),
+            };
+            ui.label(egui::RichText::new(route).font(crate::medium(17.0)));
+            let (heat_link, color) = if self.holds_radio() {
+                (crate::tr!("setup.radio_warning"), crate::WARN)
+            } else {
+                (crate::tr!("form.radio.heat_link"), crate::MUTED)
+            };
+            ui.add(egui::Label::new(egui::RichText::new(heat_link).size(13.0).color(color)).wrap());
+            if self.matter.on && self.unit() == Some(Device::Diamond3) {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(crate::tr!("form.matter.sensor_warning")).size(13.0).color(crate::WARN),
+                    )
+                    .wrap(),
+                );
+            }
+        });
     }
 
     /// The integrations step: MQTT, Matter and Zigbee, and what rides on them.
@@ -469,55 +563,7 @@ impl Form {
             },
         );
 
-        let matter_was = self.matter.on;
-        crate::option_card(
-            ui,
-            &mut self.matter.on,
-            true,
-            crate::tr!("form.matter"),
-            crate::tr!("setup.matter_about"),
-            |ui| {
-                crate::field(
-                    ui,
-                    crate::tr!("form.matter.pairing_code"),
-                    egui::TextEdit::singleline(&mut self.matter.code).hint_text(DEFAULT_MATTER_CODE),
-                    FIELD_WIDTH,
-                )
-                .on_hover_text(crate::tr!("form.matter.pairing_code_hint"));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let free = !self.zigbee;
-                    crate::switch(ui, &mut self.matter_thread, free).on_hover_text(if free {
-                        crate::tr!("form.matter.thread_hint")
-                    } else {
-                        crate::tr!("form.matter.thread_disabled_hint")
-                    });
-                    ui.label(egui::RichText::new(crate::tr!("form.matter.thread")).color(if free {
-                        crate::TEXT
-                    } else {
-                        crate::DIM
-                    }));
-                });
-                if self.matter_thread {
-                    radio_warning(ui);
-                }
-            },
-        );
-        if matter_was && !self.matter.on {
-            self.matter_thread = false;
-        }
-        let thread = self.matter_thread;
-        crate::option_card(
-            ui,
-            &mut self.zigbee,
-            !thread,
-            crate::tr!("form.zigbee"),
-            crate::tr!("setup.zigbee_about"),
-            radio_warning,
-        );
-        if thread {
-            crate::muted_line(ui, crate::tr!("form.zigbee_disabled_hint"));
-        }
+        self.matter_and_radio_ui(ui);
         // The names Home Assistant shows: the device's, for MQTT and Matter,
         // and the entity IDs' root, for MQTT alone.
         if self.names_device() {
@@ -775,7 +821,7 @@ impl Form {
     /// Whether the external temperature switch can be turned on: a unit that
     /// takes it, and an integration to send the temperatures through.
     fn external_temperature_enabled(&self) -> bool {
-        self.supports_external_temperature() && (self.mqtt.on || self.matter.on || self.zigbee)
+        self.supports_external_temperature() && self.any_integration()
     }
 
     /// The external temperature card's line: why it is greyed out, else
@@ -835,13 +881,6 @@ fn joined(items: &[&str]) -> String {
     } else {
         items.join(" · ")
     }
-}
-
-/// Under Thread and Zigbee: they take the radio a Heat Link talks over.
-fn radio_warning(ui: &mut egui::Ui) {
-    ui.add(
-        egui::Label::new(egui::RichText::new(crate::tr!("setup.radio_warning")).color(crate::WARN).size(13.0)).wrap(),
-    );
 }
 
 /// Root's password, shared by SSH and the USB console.
@@ -967,6 +1006,82 @@ mod tests {
                 .collect();
         }
         texts
+    }
+
+    #[test]
+    fn the_radio_picker_switches_directly_and_reports_the_effects() {
+        for width in [420.0, 720.0] {
+            let mut form = Form { last_device: Some(Device::Diamond3), ..Form::new() };
+            form.matter.on = true;
+            let context = egui::Context::default();
+            crate::install_fonts(&context);
+            crate::install_style(&context);
+            let frame = |form: &mut Form, events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0))),
+                    events,
+                    ..Default::default()
+                };
+                context.run_ui(input, |ui| form.matter_and_radio_ui(ui))
+            };
+            let click_choice = |form: &mut Form, title: &str| {
+                let output = frame(form, vec![]);
+                let pos = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == title => {
+                            Some(text.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .expect("choice is visible");
+                for pressed in [true, false] {
+                    frame(
+                        form,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+            };
+            frame(&mut form, vec![]);
+            click_choice(&mut form, "Thread");
+            assert!(form.inputs().matter_thread && !form.inputs().zigbee);
+            click_choice(&mut form, "Zigbee");
+            assert!(form.inputs().matter && form.inputs().zigbee && !form.inputs().matter_thread);
+            let texts = integrations_texts(&mut form);
+            for key in ["form.radio.wifi_zigbee", "setup.radio_warning", "form.matter.sensor_warning"] {
+                assert!(texts.iter().any(|(t, _)| t == crate::locale::text(key)));
+            }
+            form.matter.on = false;
+            click_choice(&mut form, "Thread");
+            assert!(form.inputs().zigbee && !form.inputs().matter);
+            form.matter.on = true;
+            click_choice(&mut form, "Thread");
+            form.matter.on = false;
+            frame(&mut form, vec![]);
+            assert!(form.radio == Radio::Nest && !form.any_integration());
+        }
+    }
+
+    #[test]
+    fn the_matter_sensor_warning_only_appears_when_matter_takes_over_bluetooth() {
+        for device in [None, Some(Device::Diamond), Some(Device::J49), Some(Device::Diamond3), Some(Device::Onyx)] {
+            let mut form = Form { last_device: device, ..Form::new() };
+            for enabled in [false, true] {
+                form.matter.on = enabled;
+                let shown =
+                    integrations_texts(&mut form).iter().any(|(t, _)| t == crate::tr!("form.matter.sensor_warning"));
+                assert_eq!(shown, enabled && device == Some(Device::Diamond3), "{device:?}, Matter {enabled}");
+            }
+        }
     }
 
     #[test]
@@ -1277,11 +1392,13 @@ mod tests {
         assert!(form.config().unwrap().options.thread.is_none());
         form.matter.on = true;
         assert!(form.config().unwrap().options.thread.is_none());
-        form.matter_thread = true;
+        form.radio = Radio::Thread;
         let options = form.config().unwrap().options;
         assert!(options.thread.unwrap().files.iter().any(|(name, _, _)| name == "nestlabs/sbin/ot-daemon"));
-        form.zigbee = true;
-        assert!(form.config().err().unwrap().contains("cannot share the radio"));
+        form.radio = Radio::Zigbee;
+        assert!(form.config().unwrap().options.thread.is_none());
+        assert!(form.inputs().zigbee);
+        form.radio = Radio::Thread;
         form.matter.on = false;
         assert!(form.config().unwrap().options.thread.is_none());
     }
@@ -1299,7 +1416,7 @@ mod tests {
             mqtt_password: "s3cret".into(),
             root_password: "r00t".into(),
             device_name: "Hall".into(),
-            zigbee: true,
+            radio: Radio::Zigbee,
             themes: true,
             backplate_sim: true,
             allow_unsigned_updates: true,
@@ -1316,7 +1433,7 @@ mod tests {
         let back = Form::recalled(&path);
         assert_eq!((back.mqtt.on, back.mqtt.value.as_str(), back.mqtt_user.as_str()), (true, "broker.lan", "ha"));
         assert_eq!(back.device_name, "Hall");
-        assert!(back.zigbee && back.themes && back.matter.on && !back.backup_first);
+        assert!(back.radio == Radio::Zigbee && back.themes && back.matter.on && !back.backup_first);
         assert!(back.mqtt_password.is_empty() && back.root_password.is_empty());
         assert_eq!(back.matter.code, DEFAULT_MATTER_CODE, "the code is typed again");
         assert!(back.backplate_sim && back.allow_unsigned_updates, "kept from run to run");
@@ -1324,10 +1441,10 @@ mod tests {
         // An older app's file, with fewer fields: the rest as a new form has them.
         std::fs::write(&path, r#"{"zigbee": true}"#).unwrap();
         let old = Form::recalled(&path);
-        assert!(old.zigbee && old.backup_first && !old.mqtt.on);
+        assert!(old.radio == Radio::Zigbee && old.backup_first && !old.mqtt.on);
         // Unreadable: a new form.
         std::fs::write(&path, "not json").unwrap();
-        assert!(!Form::recalled(&path).zigbee);
+        assert!(Form::recalled(&path).radio == Radio::Nest);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1341,7 +1458,7 @@ mod tests {
             Form { backplate_sim, allow_unsigned_updates, ..Form::new() }.remember(&path).unwrap();
             assert!(Form::recalled(&path).developer_options_on(), "{backplate_sim} {allow_unsigned_updates}");
         }
-        Form { zigbee: true, ..Form::new() }.remember(&path).unwrap();
+        Form { radio: Radio::Zigbee, ..Form::new() }.remember(&path).unwrap();
         assert!(!Form::recalled(&path).developer_options_on(), "other options leave them folded");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1372,7 +1489,7 @@ mod tests {
             |form: &Form| form.summary().into_iter().find(|(label, _, _)| *label == crate::tr!("form.wwn_boiler"));
         let mut form = Form { wwn_boiler: true, ..Form::default() };
         assert!(boiler(&form).is_none(), "not offered without a radio nestlocal holds");
-        form.zigbee = true;
+        form.radio = Radio::Zigbee;
         let (_, value, step) = boiler(&form).unwrap();
         assert_eq!((value.as_str(), step), (crate::tr!("setup.on"), Step::Features));
         assert!(
@@ -1402,11 +1519,11 @@ mod tests {
         assert_eq!(form.inputs().ssh_public_key.as_deref(), Some(std::path::Path::new("key.pub")));
         form.wwn_boiler = true;
         assert!(!form.inputs().wwn_boiler, "only for a radio nestlocal holds");
-        form.zigbee = true;
+        form.radio = Radio::Zigbee;
         assert!(form.inputs().wwn_boiler);
         form.ssh = false;
         assert!(form.config().unwrap().options.wwn_boiler);
-        form.zigbee = false;
+        form.radio = Radio::Nest;
         form.wwn_boiler = false;
         form.dark_theme = true;
         assert!(form.inputs().dark_theme && form.config().unwrap().options.dark_theme);
