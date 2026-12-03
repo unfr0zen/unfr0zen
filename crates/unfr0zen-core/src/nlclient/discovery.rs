@@ -300,13 +300,15 @@ fn references(elf: &Elf, words: &Words, target: u32) -> Vec<usize> {
             let literal = if w & (1 << 23) != 0 { pc.wrapping_add(w & 0xfff) } else { pc.wrapping_sub(w & 0xfff) };
             let Ok(value) = elf.read(literal) else { continue };
             let register = (w >> 12) & 0xf;
-            if value == target {
-                found.push(i);
-            } else if let Some(j) = window(40).find(|&j| {
-                let (at, x) = words.at(j);
-                x & 0xffff_0ff0 == 0xe08f_0000 && x & 0xf == register && value.wrapping_add(at + 8) == target
+            // A value later added to pc is an offset, whatever address it
+            // happens to equal.
+            match window(40).find(|&j| {
+                let x = words.at(j).1;
+                x & 0xffff_0ff0 == 0xe08f_0000 && x & 0xf == register
             }) {
-                found.push(j);
+                Some(j) if value.wrapping_add(words.at(j).0 + 8) == target => found.push(j),
+                None if value == target => found.push(i),
+                _ => {}
             }
         } else if w & 0xfff0_0000 == 0xe300_0000 {
             let register = (w >> 12) & 0xf;
@@ -1759,6 +1761,38 @@ mod tests {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::Path::new(env!("UNFR0ZEN_ROOT")).join(".work/firmware"));
         std::fs::read(dir.join(name)).ok()
+    }
+
+    /// An ELF whose only section is ARM code at 0x1000.
+    fn code(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+    fn code_elf(data: &[u8]) -> Elf<'_> {
+        let text = super::super::elf::Section {
+            name: ".text".into(),
+            kind: 1,
+            flags: 6,
+            address: 0x1000,
+            offset: 0,
+            size: data.len(),
+            link: 0,
+            info: 0,
+            align: 4,
+        };
+        Elf { data, sections: vec![text] }
+    }
+
+    #[test]
+    fn a_pc_relative_offset_equal_to_an_address_does_not_reference_it() {
+        // ldr r0, [pc, #8]; add r0, pc, r0; add r0, r0, #84; b; .word 0x2000
+        let data = code(&[0xe59f_0008, 0xe08f_0000, 0xe280_0054, 0xeaff_fffe, 0x2000]);
+        assert!(referencing_instructions(&code_elf(&data), 0x2000).is_empty());
+        // The same load is an absolute address without the add.
+        let data = code(&[0xe59f_0008, 0xe280_0054, 0xe1a0_0000, 0xeaff_fffe, 0x2000]);
+        assert_eq!(referencing_instructions(&code_elf(&data), 0x2000), [0x1000]);
+        // And references the address it reaches with it: 0x2000 - (0x1004 + 8).
+        let data = code(&[0xe59f_0008, 0xe08f_0000, 0xe280_0054, 0xeaff_fffe, 0x2000 - 0x100c]);
+        assert_eq!(referencing_instructions(&code_elf(&data), 0x2000), [0x1004]);
     }
 
     #[test]
