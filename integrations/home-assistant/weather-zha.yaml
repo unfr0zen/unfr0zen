@@ -1,0 +1,347 @@
+blueprint:
+  name: Nest weather over ZHA (unfr0zen)
+  description: >-
+    Send current outdoor weather, sunrise/sunset, and optional forecasts to an
+    unfr0zen Nest through ZHA Toolkit. Requires zha_toolkit.attr_write and an
+    unfr0zen thermostat paired with ZHA. No custom quirk, helper script, or MQTT is needed.
+    Current weather updates every 15 minutes. Forecasts update hourly, on manual
+    runs, 15 minutes after Home Assistant starts, and when the weather entity
+    recovers. Forecasts support 24 hourly slots and 6 daily slots.
+    Current weather requires valid temperature AND humidity. Temperatures in
+    Fahrenheit are converted automatically. Rejects unavailable sources, values
+    outside protocol bounds, and sources not reported within the configured age.
+    An HA notification reports rejected data; retained Nest weather cannot be
+    expired by this blueprint. HA report age is not an upstream observation time.
+  domain: automation
+  source_url: https://github.com/unfr0zen/unfr0zen/blob/main/integrations/home-assistant/weather-zha.yaml
+  homeassistant:
+    min_version: "2024.10.0"
+  input:
+    thermostat_ieee:
+      name: Thermostat IEEE address
+      description: >-
+        Copy the Nest's full IEEE address from its ZHA device information,
+        for example 00:11:22:33:44:55:66:77. Do not enter its short network address.
+      selector:
+        text: {}
+    weather_entity:
+      name: Weather entity
+      selector:
+        entity:
+          filter:
+            - domain: weather
+    temperature_sensor:
+      name: Outdoor temperature sensor (optional)
+      description: Leave empty to use the weather entity's temperature.
+      default: ""
+      selector:
+        entity:
+          filter:
+            - domain: sensor
+              device_class: temperature
+    humidity_sensor:
+      name: Outdoor humidity sensor (optional)
+      description: Leave empty to use the weather entity's humidity.
+      default: ""
+      selector:
+        entity:
+          filter:
+            - domain: sensor
+              device_class: humidity
+    max_source_age_minutes:
+      name: Maximum source report age
+      description: >-
+        Reject sources whose HA last_reported is older than this limit.
+        Repeated reports of unchanged readings count as recent reports, but do
+        not prove upstream observation freshness. Rejection leaves the Nest's
+        previous weather in memory and raises a persistent HA notification.
+      default: 60
+      selector:
+        number:
+          min: 15
+          max: 180
+          step: 5
+          unit_of_measurement: min
+          mode: box
+    include_forecasts:
+      name: Send forecasts
+      description: >-
+        Enable after current weather works. Writes up to 96 additional
+        attributes sequentially per hourly forecast refresh. Supports daily or twice-daily
+        providers. Disabling stops updates but does not erase existing forecasts.
+      default: false
+      selector:
+        boolean: {}
+
+mode: single
+max_exceeded: silent
+variables:
+  thermostat_ieee: !input thermostat_ieee
+  weather_entity: !input weather_entity
+  temperature_sensor: !input temperature_sensor
+  humidity_sensor: !input humidity_sensor
+  include_forecasts: !input include_forecasts
+  max_source_age_minutes: !input max_source_age_minutes
+  forecast_due: >-
+    {{ trigger is not defined or trigger.id | default('') != 'quarter' or trigger.now.minute == 0 }}
+
+triggers:
+  - trigger: time_pattern
+    minutes: "/15"
+    id: quarter
+  - trigger: homeassistant
+    event: start
+    id: startup
+  - trigger: state
+    entity_id: !input weather_entity
+    from:
+      - unavailable
+      - unknown
+    not_to:
+      - unavailable
+      - unknown
+
+actions:
+  - if:
+      - condition: trigger
+        id: startup
+    then:
+      - delay: "00:15:00"
+
+  - variables:
+      source_issues: >-
+        {%- set ns = namespace(issues=[]) -%}
+        {%- for entity in ([weather_entity]
+            + ([temperature_sensor] if temperature_sensor else [])
+            + ([humidity_sensor] if humidity_sensor else [])) | unique -%}
+          {%- if not has_value(entity) -%}
+            {%- set ns.issues = ns.issues + [entity ~ ': unavailable or unknown'] -%}
+          {%- else -%}
+            {%- set age = as_timestamp(now()) - as_timestamp(states[entity].last_reported) -%}
+            {%- if age < 0 or age > (max_source_age_minutes | float) * 60 -%}
+              {%- set ns.issues = ns.issues + [entity ~ ': HA report age ' ~ (age / 60) | round(1) ~ ' min'] -%}
+            {%- endif -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {{ ns.issues }}
+
+  # Build explicit typed records from real inputs; the guard below requires
+  # both current fields before any write, so omitted fields cannot pass silently.
+  - variables:
+      current_records: >-
+        {%- set ns = namespace(records=[]) -%}
+        {%- set raw = states(temperature_sensor) if temperature_sensor
+            else state_attr(weather_entity, 'temperature') -%}
+        {%- set unit = state_attr(temperature_sensor, 'unit_of_measurement')
+            if temperature_sensor else state_attr(weather_entity, 'temperature_unit') -%}
+        {%- set temp = raw | float(none) -%}
+        {%- if temp is number and unit in ['°C', '°F', 'K'] -%}
+          {%- set c = ((temp - 32) * 5 / 9) if unit == '°F'
+              else (temp - 273.15 if unit == 'K' else temp) -%}
+          {%- if -60 <= c <= 60 -%}
+            {%- set ns.records = ns.records +
+                [dict(attribute=0, attr_type=41, value=(c * 100) | round(0) | int)] -%}
+          {%- endif -%}
+        {%- endif -%}
+        {%- set humidity = (states(humidity_sensor) if humidity_sensor
+            else state_attr(weather_entity, 'humidity')) | float(none) -%}
+        {%- if humidity is number and 0 <= humidity <= 100 -%}
+          {%- set ns.records = ns.records +
+              [dict(attribute=1, attr_type=32, value=humidity | round(0) | int)] -%}
+        {%- endif -%}
+        {%- set condition = states(weather_entity) -%}
+        {%- if condition not in ['unknown', 'unavailable', 'none', ''] -%}
+          {# A byte list avoids Toolkit's plain-string encoding issue.
+             0x42 still declares a ZCL CharacterString; Toolkit adds length. #}
+          {%- set ns.records = ns.records +
+              [dict(attribute=2, attr_type=66, value=condition[:32].encode('utf-8') | list)] -%}
+        {%- endif -%}
+        {%- set rising = as_timestamp(state_attr('sun.sun', 'next_rising'), none) -%}
+        {%- set setting = as_timestamp(state_attr('sun.sun', 'next_setting'), none) -%}
+        {%- set valid_sun = rising is number and setting is number
+            and 946684800 <= rising < 5241652095
+            and 946684800 <= setting < 5241652095 -%}
+        {%- set ns.records = ns.records + [
+            dict(attribute=3, attr_type=226,
+                 value=(rising | int - 946684800) if valid_sun else 4294967295),
+            dict(attribute=4, attr_type=226,
+                 value=(setting | int - 946684800) if valid_sun else 4294967295)] -%}
+        {{ ns.records }}
+
+  - if:
+      - condition: template
+        value_template: >-
+          {{ source_issues | length > 0
+             or current_records | selectattr('attribute', 'in', [0, 1]) | list | count != 2 }}
+    then:
+      - action: persistent_notification.create
+        data:
+          notification_id: "{{ 'unfr0zen_weather_' ~ thermostat_ieee | replace(':', '') }}"
+          title: Nest outdoor weather update blocked
+          message: >-
+            Weather was not sent to {{ thermostat_ieee }}. Both valid outdoor
+            temperature and humidity are required. Issues: {{ source_issues }}.
+            No fallback values were invented. The Nest may retain older weather;
+            this blueprint cannot expire its weather memory.
+      - stop: "Nest weather inputs are incomplete, unavailable, or stale; no attributes written."
+        error: true
+
+  - repeat:
+      for_each: "{{ current_records }}"
+      sequence:
+        - action: zha_toolkit.attr_write
+          response_variable: write_result
+          data:
+            ieee: "{{ thermostat_ieee | trim }}"
+            endpoint: 1
+            cluster: 64512
+            manf: 4310
+            attribute: "{{ repeat.item.attribute }}"
+            attr_type: "{{ repeat.item.attr_type }}"
+            attr_val: "{{ repeat.item.value }}"
+            read_before_write: false
+            read_after_write: false
+            tries: 3
+        - if:
+            - condition: template
+              value_template: >-
+                {{ write_result is not mapping or not (write_result.success | default(false)) }}
+          then:
+            - stop: "Nest weather attribute write failed; inspect write_result in the automation trace."
+              error: true
+        - delay:
+            milliseconds: 100
+
+  - action: persistent_notification.dismiss
+    data:
+      notification_id: "{{ 'unfr0zen_weather_' ~ thermostat_ieee | replace(':', '') }}"
+
+  - if:
+      - condition: template
+        value_template: >-
+          {{ include_forecasts and forecast_due
+             and states(weather_entity) not in ['unknown', 'unavailable'] }}
+    then:
+      - variables:
+          forecast_features: "{{ state_attr(weather_entity, 'supported_features') | int(0) }}"
+          hourly_response: {}
+          daily_response: {}
+          daily_type: >-
+            {{ 'daily' if (state_attr(weather_entity, 'supported_features') | int(0)) % 2 == 1
+               else 'twice_daily' }}
+
+      # Unsupported forecast types are not requested. Current conditions were
+      # already sent, so a failed forecast fetch cannot prevent those updates.
+      - if:
+          - condition: template
+            value_template: "{{ (forecast_features // 2) % 2 == 1 }}"
+        then:
+          - action: weather.get_forecasts
+            target:
+              entity_id: "{{ weather_entity }}"
+            data:
+              type: hourly
+            response_variable: hourly_response
+            continue_on_error: true
+
+      - if:
+          - condition: template
+            value_template: "{{ forecast_features % 2 == 1 or (forecast_features // 4) % 2 == 1 }}"
+        then:
+          - action: weather.get_forecasts
+            target:
+              entity_id: "{{ weather_entity }}"
+            data:
+              type: "{{ daily_type }}"
+            response_variable: daily_response
+            continue_on_error: true
+
+      - variables:
+          forecast_records: >-
+            {%- set ns = namespace(records=[], days=[]) -%}
+            {%- set unit = state_attr(weather_entity, 'temperature_unit') -%}
+            {%- set hr = hourly_response | default({}, true) -%}
+            {%- set dr = daily_response | default({}, true) -%}
+            {%- set have_hours = hr is mapping and weather_entity in hr
+                and hr[weather_entity] is mapping and 'forecast' in hr[weather_entity] -%}
+            {%- set have_days = dr is mapping and weather_entity in dr
+                and dr[weather_entity] is mapping and 'forecast' in dr[weather_entity] -%}
+            {%- set hours = (hr[weather_entity].forecast | default([], true)) if have_hours else [] -%}
+            {%- set day_list = (dr[weather_entity].forecast | default([], true)) if have_days else [] -%}
+
+            {# Fold daytime/nighttime pairs, such as NWS, into daily highs/lows. #}
+            {%- for f in day_list if f is mapping -%}
+              {%- if f.is_daytime is not defined -%}
+                {%- set ns.days = ns.days + [f] -%}
+              {%- elif f.is_daytime -%}
+                {%- set night = day_list[loop.index] if loop.index < day_list | length else {} -%}
+                {%- set low = night.temperature if night.is_daytime is defined
+                    and not night.is_daytime and night.temperature is defined
+                    else f.templow | default(none) -%}
+                {%- set ns.days = ns.days + [dict(f, templow=low)] -%}
+              {%- endif -%}
+            {%- endfor -%}
+
+            {%- for base, count, forecast, available in
+                [(4096, 24, hours, have_hours), (8192, 6, ns.days, have_days)] -%}
+              {# Preserve the last forecast if retrieval failed. A successful
+                 shorter/empty result clears all unused slot timestamps. #}
+              {%- if available -%}
+                {%- for i in range(count) -%}
+                  {%- set f = forecast[i] if i < forecast | length and forecast[i] is mapping else {} -%}
+                  {%- set slot = base + i * 16 -%}
+                  {%- set stamp = as_timestamp(f.datetime | default(none), none) -%}
+                  {%- set timestamp = (stamp | int - 946684800) if stamp is number
+                      and 946684800 <= stamp < 5241652095 else 4294967295 -%}
+                  {%- set humidity = f.humidity | default(none) | float(none) -%}
+                  {%- set humidity_value = (humidity | round(0) | int)
+                      if humidity is number and 0 <= humidity <= 100 else 255 -%}
+                  {%- set ns.records = ns.records +
+                      [dict(attribute=slot + 2, attr_type=32, value=humidity_value)] -%}
+                  {%- set fields = [(1, f.temperature | default(none))] -%}
+                  {%- if base == 8192 -%}
+                    {%- set fields = fields + [(3, f.templow | default(none))] -%}
+                  {%- endif -%}
+                  {%- for offset, raw_temp in fields -%}
+                    {%- set temp = raw_temp | float(none) -%}
+                    {%- set c = (((temp - 32) * 5 / 9) if unit == '°F'
+                        else (temp - 273.15 if unit == 'K' else temp))
+                        if temp is number and unit in ['°C', '°F', 'K'] else none -%}
+                    {%- set value = ((c * 100) | round(0) | int)
+                        if c is number and -60 <= c <= 60 else -32768 -%}
+                    {%- set ns.records = ns.records +
+                        [dict(attribute=slot + offset, attr_type=41, value=value)] -%}
+                  {%- endfor -%}
+                  {# Write the timestamp last, after the slot's data. #}
+                  {%- set ns.records = ns.records +
+                      [dict(attribute=slot, attr_type=226, value=timestamp)] -%}
+                {%- endfor -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {{ ns.records }}
+
+      - repeat:
+          for_each: "{{ forecast_records }}"
+          sequence:
+            - action: zha_toolkit.attr_write
+              response_variable: write_result
+              data:
+                ieee: "{{ thermostat_ieee | trim }}"
+                endpoint: 1
+                cluster: 64512
+                manf: 4310
+                attribute: "{{ repeat.item.attribute }}"
+                attr_type: "{{ repeat.item.attr_type }}"
+                attr_val: "{{ repeat.item.value }}"
+                read_before_write: false
+                read_after_write: false
+                tries: 3
+            - if:
+                - condition: template
+                  value_template: >-
+                    {{ write_result is not mapping or not (write_result.success | default(false)) }}
+              then:
+                - stop: "Nest forecast attribute write failed; inspect write_result in the automation trace."
+                  error: true
+            - delay:
+                milliseconds: 100
