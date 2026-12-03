@@ -240,22 +240,9 @@ fn serve_into(
     }
     match cmd {
         command::READ => {
-            let mut out = Vec::new();
-            for id in payload.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)) {
-                let mut record = id.to_le_bytes().to_vec();
-                match (ids.contains(&id) && visible(id)).then(|| clusters.read(endpoint, cluster, id)).flatten() {
-                    Some(value) => {
-                        record.extend([status::SUCCESS, value.type_id()]);
-                        value.write(&mut record);
-                    }
-                    None => record.push(status::UNSUPPORTED_ATTRIBUTE),
-                }
-                // The records that fit: the client reads the rest again.
-                if out.len() + record.len() > room {
-                    break;
-                }
-                out.extend(record);
-            }
+            let out = read_records(payload, room, |id| {
+                (ids.contains(&id) && visible(id)).then(|| clusters.read(endpoint, cluster, id)).flatten()
+            });
             answer(command::READ_RESPONSE, &out)
         }
         command::WRITE | command::WRITE_NO_RESPONSE => {
@@ -308,6 +295,41 @@ fn serve_into(
         command::DEFAULT_RESPONSE | command::REPORT => None,
         _ => default(status::UNSUP_GENERAL_COMMAND),
     }
+}
+
+/// A Read Attributes Response's records for the attributes `payload` asks
+/// for, as many as fit in `room`: the client reads the rest again.
+fn read_records(payload: &[u8], room: usize, read: impl Fn(u16) -> Option<Value>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for id in payload.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)) {
+        let mut record = id.to_le_bytes().to_vec();
+        match read(id) {
+            Some(value) => {
+                record.extend([status::SUCCESS, value.type_id()]);
+                value.write(&mut record);
+            }
+            None => record.push(status::UNSUPPORTED_ATTRIBUTE),
+        }
+        if out.len() + record.len() > room {
+            break;
+        }
+        out.extend(record);
+    }
+    out
+}
+
+/// The answer to a standard Read Attributes request a server sends to one of
+/// our client clusters, with `read` giving that cluster's attributes. None
+/// for any other frame.
+pub fn client_read(frame: &[u8], read: impl Fn(u16) -> Option<Value>) -> Option<Vec<u8>> {
+    let [control, sequence, cmd, payload @ ..] = frame else {
+        return None;
+    };
+    if control & (CLUSTER_SPECIFIC | TO_CLIENT | MANUFACTURER_SPECIFIC) != TO_CLIENT || *cmd != command::READ {
+        return None;
+    }
+    let out = read_records(payload, MAX_FRAME - 3, read);
+    Some(frame_out(NO_DEFAULT_RESPONSE, None, *sequence, command::READ_RESPONSE, &out))
 }
 
 /// Whether `frame`, an answer from `serve`, is a default response.
@@ -567,6 +589,27 @@ mod tests {
         ];
         assert_eq!(read_response(&response), Some((6, vec![(0x0001, Value::U8(7))])));
         assert_eq!(read_response(&[0x18, 7, 0x01]), Some((7, vec![])));
+    }
+
+    #[test]
+    fn reads_of_a_client_cluster_are_answered_to_the_server() {
+        let read = |id| (id == 0x0002).then_some(Value::U32(0x0006_0200));
+        // Read 0x0002 and the unknown 0x0003: the response goes client to server.
+        assert_eq!(
+            client_read(&[0x18, 9, 0x00, 0x02, 0x00, 0x03, 0x00], read),
+            Some(vec![0x10, 9, 0x01, 0x02, 0x00, 0x00, 0x23, 0x00, 0x02, 0x06, 0x00, 0x03, 0x00, 0x86])
+        );
+        // Not a read to a client cluster: one to a server, a response, a
+        // cluster command, a manufacturer's, one cut short.
+        for frame in [
+            &[0x00, 9, 0x00, 0x02, 0x00][..],
+            &[0x18, 9, 0x01, 0x02, 0x00, 0x00, 0x20, 1],
+            &[0x19, 9, 0x00, 0x02, 0x00],
+            &[0x1C, 0xD6, 0x10, 9, 0x00, 0x02, 0x00],
+            &[0x18, 9],
+        ] {
+            assert_eq!(client_read(frame, read), None, "{frame:02x?}");
+        }
     }
 
     #[test]
