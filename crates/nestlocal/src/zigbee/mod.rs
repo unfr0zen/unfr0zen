@@ -591,10 +591,11 @@ impl Server {
         if message.aps.cluster == TIME && message.aps.destination_endpoint == THERMOSTAT_ENDPOINT {
             self.time_answer(nest, &message.payload);
         }
+        let (endpoint, mut answers) = answer(nest, &message);
         if message.aps.cluster == ota::CLUSTER && message.aps.destination_endpoint == THERMOSTAT_ENDPOINT {
             ota.message(ezsp, (message.sender, message.aps.source_endpoint), &message.payload)?;
+            answers.extend(ota.read(&message.payload));
         }
-        let (endpoint, answers) = answer(nest, &message);
         let to = (message.sender, message.aps.source_endpoint);
         for answer in answers {
             // A read unanswered now is a failed read: wait briefly for room.
