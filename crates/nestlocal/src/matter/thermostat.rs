@@ -124,6 +124,20 @@ impl PresetHandle {
         };
         (thermostat.equipment.heats().then_some(heat), thermostat.equipment.cools().then_some(cool))
     }
+
+    /// Whether the equipment's current occupied setpoints are still this
+    /// preset's own (Eco and Away always are: their setpoints are read live
+    /// from the same eco flag that marks them active). A fixed preset's can
+    /// drift when something outside Matter -- the app, MQTT, Zigbee -- moves
+    /// the setpoints directly, leaving it stale.
+    fn still_set(self, thermostat: &Thermostat) -> bool {
+        if self.is_eco() {
+            return true;
+        }
+        let (heat, cool) = thermostat.occupied();
+        let (want_heat, want_cool) = self.setpoints(thermostat);
+        want_heat.is_none_or(|h| h == heat) && want_cool.is_none_or(|c| c == cool)
+    }
 }
 
 /// What the unit's equipment does, as the cluster's features have it.
@@ -859,9 +873,15 @@ impl ClusterHandler for Thermostat {
         {
             self.set("schedule_enabled", if enabled { "ON" } else { "OFF" })?;
         }
+        // Only an actual transition touches the preset: a write that just
+        // preserves the current Economy bit (toggling schedule alongside,
+        // say) must not replace Away with the plain Eco handle, nor clear a
+        // fixed preset like Sleep that leaves Economy off either way.
         let economy = value.contains(ProgrammingOperationModeBitmap::ECONOMY);
-        self.set("preset", if economy { "eco" } else { "none" })?;
-        *self.active.lock().unwrap() = economy.then_some(PresetHandle::Eco);
+        if economy != eco {
+            self.set("preset", if economy { "eco" } else { "none" })?;
+            *self.active.lock().unwrap() = economy.then_some(PresetHandle::Eco);
+        }
         Ok(())
     }
 
@@ -1023,11 +1043,13 @@ impl ClusterHandler for Thermostat {
     ) -> Result<P, Error> {
         let eco = self.nest.view().state_str("preset") == "eco";
         // The handle last selected, if it still matches the cloud's own eco
-        // flag; else the default name for whichever of eco or none it is
-        // (eco set or cleared from elsewhere: the app, MQTT, Zigbee).
+        // flag and, for a fixed preset, still holds its own setpoints; else
+        // the default name for whichever of eco or none it is (eco set or
+        // cleared, or a fixed preset's setpoints moved, from elsewhere: the
+        // app, MQTT, Zigbee).
         let stored = *self.active.lock().unwrap();
         let handle = match stored {
-            Some(p) if p.is_eco() == eco => Some(p),
+            Some(p) if p.is_eco() == eco && p.still_set(self) => Some(p),
             _ => eco.then_some(PresetHandle::Eco),
         };
         match handle {
@@ -1903,6 +1925,64 @@ mod tests {
         // A direct write leaves whichever preset was active.
         t.set_occupied_heating_setpoint(ctx(1), 1900).unwrap();
         assert_eq!(active_preset(&t), None);
+    }
+
+    #[test]
+    fn a_fixed_preset_goes_stale_once_something_outside_matter_moves_its_setpoints() {
+        let t = thermostat(
+            fields! {"temperature_scale" => "C"},
+            fields! {"target_temperature_type" => "range", "target_temperature_low" => 20.0,
+            "target_temperature_high" => 24.0, "can_heat" => true, "can_cool" => true},
+        );
+        let select = |handle: &[u8]| {
+            let mut tlv = vec![0x15, 0x30, 0x00, handle.len() as u8];
+            tlv.extend(handle);
+            tlv.push(0x18);
+            t.handle_set_active_preset_request(
+                ctx(1),
+                thermostat::SetActivePresetRequestRequest::new(TLVElement::new(&tlv)),
+            )
+        };
+
+        select(SLEEP).unwrap();
+        assert_eq!(active_preset(&t).as_deref(), Some(SLEEP));
+        // MQTT (or Zigbee, or the app) raises the heating target directly,
+        // not through Matter: the thermostat no longer holds Sleep's setpoint.
+        t.set("target_low", "21").unwrap();
+        assert_eq!(t.occupied_heating_setpoint(ctx(1)).unwrap(), 2100);
+        assert_eq!(active_preset(&t), None);
+    }
+
+    #[test]
+    fn programming_mode_schedule_toggle_with_economy_unchanged_keeps_the_selected_preset() {
+        let t = thermostat(
+            fields! {"away_temperature_low" => 15.0, "away_temperature_high" => 28.0},
+            fields! {"can_heat" => true, "target_temperature_type" => "heat"},
+        );
+        heating(&t);
+        let select = |handle: &[u8]| {
+            let mut tlv = vec![0x15, 0x30, 0x00, handle.len() as u8];
+            tlv.extend(handle);
+            tlv.push(0x18);
+            t.handle_set_active_preset_request(
+                ctx(1),
+                thermostat::SetActivePresetRequestRequest::new(TLVElement::new(&tlv)),
+            )
+        };
+
+        select(AWAY).unwrap();
+        assert_eq!(active_preset(&t).as_deref(), Some(AWAY));
+        // Suspending the schedule while resending Economy as it already
+        // reads must not fall back from Away to the plain Eco handle.
+        t.set_thermostat_programming_operation_mode(ctx(1), ProgrammingOperationModeBitmap::ECONOMY).unwrap();
+        assert_eq!(active_preset(&t).as_deref(), Some(AWAY));
+
+        select(SLEEP).unwrap();
+        assert_eq!(active_preset(&t).as_deref(), Some(SLEEP));
+        // Same for a fixed preset while Economy stays off: suspending the
+        // schedule must not clear Sleep.
+        t.set_thermostat_programming_operation_mode(ctx(1), ProgrammingOperationModeBitmap::empty()).unwrap();
+        assert_eq!(active_preset(&t).as_deref(), Some(SLEEP));
     }
 
     fn preset_setpoints(t: &Thermostat) -> (Option<i16>, Option<i16>) {
