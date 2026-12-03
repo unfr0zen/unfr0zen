@@ -4,8 +4,9 @@
 //! Every Matter temperature is in hundredths of a degree Celsius. The
 //! features follow the equipment the unit reported when Matter started:
 //! heating, cooling, or both and auto; controllers offer the modes from them.
-//! Eco is the one preset (PRES), and the eco temperatures are also the
-//! unoccupied setpoints (OCC).
+//! Five presets (PRES): Eco and Away both read the eco temperatures (the
+//! unoccupied setpoints, OCC); Comfort, Home and Sleep hold their own fixed
+//! setpoints. None of the five is user-editable through Matter yet.
 //!
 //! With auto, heating stays a dead band below cooling: the limits and the
 //! setpoints alike. Outside its range mode the unit has one target, the
@@ -19,7 +20,7 @@
 use crate::cloud::json::Fields;
 use crate::thermostat::schedule::{Catalog, SavedWeek};
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rs_matter::dm::clusters::decl::thermostat::{
     self, ClusterHandler, ControlSequenceOfOperationEnum, OccupancyBitmap, PresetScenarioEnum,
@@ -53,6 +54,91 @@ const GAP: i16 = DEAD_BAND as i16 * 10;
 const ECO_HEAT_MAX: i16 = 2100;
 const ECO_COOL_MIN: i16 = 2400;
 const ECO: &[u8] = b"eco";
+const COMFORT: &[u8] = b"comfort";
+const HOME: &[u8] = b"home";
+const SLEEP: &[u8] = b"sleep";
+const AWAY: &[u8] = b"away";
+
+/// Comfort's fixed setpoints, hundredths of a degree Celsius.
+const COMFORT_HEAT: i16 = 2200;
+const COMFORT_COOL: i16 = 2400;
+/// Home's fixed setpoints: the same defaults `regular_targets` falls back to.
+const HOME_HEAT: i16 = 2000;
+const HOME_COOL: i16 = 2400;
+/// Sleep's fixed setpoints: a modest nighttime setback.
+const SLEEP_HEAT: i16 = 1800;
+const SLEEP_COOL: i16 = 2600;
+
+/// One of the five presets the cluster offers. All are `UserDefined` and
+/// built in: none can be added, removed or edited through Matter yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresetHandle {
+    Eco,
+    Comfort,
+    Home,
+    Sleep,
+    Away,
+}
+
+impl PresetHandle {
+    /// Every preset, Eco first (tests read it as the one at index 0).
+    const ALL: [Self; 5] = [Self::Eco, Self::Comfort, Self::Home, Self::Sleep, Self::Away];
+
+    const fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::Eco => ECO,
+            Self::Comfort => COMFORT,
+            Self::Home => HOME,
+            Self::Sleep => SLEEP,
+            Self::Away => AWAY,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Eco => "eco",
+            Self::Comfort => "comfort",
+            Self::Home => "home",
+            Self::Sleep => "sleep",
+            Self::Away => "away",
+        }
+    }
+
+    fn from_bytes(handle: &[u8]) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.bytes() == handle)
+    }
+
+    /// Whether selecting this preset is the unit's one cloud-side eco flag
+    /// (Eco and Away share it: the unit has no separate "away" setpoint).
+    const fn is_eco(self) -> bool {
+        matches!(self, Self::Eco | Self::Away)
+    }
+
+    /// This preset's heating and cooling setpoints, as the equipment has them.
+    fn setpoints(self, thermostat: &Thermostat) -> (Option<i16>, Option<i16>) {
+        let (heat, cool) = match self {
+            Self::Eco | Self::Away => return thermostat.eco_setpoints(),
+            Self::Comfort => (COMFORT_HEAT, COMFORT_COOL),
+            Self::Home => (HOME_HEAT, HOME_COOL),
+            Self::Sleep => (SLEEP_HEAT, SLEEP_COOL),
+        };
+        (thermostat.equipment.heats().then_some(heat), thermostat.equipment.cools().then_some(cool))
+    }
+
+    /// Whether the equipment's current occupied setpoints are still this
+    /// preset's own (Eco and Away always are: their setpoints are read live
+    /// from the same eco flag that marks them active). A fixed preset's can
+    /// drift when something outside Matter -- the app, MQTT, Zigbee -- moves
+    /// the setpoints directly, leaving it stale.
+    fn still_set(self, thermostat: &Thermostat) -> bool {
+        if self.is_eco() {
+            return true;
+        }
+        let (heat, cool) = thermostat.occupied();
+        let (want_heat, want_cool) = self.setpoints(thermostat);
+        want_heat.is_none_or(|h| h == heat) && want_cool.is_none_or(|c| c == cool)
+    }
+}
 
 /// What the unit's equipment does, as the cluster's features have it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,11 +332,15 @@ pub struct Thermostat {
     nest: Arc<Nest>,
     equipment: Equipment,
     schedules: Schedules,
+    /// The preset last selected through SetActivePresetRequest, kept only
+    /// for ActivePresetHandle's readback: not persisted across a restart,
+    /// and cleared whenever a setpoint is written outside a preset.
+    active: Mutex<Option<PresetHandle>>,
 }
 
 impl Thermostat {
     pub fn new(dataver: Dataver, nest: Arc<Nest>, equipment: Equipment) -> Self {
-        Self { dataver, nest, equipment, schedules: Schedules::default() }
+        Self { dataver, nest, equipment, schedules: Schedules::default(), active: Mutex::new(None) }
     }
 
     fn snapshot(&self) -> Result<crate::cloud::store::Object, ErrorCode> {
@@ -618,6 +708,10 @@ impl Thermostat {
     /// Outside range mode, the side that is not the target moves only when
     /// written: the target otherwise keeps it clear as it reads.
     fn change(&self, heat: Option<i16>, cool: Option<i16>) -> Result<(), Error> {
+        // Every write through here starts clear of whichever preset was
+        // active; callers applying one (handle_set_active_preset_request)
+        // set it again once the write succeeds.
+        *self.active.lock().unwrap() = None;
         let view = self.nest.view();
         let mode = view.mode();
         let (old_heat, old_cool) = self.regular_targets(&view);
@@ -657,6 +751,12 @@ impl Thermostat {
         } else {
             self.change(None, Some(value))
         }
+    }
+
+    /// Eco's (and Away's) setpoints, as the equipment has them.
+    fn eco_setpoints(&self) -> (Option<i16>, Option<i16>) {
+        let (low, high) = self.unoccupied();
+        (self.equipment.heats().then_some(low), self.equipment.cools().then_some(high))
     }
 
     /// The unoccupied (eco) heating and cooling setpoints, inside the limits.
@@ -773,7 +873,16 @@ impl ClusterHandler for Thermostat {
         {
             self.set("schedule_enabled", if enabled { "ON" } else { "OFF" })?;
         }
-        self.set("preset", if value.contains(ProgrammingOperationModeBitmap::ECONOMY) { "eco" } else { "none" })
+        // Only an actual transition touches the preset: a write that just
+        // preserves the current Economy bit (toggling schedule alongside,
+        // say) must not replace Away with the plain Eco handle, nor clear a
+        // fixed preset like Sleep that leaves Economy off either way.
+        let economy = value.contains(ProgrammingOperationModeBitmap::ECONOMY);
+        if economy != eco {
+            self.set("preset", if economy { "eco" } else { "none" })?;
+            *self.active.lock().unwrap() = economy.then_some(PresetHandle::Eco);
+        }
+        Ok(())
     }
 
     fn outdoor_temperature(&self, _ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
@@ -876,11 +985,11 @@ impl ClusterHandler for Thermostat {
         _ctx: impl ReadContext,
         builder: ArrayAttributeRead<PresetTypeStructArrayBuilder<P>, PresetTypeStructBuilder<P>>,
     ) -> Result<P, Error> {
-        // One preset type: user-defined (the unit's eco), named.
+        // One preset type: user-defined (the unit's five fixed presets), named.
         macro_rules! one {
             ($b:expr) => {
                 $b.preset_scenario(PresetScenarioEnum::UserDefined)?
-                    .number_of_presets(1)?
+                    .number_of_presets(PresetHandle::ALL.len() as u8)?
                     .preset_type_features(PresetTypeFeaturesBitmap::SUPPORTS_NAMES)?
                     .end()
             };
@@ -894,7 +1003,7 @@ impl ClusterHandler for Thermostat {
     }
 
     fn number_of_presets(&self, _ctx: impl ReadContext) -> Result<u8, Error> {
-        Ok(1)
+        Ok(PresetHandle::ALL.len() as u8)
     }
 
     fn presets<P: TLVBuilderParent>(
@@ -902,24 +1011,27 @@ impl ClusterHandler for Thermostat {
         _ctx: impl ReadContext,
         builder: ArrayAttributeRead<PresetStructArrayBuilder<P>, PresetStructBuilder<P>>,
     ) -> Result<P, Error> {
-        let (low, high) = self.unoccupied();
-        let low = self.equipment.heats().then_some(low);
-        let high = self.equipment.cools().then_some(high);
-        macro_rules! eco {
-            ($b:expr) => {
-                $b.preset_handle(Nullable::some(Octets(ECO)))?
-                    .preset_scenario(PresetScenarioEnum::UserDefined)?
-                    .name(Some(Nullable::some("eco")))?
-                    .cooling_setpoint(high)?
-                    .heating_setpoint(low)?
-                    .built_in(Nullable::some(true))?
-                    .end()
-            };
+        fn one<P: TLVBuilderParent>(b: PresetStructBuilder<P>, t: &Thermostat, p: PresetHandle) -> Result<P, Error> {
+            let (heat, cool) = p.setpoints(t);
+            b.preset_handle(Nullable::some(Octets(p.bytes())))?
+                .preset_scenario(PresetScenarioEnum::UserDefined)?
+                .name(Some(Nullable::some(p.name())))?
+                .cooling_setpoint(cool)?
+                .heating_setpoint(heat)?
+                .built_in(Nullable::some(true))?
+                .end()
         }
         match builder {
-            ArrayAttributeRead::ReadAll(array) => eco!(array.push()?)?.end(),
-            ArrayAttributeRead::ReadOne(0, item) => eco!(item),
-            ArrayAttributeRead::ReadOne(..) => Err(ErrorCode::ConstraintError.into()),
+            ArrayAttributeRead::ReadAll(mut array) => {
+                for p in PresetHandle::ALL {
+                    array = one(array.push()?, self, p)?;
+                }
+                array.end()
+            }
+            ArrayAttributeRead::ReadOne(i, item) => match PresetHandle::ALL.get(usize::from(i)) {
+                Some(&p) => one(item, self, p),
+                None => Err(ErrorCode::ConstraintError.into()),
+            },
             ArrayAttributeRead::ReadNone(array) => array.end(),
         }
     }
@@ -929,10 +1041,20 @@ impl ClusterHandler for Thermostat {
         _ctx: impl ReadContext,
         builder: NullableBuilder<P, OctetsBuilder<P>>,
     ) -> Result<P, Error> {
-        if self.nest.view().state_str("preset") == "eco" {
-            builder.non_null()?.set(Octets(ECO))
-        } else {
-            builder.null()
+        let eco = self.nest.view().state_str("preset") == "eco";
+        // The handle last selected, if it still matches the cloud's own eco
+        // flag and, for a fixed preset, still holds its own setpoints; else
+        // the default name for whichever of eco or none it is (eco set or
+        // cleared, or a fixed preset's setpoints moved, from elsewhere: the
+        // app, MQTT, Zigbee).
+        let stored = *self.active.lock().unwrap();
+        let handle = match stored {
+            Some(p) if p.is_eco() == eco && p.still_set(self) => Some(p),
+            _ => eco.then_some(PresetHandle::Eco),
+        };
+        match handle {
+            Some(p) => builder.non_null()?.set(Octets(p.bytes())),
+            None => builder.null(),
         }
     }
 
@@ -1021,9 +1143,22 @@ impl ClusterHandler for Thermostat {
         request: thermostat::SetActivePresetRequestRequest<'_>,
     ) -> Result<(), Error> {
         match request.preset_handle()?.into_option() {
-            None => self.set("preset", "none"),
-            Some(handle) if handle.0 == ECO => self.set("preset", "eco"),
-            Some(_) => Err(ErrorCode::NotFound.into()),
+            None => {
+                self.set("preset", "none")?;
+                *self.active.lock().unwrap() = None;
+                Ok(())
+            }
+            Some(handle) => {
+                let preset = PresetHandle::from_bytes(handle.0).ok_or(ErrorCode::NotFound)?;
+                if preset.is_eco() {
+                    self.set("preset", "eco")?;
+                } else {
+                    let (heat, cool) = preset.setpoints(self);
+                    self.change(heat, cool)?;
+                }
+                *self.active.lock().unwrap() = Some(preset);
+                Ok(())
+            }
         }
     }
 
@@ -1733,24 +1868,121 @@ mod tests {
         select(ECO).unwrap();
         assert_eq!(field(&t.nest, "device", "eco")["mode"], json!("manual-eco"));
         assert_eq!(active_preset(&t).as_deref(), Some(ECO));
-        assert_eq!(code(select(b"away")), ErrorCode::NotFound);
+        // Away shares the unit's one eco flag, but keeps its own handle.
+        select(AWAY).unwrap();
+        assert_eq!(field(&t.nest, "device", "eco")["mode"], json!("manual-eco"));
+        assert_eq!(active_preset(&t).as_deref(), Some(AWAY));
+        assert_eq!(code(select(b"nope")), ErrorCode::NotFound);
         assert_eq!(field(&t.nest, "device", "eco")["mode"], json!("manual-eco"));
         select(&[]).unwrap();
         assert_eq!(field(&t.nest, "device", "eco")["mode"], json!("schedule"));
         assert_eq!(active_preset(&t), None);
 
         // The preset the active handle names, holding the eco temperatures.
-        let mut buf = [0u8; 256];
+        let mut buf = [0u8; 1024];
         let mut wb = WriteBuf::new(&mut buf);
         let array = PresetStructArrayBuilder::new(TLVWriteParent::new("test", &mut wb), &TLVTag::Anonymous).unwrap();
         t.presets(ctx(1), ArrayAttributeRead::ReadAll(array)).unwrap();
         let len = wb.get_tail();
         let presets: TLVArray<'_, thermostat::PresetStruct<'_>> = TLVArray::new(TLVElement::new(&buf[..len])).unwrap();
         let presets: Vec<_> = presets.iter().map(Result::unwrap).collect();
-        assert_eq!(presets.len(), 1);
+        assert_eq!(presets.len(), 5);
         assert_eq!(presets[0].preset_handle().unwrap().into_option().map(|h| h.0), Some(ECO));
         assert_eq!(presets[0].heating_setpoint().unwrap(), Some(1500));
         assert_eq!(presets[0].cooling_setpoint().unwrap(), Some(2840));
+    }
+
+    #[test]
+    fn fixed_presets_apply_their_setpoints_and_clear_on_a_direct_write() {
+        let t = thermostat(
+            fields! {"temperature_scale" => "C"},
+            fields! {"target_temperature_type" => "range", "target_temperature_low" => 20.0,
+            "target_temperature_high" => 24.0, "can_heat" => true, "can_cool" => true},
+        );
+        let select = |handle: &[u8]| {
+            let mut tlv = vec![0x15, 0x30, 0x00, handle.len() as u8];
+            tlv.extend(handle);
+            tlv.push(0x18);
+            t.handle_set_active_preset_request(
+                ctx(1),
+                thermostat::SetActivePresetRequestRequest::new(TLVElement::new(&tlv)),
+            )
+        };
+        let targets = || (t.occupied_heating_setpoint(ctx(1)).unwrap(), t.occupied_cooling_setpoint(ctx(1)).unwrap());
+
+        select(COMFORT).unwrap();
+        assert_eq!(active_preset(&t).as_deref(), Some(COMFORT));
+        assert_eq!(targets(), (COMFORT_HEAT, COMFORT_COOL));
+
+        select(HOME).unwrap();
+        assert_eq!(active_preset(&t).as_deref(), Some(HOME));
+        assert_eq!(targets(), (HOME_HEAT, HOME_COOL));
+
+        select(SLEEP).unwrap();
+        assert_eq!(active_preset(&t).as_deref(), Some(SLEEP));
+        assert_eq!(targets(), (SLEEP_HEAT, SLEEP_COOL));
+
+        // A direct write leaves whichever preset was active.
+        t.set_occupied_heating_setpoint(ctx(1), 1900).unwrap();
+        assert_eq!(active_preset(&t), None);
+    }
+
+    #[test]
+    fn a_fixed_preset_goes_stale_once_something_outside_matter_moves_its_setpoints() {
+        let t = thermostat(
+            fields! {"temperature_scale" => "C"},
+            fields! {"target_temperature_type" => "range", "target_temperature_low" => 20.0,
+            "target_temperature_high" => 24.0, "can_heat" => true, "can_cool" => true},
+        );
+        let select = |handle: &[u8]| {
+            let mut tlv = vec![0x15, 0x30, 0x00, handle.len() as u8];
+            tlv.extend(handle);
+            tlv.push(0x18);
+            t.handle_set_active_preset_request(
+                ctx(1),
+                thermostat::SetActivePresetRequestRequest::new(TLVElement::new(&tlv)),
+            )
+        };
+
+        select(SLEEP).unwrap();
+        assert_eq!(active_preset(&t).as_deref(), Some(SLEEP));
+        // MQTT (or Zigbee, or the app) raises the heating target directly,
+        // not through Matter: the thermostat no longer holds Sleep's setpoint.
+        t.set("target_low", "21").unwrap();
+        assert_eq!(t.occupied_heating_setpoint(ctx(1)).unwrap(), 2100);
+        assert_eq!(active_preset(&t), None);
+    }
+
+    #[test]
+    fn programming_mode_schedule_toggle_with_economy_unchanged_keeps_the_selected_preset() {
+        let t = thermostat(
+            fields! {"away_temperature_low" => 15.0, "away_temperature_high" => 28.0},
+            fields! {"can_heat" => true, "target_temperature_type" => "heat"},
+        );
+        heating(&t);
+        let select = |handle: &[u8]| {
+            let mut tlv = vec![0x15, 0x30, 0x00, handle.len() as u8];
+            tlv.extend(handle);
+            tlv.push(0x18);
+            t.handle_set_active_preset_request(
+                ctx(1),
+                thermostat::SetActivePresetRequestRequest::new(TLVElement::new(&tlv)),
+            )
+        };
+
+        select(AWAY).unwrap();
+        assert_eq!(active_preset(&t).as_deref(), Some(AWAY));
+        // Suspending the schedule while resending Economy as it already
+        // reads must not fall back from Away to the plain Eco handle.
+        t.set_thermostat_programming_operation_mode(ctx(1), ProgrammingOperationModeBitmap::ECONOMY).unwrap();
+        assert_eq!(active_preset(&t).as_deref(), Some(AWAY));
+
+        select(SLEEP).unwrap();
+        assert_eq!(active_preset(&t).as_deref(), Some(SLEEP));
+        // Same for a fixed preset while Economy stays off: suspending the
+        // schedule must not clear Sleep.
+        t.set_thermostat_programming_operation_mode(ctx(1), ProgrammingOperationModeBitmap::empty()).unwrap();
+        assert_eq!(active_preset(&t).as_deref(), Some(SLEEP));
     }
 
     fn preset_setpoints(t: &Thermostat) -> (Option<i16>, Option<i16>) {
