@@ -930,23 +930,8 @@ mod tests {
     #[test]
     fn the_water_heater_comes_with_hot_water_control() {
         let ids = |hot_water| {
-            let switches =
-                crate::matter::extras::switches(&unit(fields! {"has_hot_water_control" => true, "has_fan" => true}));
-            super::super::node_for_network(
-                true,
-                super::super::Equipment::Both,
-                hot_water,
-                &switches,
-                false,
-                crate::matter::extras::HeatPump::default(),
-                super::super::BoilerEndpoints::default(),
-                false,
-                true,
-            )
-            .endpoints
-            .iter()
-            .map(|e| e.id)
-            .collect::<Vec<_>>()
+            super::super::Shape::of(&unit(fields! {"has_hot_water_control" => hot_water, "has_fan" => true}))
+                .endpoints(false, true)
         };
         assert!(!ids(false).contains(&WATER_HEATER));
         assert!(ids(true).contains(&WATER_HEATER));

@@ -11,12 +11,17 @@
 pub mod beacon;
 pub mod chip;
 pub mod hci;
+pub mod paired;
 #[cfg(target_os = "linux")]
 pub mod port;
+pub mod readings;
+#[cfg(any(target_os = "linux", test))]
+mod relay;
 pub mod socket;
 
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -508,23 +513,35 @@ pub fn select(store: &Store, serial: &str, bucket: &str) {
 
 fn choose(store: &Store, serial: &str, bucket: &str, active: bool) {
     let key = format!("rcs_settings.{serial}");
-    let mut associated = listed(store.get(&key).as_ref().and_then(|o| o.value.get("associated_rcs_sensors")));
+    let _ = store.update(&key, 0, 0, false, |_, object| {
+        choose_in(object, bucket, active);
+        Ok(())
+    });
+}
+
+fn choose_in(object: &mut crate::cloud::store::Object, bucket: &str, active: bool) {
+    let mut associated = listed(object.value.get("associated_rcs_sensors"));
     if !associated.iter().any(|v| v == bucket) {
         associated.push(bucket.into());
     }
-    store.merge(
-        &key,
-        &fields! {
-            "active_rcs_sensors" => if active { vec![Value::from(bucket)] } else { Vec::new() },
-            "associated_rcs_sensors" => associated,
+    if !object.backplate_selected && paired_choice(&object.value, Some(bucket)).is_none() {
+        object.value.extend(fields! {
+            "active_rcs_sensors" => if active {vec![Value::from(bucket)]} else {Vec::new()},
             "rcs_control_setting" => "OVERRIDE",
             "multiroom_active" => false,
             "thermostat_alert" => "OFF",
-        },
-        0,
-        0,
-        false,
-    );
+        });
+    }
+    object.value.insert("associated_rcs_sensors".into(), associated.into());
+}
+
+fn paired_choice<'a>(settings: &'a crate::cloud::json::Fields, external: Option<&str>) -> Option<&'a str> {
+    let active = settings.get("active_rcs_sensors")?.as_array()?.first()?.as_str()?;
+    let associated = settings.get("associated_rcs_sensors")?.as_array()?;
+    (Some(active) != external
+        && nest_sensors::valid_id(active.strip_prefix("kryptonite.")?)
+        && associated.iter().any(|v| v == active))
+    .then_some(active)
 }
 
 /// nlclient turns sensors OFF while it starts, before it has heard of them:
@@ -537,7 +554,7 @@ fn choose(store: &Store, serial: &str, bucket: &str, active: bool) {
 /// Not at once: this watch runs inside nlclient's own update, whose answer
 /// would carry the new revision and timestamp without the values, and nlclient
 /// would take itself to be up to date. Later, the change reaches it as a push.
-pub fn keep_selected(store: &Arc<Store>, serial: &str, sensor: &Arc<Sensor>) {
+pub fn keep_selected(store: &Arc<Store>, serial: &str, sensor: Option<&Arc<Sensor>>) {
     keep_selected_by(store, serial, sensor, || {
         let id = socket::client_process()?;
         Some(Client { id, age: socket::client_age(id.1)? })
@@ -564,39 +581,59 @@ struct Client {
 fn keep_selected_by(
     store: &Arc<Store>,
     serial: &str,
-    sensor: &Arc<Sensor>,
+    sensor: Option<&Arc<Sensor>>,
     process: impl Fn() -> Option<Client> + Send + Sync + 'static,
 ) {
     let process = Arc::new(process);
     let key = format!("rcs_settings.{serial}");
-    let waiting = Arc::new(AtomicBool::new(false));
-    let (again, answer_serial, answer_sensor) = (store.clone(), serial.to_string(), sensor.clone());
+    let pending = Arc::new(Mutex::new(None));
+    let (again, answer_sensor) = (Arc::downgrade(store), sensor.cloned());
     let watching = process.clone();
-    store.watch(move |o| {
+    let pending_off = pending.clone();
+    store.watch_device(move |before, o| {
         if o.key != key || o.value.get("rcs_control_setting").and_then(Value::as_str) != Some("OFF") {
             return;
         }
-        if watching().is_some_and(|client| client.age >= STARTUP) {
+        if o.backplate_selected || watching().is_some_and(|client| client.age >= STARTUP) {
             return;
         }
-        if waiting.swap(true, Ordering::SeqCst) {
+        let external = answer_sensor.as_ref().map(|s| s.bucket.as_str());
+        let paired = paired_choice(before, external);
+        let Some(target) = paired.or(external) else { return };
+        let mut waiting = pending.lock().unwrap();
+        let scheduled = waiting.is_some();
+        // A repeated OFF can carry a new revision after nlclient has cleared its active list.
+        if !scheduled || paired.is_some() || before.get("rcs_control_setting").and_then(Value::as_str) != Some("OFF") {
+            *waiting = Some(target.to_owned());
+        }
+        if scheduled {
             return;
         }
-        let (store, serial, sensor, waiting) =
-            (again.clone(), answer_serial.clone(), answer_sensor.clone(), waiting.clone());
+        let (store, key, pending, sensor) = (again.clone(), key.clone(), pending.clone(), answer_sensor.clone());
         std::thread::spawn(move || {
             std::thread::sleep(SELECT_AFTER);
-            waiting.store(false, Ordering::SeqCst);
-            if sensor.has_reading() {
-                sensor.select_when_ready(&store, &serial);
-            } else {
-                choose(&store, &serial, &sensor.bucket, false);
-            }
+            let Some(store) = store.upgrade() else { return };
+            let has_reading = sensor.as_ref().is_some_and(|s| s.has_reading());
+            let _ = store.update(&key, 0, 0, false, |_, current| {
+                let Some(target) = pending.lock().unwrap().take() else { return Ok(()) };
+                if current.backplate_selected
+                    || current.value.get("rcs_control_setting").and_then(Value::as_str) != Some("OFF")
+                {
+                    return Ok(());
+                }
+                if sensor.as_ref().is_some_and(|s| s.bucket == target) {
+                    choose_in(current, &target, has_reading);
+                } else if listed(current.value.get("associated_rcs_sensors")).iter().any(|v| v == &target) {
+                    choose_in(current, &target, true);
+                }
+                Ok(())
+            });
         });
     });
     // An OFF that is the one stored is no change, and the watch does not hear it: with one
     // stored, a new process first takes the association back, so that its OFF is one. This
     // looks every WATCH_EVERY, and nlclient's OFF comes later than that after it starts.
+    let Some(sensor) = sensor else { return };
     let (store, sensor, serial) = (Arc::downgrade(store), Arc::downgrade(sensor), serial.to_string());
     std::thread::spawn(move || {
         let mut last = process().map(|client| client.id);
@@ -610,7 +647,7 @@ fn keep_selected_by(
                     let off = store
                         .get(&format!("rcs_settings.{serial}"))
                         .is_some_and(|o| o.value.get("rcs_control_setting").and_then(Value::as_str) == Some("OFF"));
-                    if off {
+                    if off && pending_off.lock().unwrap().is_none() {
                         choose(&store, &serial, &sensor.bucket, false);
                     }
                 }
@@ -651,6 +688,7 @@ pub fn withdraw(path: &Path, store: &Store, serial: &str) {
 }
 
 /// Whether nlclient has this sensor selected, as opposed to the backplate.
+#[cfg(test)]
 pub fn selected(store: &Store, serial: &str, bucket: &str) -> bool {
     store
         .get(&format!("rcs_settings.{serial}"))
@@ -746,6 +784,27 @@ mod tests {
         let (ble, _) = self::sensor("immediate-selection");
         ble.select_when_ready(&store, "S");
         assert_eq!(store.get("rcs_settings.S").unwrap().value["active_rcs_sensors"], json!([ble.bucket]));
+    }
+
+    #[test]
+    fn sensor_selector_honors_a_new_backplate_pick_while_delivery_is_pending() {
+        use crate::thermostat::bridge::tests::{external_sensor, test_bridge};
+        let bridge = test_bridge();
+        let dir = tempfile::tempdir().unwrap();
+        let sensor = external_sensor(&bridge, dir.path());
+        let pending = Arc::new(AtomicBool::new(false));
+        let request = pending.clone();
+        sensor.select_after_delivery.set(Box::new(move || request.store(true, Ordering::SeqCst))).ok().unwrap();
+        let id = sensor.bucket.strip_prefix("kryptonite.").unwrap();
+        bridge.select_paired(id).unwrap();
+        assert!(pending.load(Ordering::SeqCst));
+        assert!(!selected(&bridge.store, &bridge.serial, &sensor.bucket));
+        bridge.select_paired("backplate").unwrap();
+        select(&bridge.store, &bridge.serial, &sensor.bucket);
+        assert!(!selected(&bridge.store, &bridge.serial, &sensor.bucket));
+        bridge.select_paired(id).unwrap();
+        select(&bridge.store, &bridge.serial, &sensor.bucket);
+        assert!(selected(&bridge.store, &bridge.serial, &sensor.bucket));
     }
 
     #[test]
@@ -871,7 +930,7 @@ mod tests {
         let store = temp_store();
         store.merge("link.S", &fields! {"structure" => "structure.home"}, 0, 0, false);
         ensure_buckets(&store, "S", &sensor.bucket, None);
-        keep_selected_by(&store, "S", &sensor, || None);
+        keep_selected_by(&store, "S", Some(&sensor), || None);
         let setting = || store.get("rcs_settings.S").unwrap().value;
         let off = || {
             store.merge(
@@ -910,7 +969,7 @@ mod tests {
         // nlclient's process, whose start the test moves by its pid and age.
         let process = Arc::new(Mutex::new(Some(Client { id: (100, 1), age: STARTUP })));
         let running = process.clone();
-        keep_selected_by(&store, "S", &sensor, move || *running.lock().unwrap());
+        keep_selected_by(&store, "S", Some(&sensor), move || *running.lock().unwrap());
         let setting = || store.get("rcs_settings.S").unwrap().value;
         let settle = || std::thread::sleep(SELECT_AFTER * 20 + WATCH_EVERY * 20);
         // The screen's backplate comes with OFF, as nlclient's start-up does.
@@ -956,6 +1015,57 @@ mod tests {
     }
 
     #[test]
+    fn paired_selection_survives_the_first_external_reading_and_client_startup() {
+        let dir = dir("paired-startup");
+        let sensor = Sensor::open(&dir.join("identity"), "S", &dir.join("settings"), Duration::from_secs(60)).unwrap();
+        let store = temp_store();
+        store.merge("link.S", &fields! {"structure"=>"structure.home"}, 0, 0, false);
+        let paired = "kryptonite.18B4300000000001";
+        select(&store, "S", paired);
+        ensure_buckets(&store, "S", &sensor.bucket, None);
+        sensor.set(21.0).unwrap();
+        sensor.select_when_ready(&store, "S");
+        assert!(selected(&store, "S", paired));
+        assert_eq!(
+            store.get("rcs_settings.S").unwrap().value["associated_rcs_sensors"],
+            json!([paired, sensor.bucket])
+        );
+        keep_selected_by(&store, "S", Some(&sensor), || Some(Client { id: (1, 1), age: Duration::ZERO }));
+        store.merge(
+            "rcs_settings.S",
+            &fields! {"rcs_control_setting"=>"OFF","active_rcs_sensors"=>Vec::<Value>::new()},
+            0,
+            0,
+            true,
+        );
+        store.merge("rcs_settings.S", &fields! {"rcs_control_setting"=>"OFF","sensor_insights"=>"updated"}, 0, 0, true);
+        std::thread::sleep(SELECT_AFTER * 20);
+        assert!(selected(&store, "S", paired));
+    }
+
+    #[test]
+    fn an_explicit_backplate_choice_cancels_a_pending_startup_restore() {
+        let bridge = crate::thermostat::bridge::tests::test_bridge();
+        let id = "18B4300000000001";
+        paired::offer(&bridge, &[(id, "Hall")]);
+        bridge.select_paired(id).unwrap();
+        keep_selected_by(&bridge.store, &bridge.serial, None, || None);
+        let key = format!("rcs_settings.{}", bridge.serial);
+        bridge.store.merge(
+            &key,
+            &fields! {"rcs_control_setting"=>"OFF","active_rcs_sensors"=>Vec::<Value>::new()},
+            0,
+            0,
+            true,
+        );
+        bridge.select_paired("backplate").unwrap();
+        std::thread::sleep(SELECT_AFTER * 20);
+        let settings = bridge.store.get(&key).unwrap();
+        assert!(settings.backplate_selected);
+        assert_eq!(settings.value["active_rcs_sensors"], json!([]));
+    }
+
+    #[test]
     fn nlclient_restarting_with_the_sensor_selected_leaves_it_selected() {
         let dir = dir("restart");
         let sensor = Sensor::open(&dir.join("sensor.json"), "S", &dir.join("none"), Duration::from_secs(1800)).unwrap();
@@ -966,7 +1076,7 @@ mod tests {
         select(&store, "S", &sensor.bucket);
         let process = Arc::new(Mutex::new(Some(Client { id: (100, 1), age: STARTUP })));
         let running = process.clone();
-        keep_selected_by(&store, "S", &sensor, move || *running.lock().unwrap());
+        keep_selected_by(&store, "S", Some(&sensor), move || *running.lock().unwrap());
         std::thread::sleep(WATCH_EVERY * 20);
         // It starts again with the sensor selected, and makes no OFF.
         *process.lock().unwrap() = Some(Client { id: (200, 2), age: Duration::ZERO });

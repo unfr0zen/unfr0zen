@@ -119,6 +119,12 @@ impl Bridge {
         let bridge = self.clone();
         self.store.watch(move |o| bridge.changed(o));
         let bridge = Arc::downgrade(self);
+        self.readings.on_change(move || {
+            if let Some(b) = bridge.upgrade() {
+                b.publish_state();
+            }
+        });
+        let bridge = Arc::downgrade(self);
         self.occupancy.on_change(move || {
             if let Some(bridge) = bridge.upgrade() {
                 bridge.publish_state();
@@ -399,7 +405,14 @@ impl Bridge {
         shown.insert("external_power".into(), self.power.external().map_or(Value::Null, Value::from));
         if let Some(sensor) = self.sensor.get() {
             shown.insert("external_temperature".into(), sensor.reading().map_or(Value::Null, Value::from));
-            shown.insert("temperature_source".into(), self.temperature_source().map_or(Value::Null, Value::from));
+        }
+        if let Some(source) = self.temperature_source() {
+            shown.insert("temperature_source".into(), source.into());
+        }
+        let menu = self.paired_menu();
+        if menu.choices.len() > 1 {
+            shown.insert("paired_sensor".into(), menu.selected.into());
+            shown.insert("paired_sensors".into(), serde_json::json!(menu.choices));
         }
         // How the connection fares, since nestlocal started: in the state a
         // reconnection publishes, so a drop shows at once.

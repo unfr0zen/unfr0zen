@@ -156,6 +156,24 @@ fn main() {
     runtime.block_on(run(config));
 }
 
+/// Physical sensors nlclient can hear with the configured Bluetooth owner.
+fn paired_slots(config: &flags::Config, ble: Option<&device::Ble>) -> Option<usize> {
+    if matches!(ble?, device::Ble::Hci(_)) {
+        return Some(6 - usize::from(config.external_temperature));
+    }
+    #[cfg(target_os = "linux")]
+    if matter_takes_ble(config) {
+        return Some(0);
+    }
+    if config.ble_relay {
+        Some(5)
+    } else if config.external_temperature {
+        Some(0)
+    } else {
+        Some(6)
+    }
+}
+
 /// nlclient's settings file, as it should be when nlclient starts.
 fn prepare_settings(config: &flags::Config) {
     let path = &config.settings;
@@ -165,14 +183,24 @@ fn prepare_settings(config: &flags::Config) {
         Err(e) => fatal!("{e}"),
     }
     let identity = std::path::Path::new(&config.external_temperature_store);
+    let slots = paired_slots(config, device::current().ble.as_ref());
+    let where_id = if slots.is_some() || config.external_temperature {
+        let store = store::Store::new(&config.state);
+        let settings = device::current().omap().then_some(std::path::Path::new(path));
+        sensor::where_id(&store, &config.serial, settings)
+    } else {
+        None
+    };
+    if let Some(slots) = slots {
+        if let Err(e) = sensor::paired::prepare(config, slots, where_id.as_deref()) {
+            logf!("paired sensors: {e}");
+        }
+    }
     if !config.external_temperature {
         if let Err(e) = sensor::forget_settings(identity, std::path::Path::new(path)) {
             logf!("external temperature: {e}");
         }
     } else if device::current().ble.is_some() || device::current().omap() {
-        let store = store::Store::new(&config.state);
-        let settings = device::current().omap().then_some(std::path::Path::new(path));
-        let where_id = sensor::where_id(&store, &config.serial, settings);
         if let Err(e) =
             sensor::prepare_settings(identity, std::path::Path::new(path), &config.serial, where_id.as_deref())
         {
@@ -214,14 +242,16 @@ fn start_sensor(config: &flags::Config, store: &Arc<store::Store>) -> Option<Arc
         // Its Sensors view lists the sensor under the room, so it follows a move.
         sensor::keep_location(store, &config.serial, &sensor.bucket);
     } else {
-        sensor::keep_selected(store, &config.serial, &sensor);
+        sensor::keep_selected(store, &config.serial, Some(&sensor));
     }
     let (known, shared) = (store.clone(), format!("shared.{}", config.serial));
     sensor.introduce_with(move || known.get(&shared)?.value.get("current_temperature")?.as_f64());
     #[cfg(target_os = "linux")]
     {
         let result = match &device.ble {
-            Some(device::Ble::Da14580(chip)) => sensor::port::start(Some(sensor.clone()), chip, config.matter),
+            Some(device::Ble::Da14580(chip)) => {
+                sensor::port::start(Some(sensor.clone()), chip, config.matter, config.ble_relay)
+            }
             Some(device::Ble::Hci(hci)) => sensor::hci::start(sensor.clone(), hci),
             None => sensor::socket::start(sensor.clone(), store.clone(), config.serial.clone()),
         };
@@ -238,12 +268,17 @@ async fn run(config: flags::Config) {
     let store = store::Store::new(&config.state);
     structure::ensure_structure(&store, &config.serial);
     tokio::spawn(store.clone().save_changes());
+    let paired_keys = paired_slots(&config, device::current().ble.as_ref())
+        .map(|slots| sensor::paired::start(&config, &store, slots));
     let sensor = start_sensor(&config, &store);
+    if paired_keys.is_some() && sensor.is_none() {
+        sensor::keep_selected(&store, &config.serial, None);
+    }
     #[cfg(target_os = "linux")]
     if let (true, false, Some(ble)) =
         (matter_takes_ble(&config), config.external_temperature, device::current().da14580())
     {
-        if let Err(e) = sensor::port::start(None, ble, true) {
+        if let Err(e) = sensor::port::start(None, ble, true, false) {
             logf!("matter BLE: stand-in: {e}");
         }
     }
@@ -308,6 +343,9 @@ async fn run(config: flags::Config) {
     }
     if let Some(bridge) = &integration {
         let mut readers: Vec<Arc<dyn eventlog::Reader>> = vec![bridge.occupancy.clone()];
+        if paired_keys.is_some() {
+            readers.push(bridge.readings.clone());
+        }
         if !config.zigbee && !config.matter_thread && !wwn_boiler {
             bridge.opentherm.settings(config.settings.clone().into());
             readers.push(bridge.opentherm.clone());
@@ -397,6 +435,7 @@ async fn run(config: flags::Config) {
         origin: config.origin,
         verbose: config.verbose,
         hold: config.hold,
+        paired_keys,
         display_replay: std::sync::Mutex::new(Some(format!("device.{}", config.serial))),
     });
     let stopped = cloud.serve(&config.listen, tls).await;
@@ -405,6 +444,21 @@ async fn run(config: flags::Config) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn thermostat_e_keeps_official_sensor_slots_with_shared_bluetooth() {
+        use super::{device, flags, paired_slots};
+        let hci = device::Ble::Hci(device::Hci { uart: "/dev/ttyble0", alias: "serial-ble0" });
+        let mut config = flags::parse(&[]).ok().unwrap();
+        for matter in [false, true] {
+            config.matter = matter;
+            for external in [false, true] {
+                config.external_temperature = external;
+                assert_eq!(paired_slots(&config, Some(&hci)), Some(if external { 5 } else { 6 }));
+                assert_eq!(paired_slots(&config, None), None);
+            }
+        }
+    }
+
     #[test]
     fn a_panic_on_any_thread_ends_the_process() {
         if std::env::var_os("NESTLOCAL_PANIC_CHILD").is_some() {

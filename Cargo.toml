@@ -7,6 +7,7 @@ members = [
   "crates/unfr0zen-cli",
   "crates/unfr0zen-gui",
   "crates/nestlocal",
+  "crates/nestlocal/sensors",
   "crates/nestlocal-theme",
 ]
 

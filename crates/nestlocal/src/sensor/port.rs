@@ -107,7 +107,7 @@ fn cover_reset(ble: &Da14580) -> io::Result<(OwnedFd, PathBuf)> {
 }
 
 /// A new PTY's master and its other end, raw, with `link` pointing at it.
-fn open_pty(link: &Path) -> io::Result<(OwnedFd, OwnedFd)> {
+pub(super) fn open_pty(link: &Path) -> io::Result<(OwnedFd, OwnedFd)> {
     // SAFETY: posix_openpt takes only flags; the descriptor is owned at once.
     let master = unsafe {
         OwnedFd::from_raw_fd(check(libc::posix_openpt(
@@ -208,6 +208,7 @@ fn hold(link: &Path) -> io::Result<()> {
         libc::setsid();
         libc::prctl(libc::PR_SET_NAME, c"ble-pty".as_ptr());
     }
+    // Keep the slave open so restarting nlclient does not hang up the relay.
     let (master, _slave) = open_pty(link)?;
     let listener = UnixListener::bind_addr(&holder_address()?)?;
     let mut handed_out = false;
@@ -349,13 +350,21 @@ fn run(sensor: Option<Arc<Sensor>>, master: OwnedFd, inotify: OwnedFd, value: Pa
 }
 
 /// Puts the stand-in in place, then runs it. Returns once nlclient may start.
-pub fn start(sensor: Option<Arc<Sensor>>, ble: &'static Da14580, matter: bool) -> io::Result<()> {
+pub fn start(sensor: Option<Arc<Sensor>>, ble: &'static Da14580, matter: bool, relay: bool) -> io::Result<()> {
     fs::create_dir_all(DIR)?;
     let (inotify, value) = cover_reset(ble)?;
     let (master, had_one) = fetch_master()?;
     if had_one {
         write_all(master.as_raw_fd(), &[RESTART_BLE]);
         logf!("BLE stand-in: asked nlclient to start its BLE over");
+    }
+    if relay {
+        let sensor = sensor.ok_or_else(|| io::Error::other("BLE relay requires an external sensor"))?;
+        let reset = Path::new(&reset_dir(ble)).join("value");
+        std::thread::Builder::new()
+            .name("ble-relay".into())
+            .spawn(move || super::relay::uart::run(ble, reset, master, inotify, value, sensor))?;
+        return Ok(());
     }
     let mut ends = [0 as RawFd; 2];
     // SAFETY: ends is writable for two descriptors.

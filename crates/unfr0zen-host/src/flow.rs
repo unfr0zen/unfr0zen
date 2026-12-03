@@ -65,6 +65,7 @@ pub struct SetupInputs {
     /// Regulate from an external thermometer's readings: nestlocal plays a Nest
     /// Temperature Sensor.
     pub external_temperature: bool,
+    pub ble_relay: bool,
     /// Gen 2's settings screens in the gen 3's dark palette.
     pub dark_theme: bool,
     /// An SSH server on the unit, root logging in with its password; off by default.
@@ -118,6 +119,7 @@ impl SetupInputs {
             ("wwn-boiler", on(self.wwn_boiler)),
             ("themes", on(self.themes)),
             ("doom", on(self.doom)),
+            ("ble-relay", on(self.ble_relay)),
             ("external-temperature", on(self.external_temperature)),
             ("dark-theme", on(self.dark_theme)),
             ("backplate-sim", on(self.backplate_sim)),
@@ -167,6 +169,9 @@ impl SetupInputs {
         }
         if self.wwn_boiler && !self.zigbee && !self.matter_thread {
             return Err(failure("--wwn-boiler is for a radio nestlocal holds: it needs --zigbee or --matter-thread"));
+        }
+        if self.ble_relay && (!self.external_temperature || matter) {
+            return Err(failure("--ble-relay requires --external-temperature with Matter disabled"));
         }
         if self.external_temperature && self.mqtt.is_none() && !matter && !self.zigbee {
             return Err(failure("--external-temperature takes its readings over --mqtt, --matter or --zigbee"));
@@ -229,6 +234,7 @@ impl SetupInputs {
             doom: self.doom.then(assets::doom),
             theme: self.themes.then(assets::theme),
             external_temperature: self.external_temperature,
+            ble_relay: self.ble_relay,
             external_temperature_screen: if self.external_temperature {
                 assets::J49_RCS_SCREEN.to_vec()
             } else {

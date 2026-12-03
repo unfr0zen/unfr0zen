@@ -1,0 +1,543 @@
+//! Preserve the thermostat's paired KR1s before nlclient reconciles its swarm.
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use nest_sensors::{Paired, Roster};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{listed, nlsettings, structure_key, DEFAULT_WHERE};
+use crate::{cloud::store::Store, fields, flags::Config, logf};
+
+fn load(path: &Path) -> io::Result<Option<Roster>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut file: Roster =
+        serde_json::from_slice(&bytes).map_err(|_| io::Error::other("invalid paired sensor file"))?;
+    file.validate()?;
+    Ok(Some(file))
+}
+
+fn bucket(sensor: &Paired) -> String {
+    format!("kryptonite.{}", sensor.id)
+}
+
+fn stand_in(config: &Config) -> String {
+    super::read_identity(Path::new(&config.external_temperature_store))
+        .map(|s| s.id)
+        .unwrap_or_else(|| super::sensor_id(&config.serial))
+}
+
+fn escaped(s: &str) -> String {
+    use std::fmt::Write;
+    let mut value = String::new();
+    for ch in s.chars() {
+        match ch {
+            '&' => value.push_str("&amp;"),
+            '"' => value.push_str("&quot;"),
+            '<' => value.push_str("&lt;"),
+            '>' => value.push_str("&gt;"),
+            ch if ch.is_ascii() => value.push(ch),
+            ch => write!(value, "&#{};", u32::from(ch)).unwrap(),
+        }
+    }
+    value
+}
+
+fn reconcile(path: &Path, mut stock: Roster, ours: &str) -> io::Result<Roster> {
+    stock.sensors.retain(|s| s.id != ours);
+    let mut roster = if let Some(mut saved) = load(path)? {
+        let count = saved.sensors.len();
+        for mut sensor in stock.sensors {
+            if !saved.sensors.iter().any(|s| s.id == sensor.id) {
+                sensor.enabled = false;
+                saved.sensors.push(sensor);
+            }
+        }
+        if saved.sensors.len() == count {
+            return Ok(saved);
+        }
+        saved
+    } else if stock.sensors.is_empty() {
+        return Ok(stock);
+    } else {
+        stock
+    };
+    // Preserve every native key on disk before withdrawing any association.
+    roster.validate()?;
+    crate::system::durable::replace(path, &serde_json::to_vec_pretty(&roster)?, 0o600)?;
+    Ok(roster)
+}
+
+pub fn prepare(config: &Config, capacity: usize, thermostat_room: Option<&str>) -> io::Result<()> {
+    let path = Path::new(&config.sensors);
+    let settings = Path::new(&config.settings);
+    let original = fs::read(settings)?;
+    let ours = stand_in(config);
+    let roster = reconcile(path, Roster::capture(&original)?, &ours)?;
+    let mut bytes = original.clone();
+    let mut associated: Vec<String> =
+        std::str::from_utf8(nlsettings::value(&bytes, "associated_rcs_sensors").unwrap_or_default())
+            .map_err(io::Error::other)?
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    let ours_bucket = format!("kryptonite.{ours}");
+    let unknown =
+        associated.iter().filter(|id| **id != ours_bucket && !roster.sensors.iter().any(|s| bucket(s) == **id)).count();
+    let mut slots = capacity.saturating_sub(unknown);
+    for sensor in roster.sensors.iter().filter(|s| s.id != ours) {
+        let id = bucket(sensor);
+        if sensor.enabled && slots > 0 {
+            slots -= 1;
+            if !associated.contains(&id) {
+                associated.push(id.clone());
+            }
+            let room = if sensor.room.is_empty() { thermostat_room.unwrap_or(DEFAULT_WHERE) } else { &sensor.room };
+            for (field, value) in
+                [("key", sensor.key.clone()), ("whereid", escaped(room)), ("desc", escaped(&sensor.label))]
+            {
+                bytes = nlsettings::set(&bytes, &format!("{id}.{field}"), &value)?;
+            }
+        } else {
+            associated.retain(|x| *x != id);
+            for field in ["key", "desc", "whereid"] {
+                bytes = nlsettings::remove(&bytes, &format!("{id}.{field}"));
+            }
+        }
+    }
+    if !roster.sensors.is_empty() {
+        let mut list = associated.join(",");
+        if !list.is_empty() {
+            list.push(',');
+        }
+        bytes = nlsettings::set(&bytes, "associated_rcs_sensors", &list)?;
+    }
+    if bytes != original {
+        nlsettings::write(settings, &bytes)?;
+    }
+    Ok(())
+}
+
+pub type Keys = Arc<RwLock<BTreeMap<String, String>>>;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Slot {
+    id: String,
+    // None reserves the mode number while the sensor is unavailable.
+    label: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct Choice {
+    pub id: String,
+    pub label: String,
+    #[serde(skip)]
+    pub mode: u8,
+}
+
+impl Choice {
+    /// Matter mode labels fit 64 bytes. The serial distinguishes even identical room names.
+    pub fn display(&self) -> String {
+        if self.id == "backplate" {
+            return self.label.clone();
+        }
+        if self.label.is_empty() {
+            return self.id.clone();
+        }
+        let label = &self.label[..self.label.floor_char_boundary(45)];
+        format!("{label} [{}]", self.id)
+    }
+}
+
+pub struct Menu {
+    pub choices: Vec<Choice>,
+    pub selected: Option<String>,
+}
+
+impl Menu {
+    fn from_settings(o: &crate::cloud::store::Object, external: Option<&str>) -> Self {
+        let associated = listed(o.value.get("associated_rcs_sensors"));
+        let mut choices: Vec<_> = o
+            .paired_modes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let label = slot.label.as_ref()?;
+                let bucket = format!("kryptonite.{}", slot.id);
+                if Some(bucket.as_str()) == external || !associated.iter().any(|s| s == &bucket) {
+                    return None;
+                }
+                Some(Choice { id: slot.id.clone(), label: label.clone(), mode: u8::try_from(i + 1).ok()? })
+            })
+            .collect();
+        if let Some(id) =
+            external.filter(|bucket| associated.iter().any(|s| s == bucket)).and_then(|s| s.strip_prefix("kryptonite."))
+        {
+            // The physical sensors keep their assigned modes 1 through 254.
+            choices.push(Choice { id: id.into(), label: "External thermometer".into(), mode: u8::MAX });
+        }
+        choices.push(Choice { id: "backplate".into(), label: "Backplate".into(), mode: 0 });
+        let active = o
+            .value
+            .get("active_rcs_sensors")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .filter(|bucket| associated.iter().any(|s| s == bucket))
+            .and_then(|s| s.strip_prefix("kryptonite."))
+            .unwrap_or("backplate");
+        let selected = choices.iter().find(|c| c.id == active).map(|c| c.id.clone());
+        Self { choices, selected }
+    }
+}
+
+impl crate::thermostat::bridge::Bridge {
+    pub fn paired_menu(&self) -> Menu {
+        let settings = self.store.get(&format!("rcs_settings.{}", self.serial)).unwrap_or_default();
+        Menu::from_settings(&settings, self.sensor.get().map(|s| s.bucket.as_str()))
+    }
+
+    pub fn select_paired(&self, id: &str) -> Result<(), String> {
+        let sensor = self.sensor.get();
+        let mut deferred = None;
+        self.store.update(&format!("rcs_settings.{}", self.serial), 0, 0, false, |_, o| {
+            let menu = Menu::from_settings(o, sensor.map(|s| s.bucket.as_str()));
+            let choice = menu
+                .choices
+                .iter()
+                .find(|c| c.id.eq_ignore_ascii_case(id) || c.display() == id)
+                .ok_or("temperature sensor unavailable")?;
+            o.backplate_selected = choice.id == "backplate";
+            let bucket = format!("kryptonite.{}", choice.id);
+            deferred = sensor.filter(|s| {
+                s.bucket == bucket
+                    && s.select_after_delivery.get().is_some()
+                    && menu.selected.as_ref() != Some(&choice.id)
+            });
+            let active = (!o.backplate_selected && deferred.is_none()).then_some(bucket);
+            o.value.extend(fields! {
+                "active_rcs_sensors" => active.into_iter().collect::<Vec<_>>(),
+                "rcs_control_setting" => if o.backplate_selected {"OFF"} else {"OVERRIDE"},
+                "multiroom_active" => false,
+                "thermostat_alert" => "OFF",
+            });
+            Ok(())
+        })?;
+        if let Some(sensor) = deferred {
+            sensor.select_when_ready(&self.store, &self.serial);
+        }
+        Ok(())
+    }
+}
+
+fn update_slots(slots: &mut Vec<Slot>, visible: &[&Paired]) {
+    for slot in slots.iter_mut() {
+        slot.label = visible.iter().find(|s| s.id == slot.id).map(|s| s.label.clone());
+    }
+    for s in visible {
+        if !slots.iter().any(|slot| slot.id == s.id) {
+            let slot = Slot { id: s.id.clone(), label: Some(s.label.clone()) };
+            if slots.len() < 254 {
+                slots.push(slot);
+            } else if let Some(free) = slots.iter_mut().find(|s| s.label.is_none()) {
+                *free = slot;
+            }
+        }
+    }
+}
+
+fn apply(store: &Store, serial: &str, roster: &Roster, ours: &str, slots: usize, keys: &Keys) -> Result<usize, String> {
+    let structure = structure_key(store, serial).ok_or("missing sensor structure")?;
+    let settings = format!("rcs_settings.{serial}");
+    let mut managed: Vec<_> = roster.sensors.iter().filter(|s| s.id != ours).map(bucket).collect();
+    if let Some(previous) = store.get(&settings) {
+        managed.extend(previous.paired_modes.iter().map(|s| format!("kryptonite.{}", s.id)));
+    }
+    let ours_bucket = format!("kryptonite.{ours}");
+    let other = listed(store.get(&settings).as_ref().and_then(|o| o.value.get("associated_rcs_sensors")))
+        .into_iter()
+        .filter(|v| v.as_str().is_some_and(|s| s != ours_bucket && !managed.iter().any(|id| id == s)))
+        .count();
+    let mut enabled = roster.sensors.iter().filter(|s| s.enabled && s.id != ours);
+    let visible: Vec<_> = enabled.by_ref().take(slots.saturating_sub(other)).collect();
+    if managed.is_empty() {
+        keys.write().unwrap().clear();
+        return Ok(0);
+    }
+    let ids: Vec<Value> = visible.iter().map(|s| Value::from(bucket(s))).collect();
+    let room = super::where_id(store, serial, None).unwrap_or_else(|| DEFAULT_WHERE.into());
+    for s in &visible {
+        let where_id = if s.room.is_empty() { room.as_str() } else { s.room.as_str() };
+        store.merge(
+            &bucket(s),
+            &fields! {
+                "model" => "KR1",
+                "serial_number" => s.id.as_str(),
+                "where_id" => where_id,
+                "description" => s.label.as_str(),
+                "structure_id" => structure.trim_start_matches("structure."),
+                "report_period_in_seconds" => 60,
+            },
+            0,
+            0,
+            false,
+        );
+    }
+    for (key, field) in [(&structure, "swarm"), (&settings, "associated_rcs_sensors")] {
+        store.update(key, 0, 0, false, |_, o| {
+            let keep = |v: &Value| !managed.iter().any(|id| v == id) || ids.contains(v);
+            let mut list = listed(o.value.get(field));
+            list.retain(keep);
+            for id in &ids {
+                if !list.contains(id) {
+                    list.push(id.clone());
+                }
+            }
+            o.value.insert(field.into(), list.into());
+            if key == &settings {
+                update_slots(&mut o.paired_modes, &visible);
+                if let Some(active) = o.value.get_mut("active_rcs_sensors").and_then(Value::as_array_mut) {
+                    let was_active = !active.is_empty();
+                    active.retain(keep);
+                    if was_active && active.is_empty() {
+                        o.value.insert("rcs_control_setting".into(), "OFF".into());
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
+    *keys.write().unwrap() = visible.iter().map(|s| (s.id.clone(), s.key.clone())).collect();
+    Ok(enabled.count())
+}
+
+fn runtime_roster(path: &Path, settings: &Path, ours: &str) -> io::Result<Roster> {
+    let stock = match fs::read(settings) {
+        Ok(bytes) => Roster::capture(&bytes)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Roster::default(),
+        Err(e) => return Err(e),
+    };
+    reconcile(path, stock, ours)
+}
+
+pub fn start(config: &Config, store: &Arc<Store>, slots: usize) -> Keys {
+    let keys = Keys::default();
+    let ours = stand_in(config);
+    let serial = config.serial.clone();
+    let path = std::path::PathBuf::from(&config.sensors);
+    let stamp = |p: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::metadata(p).ok()?;
+        Some((m.ino(), m.len(), m.modified().ok()?))
+    };
+    let mut modified = stamp(&path);
+    let settings = std::path::PathBuf::from(&config.settings);
+    let mut current = runtime_roster(&path, &settings, &ours).unwrap_or_else(|e| {
+        logf!("paired sensors: {e}");
+        fs::read(&settings)
+            .ok()
+            .and_then(|b| Roster::capture(&b).ok())
+            .or_else(|| load(&path).ok().flatten())
+            .unwrap_or_default()
+    });
+    let shared = keys.clone();
+    let stand_in_id = ours.clone();
+    let apply_roster = move |store: &Store, roster: &Roster, path: &Path| {
+        match apply(store, &serial, roster, &stand_in_id, slots, &shared) {
+            Ok(0) => {}
+            Ok(n) => {
+                let why = if slots == 0 {
+                    "nlclient cannot hear paired sensors in this Bluetooth mode"
+                } else {
+                    "no free slots"
+                };
+                logf!("paired sensors: {why}. Enabled sensors skipped: {n}. Sensor file: {}", path.display());
+            }
+            Err(e) => {
+                logf!("paired sensors: {e}");
+                return false;
+            }
+        }
+        true
+    };
+    let mut applied = apply_roster(store, &current, &path);
+    let store = Arc::downgrade(store);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let Some(store) = store.upgrade() else { break };
+        let next = stamp(&path);
+        if next != modified {
+            match runtime_roster(&path, &settings, &ours) {
+                Ok(file) if file != current => {
+                    current = file;
+                    applied = false;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    logf!("paired sensors: {e}");
+                    continue;
+                }
+            }
+            modified = next;
+        }
+        if !applied {
+            applied = apply_roster(&store, &current, &path);
+        }
+    });
+    keys
+}
+
+#[cfg(test)]
+pub fn offer(bridge: &crate::thermostat::bridge::Bridge, ids: &[(&str, &str)]) {
+    bridge.store.merge(&format!("link.{}", bridge.serial), &fields! {"structure"=>"structure.home"}, 0, 0, false);
+    let roster = Roster {
+        sensors: ids
+            .iter()
+            .map(|&(id, label)| Paired {
+                id: id.into(),
+                label: label.into(),
+                key: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+                room: String::new(),
+                enabled: true,
+            })
+            .collect(),
+    };
+    apply(&bridge.store, &bridge.serial, &roster, "stand-in", 6, &Keys::default()).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::store::tests::temp_store;
+    #[test]
+    fn capture_precedes_any_settings_edit_and_restores_missing_keys() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paired.json");
+        let settings = dir.path().join("settings.config");
+        let mut config = crate::flags::parse(&[]).ok().unwrap();
+        config.serial = "S".into();
+        config.sensors = path.to_str().unwrap().into();
+        config.settings = settings.to_str().unwrap().into();
+        config.external_temperature_store = dir.path().join("identity").to_str().unwrap().into();
+        let stock = br#"<settings>
+  <s key="associated_rcs_sensors" value="kryptonite.18B4300000000000,"/>
+  <s key="kryptonite.18B4300000000000.key" value="AAAAAAAAAAAAAAAAAAAAAA=="/>
+</settings>
+"#;
+        fs::write(&settings, stock).unwrap();
+        fs::write(&path, b"invalid").unwrap();
+        assert!(prepare(&config, 6, Some("thermostat-room")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"invalid");
+        assert_eq!(fs::read(&settings).unwrap(), stock);
+        fs::remove_file(&path).unwrap();
+        prepare(&config, 6, Some("thermostat-room")).unwrap();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let archived = fs::read(&path).unwrap();
+        prepare(&config, 0, None).unwrap();
+        assert!(nlsettings::value(&fs::read(&settings).unwrap(), "kryptonite.18B4300000000000.key").is_none());
+        assert_eq!(fs::read(&path).unwrap(), archived);
+        fs::write(&settings, b"<settings>\n</settings>\n").unwrap();
+        prepare(&config, 6, Some("thermostat-room")).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), archived);
+        assert_eq!(
+            nlsettings::value(&fs::read(&settings).unwrap(), "kryptonite.18B4300000000000.key"),
+            Some(&b"AAAAAAAAAAAAAAAAAAAAAA=="[..])
+        );
+        assert_eq!(
+            nlsettings::value(&fs::read(&settings).unwrap(), "kryptonite.18B4300000000000.whereid"),
+            Some(&b"thermostat-room"[..])
+        );
+        let empty = br#"{"sensors":[]}"#;
+        fs::write(&path, empty).unwrap();
+        let before = fs::read(&settings).unwrap();
+        let partial = dir.path().join("paired.json.partial");
+        fs::create_dir(&partial).unwrap();
+        assert!(prepare(&config, 6, None).is_err());
+        assert_eq!(fs::read(&settings).unwrap(), before);
+        fs::remove_dir(partial).unwrap();
+        for _ in 0..2 {
+            prepare(&config, 6, None).unwrap();
+            let data = fs::read(&settings).unwrap();
+            assert!(!String::from_utf8(data).unwrap().contains("kryptonite.18B4300000000000"));
+            let saved = load(&path).unwrap().unwrap();
+            assert_eq!(saved.sensors.len(), 1);
+            assert!(!saved.sensors[0].enabled);
+            assert_eq!(saved.sensors[0].key, "AAAAAAAAAAAAAAAAAAAAAA==");
+        }
+    }
+
+    #[test]
+    fn labels_round_trip_through_stock_xml() {
+        let label = "Büro & <客> \"A\"";
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="ISO-8859-1"?><settings>
+            <s key="kryptonite.18B4300000000000.key" value="AAAAAAAAAAAAAAAAAAAAAA=="/>
+            <s key="kryptonite.18B4300000000000.desc" value="{}"/></settings>"#,
+            escaped(label)
+        );
+        assert!(xml.is_ascii());
+        assert_eq!(Roster::capture(xml.as_bytes()).unwrap().sensors[0].label, label);
+    }
+
+    #[test]
+    fn malformed_roster_still_installs_and_withdraws_the_stand_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::flags::parse(&[]).ok().unwrap();
+        config.serial = "S".into();
+        config.state = dir.path().join("state").to_str().unwrap().into();
+        config.sensors = dir.path().join("roster").to_str().unwrap().into();
+        config.settings = dir.path().join("settings").to_str().unwrap().into();
+        config.external_temperature_store = dir.path().join("identity").to_str().unwrap().into();
+        fs::write(&config.settings, b"<settings>\n</settings>\n").unwrap();
+        fs::write(&config.sensors, b"invalid").unwrap();
+        let key = format!("kryptonite.{}.key", stand_in(&config));
+        for enabled in [true, false] {
+            config.external_temperature = enabled;
+            crate::prepare_settings(&config);
+            assert_eq!(nlsettings::value(&fs::read(&config.settings).unwrap(), &key).is_some(), enabled);
+            assert_eq!(fs::read(&config.sensors).unwrap(), b"invalid");
+        }
+    }
+
+    #[test]
+    fn reserving_a_slot_only_advertises_five_keys_and_disabling_frees_a_slot() {
+        let store = temp_store();
+        store.merge("link.S", &fields! {"structure"=>"structure.home"}, 0, 0, false);
+        let keys = Keys::default();
+        let mut roster = Roster {
+            sensors: (0..6)
+                .map(|n| Paired {
+                    id: format!("18B430000000000{n}"),
+                    key: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+                    label: String::new(),
+                    room: String::new(),
+                    enabled: true,
+                })
+                .collect(),
+        };
+        assert_eq!(apply(&store, "S", &roster, "stand-in", 0, &keys).unwrap(), 6);
+        assert_eq!(apply(&store, "S", &roster, "stand-in", 5, &keys).unwrap(), 1);
+        assert_eq!(keys.read().unwrap().len(), 5);
+        assert!(!keys.read().unwrap().contains_key(&roster.sensors[5].id));
+        let first = bucket(&roster.sensors[0]);
+        super::super::select(&store, "S", &first);
+        roster.sensors[0].enabled = false;
+        assert_eq!(apply(&store, "S", &roster, "stand-in", 5, &keys).unwrap(), 0);
+        assert!(!keys.read().unwrap().contains_key(&roster.sensors[0].id));
+        assert!(keys.read().unwrap().contains_key(&roster.sensors[5].id));
+        let rcs = store.get("rcs_settings.S").unwrap();
+        assert_eq!(rcs.value["active_rcs_sensors"], serde_json::json!([]));
+        assert_eq!(rcs.value["associated_rcs_sensors"].as_array().unwrap().len(), 5);
+        assert_eq!(roster.sensors.len(), 6);
+    }
+}

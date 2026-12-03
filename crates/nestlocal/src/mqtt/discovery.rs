@@ -156,6 +156,8 @@ impl Bridge {
         sensor(&mut add, "backplate_temperature", "Backplate temperature", "°C", "temperature", diag());
         if self.sensor.get().is_some() {
             sensor(&mut add, "external_temperature", "External temperature", "°C", "temperature", diag());
+        }
+        if self.temperature_source().is_some() {
             add(
                 "sensor",
                 "temperature_source",
@@ -606,6 +608,21 @@ impl Bridge {
                 "icon" => "mdi:calendar-remove",
             },
         );
+        let menu = self.paired_menu();
+        if menu.choices.len() > 1 {
+            let options: Vec<_> = menu.choices.iter().map(|c| c.display()).collect();
+            let labels: BTreeMap<_, _> = menu.choices.iter().map(|c| (&c.id, c.display())).collect();
+            add(
+                "select",
+                "paired_sensor",
+                "Temperature sensor",
+                fields! {
+                    "value_template" => format!("{{{{ ({}).get(value_json.paired_sensor, none) }}}}", serde_json::json!(labels)),
+                    "command_topic" => format!("{set}paired_sensor"),
+                    "options" => options,
+                },
+            );
+        }
         if let Some(themes) = self.themes() {
             // Its options follow the themes folder: a theme added or removed
             // announces it again.
@@ -746,6 +763,10 @@ impl Bridge {
         // Publish what changed; remove what the equipment no longer offers.
         let old = self.mqtt.announced.lock().unwrap().replace(configs.clone()).unwrap_or_default();
         if old.is_empty() {
+            let selector = format!("{}/select/{id}/paired_sensor/config", self.mqtt.discovery);
+            if !configs.contains_key(&selector) {
+                self.publish(&selector, true, b"");
+            }
             // Announced again below if offered; the next-start supply limit is gone.
             for key in ["opentherm_hot_water_target", "opentherm_boiler_dhw_target", "opentherm_supply_limit"] {
                 self.publish(&format!("{}/number/{id}/{key}/config", self.mqtt.discovery), true, b"");

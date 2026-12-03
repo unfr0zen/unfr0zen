@@ -318,6 +318,20 @@ const HOT_WATER = 0xfc01;
 const HOT_WATER_NAME = String(HOT_WATER); // the cluster's name in Zigbee2MQTT's messages
 // The temperature lock's PIN, manufacturer-specific: attribute 0, written only.
 const LOCK = 0xfc02;
+const PAIRED_SENSOR_ENDPOINT = 56;
+const PAIRED_SENSORS = 0xfc03;
+const temperatureSources = ["backplate", "external", "sensor"];
+const sensorMenus = new WeakMap();
+
+async function readSensorMenu(endpoint) {
+  // A single labelled option can fill most of a Zigbee frame.
+  for (let id = 0; id <= 7; id++) {
+    await endpoint.read(PAIRED_SENSORS, [id], { manufacturerCode: NEST_LABS });
+  }
+  await endpoint
+    .read(PAIRED_SENSORS, [8], { manufacturerCode: NEST_LABS })
+    .catch((error) => logger.debug(`Temperature source read: ${error}`, "zhc:nest"));
+}
 const heatingWeeks = new WeakMap();
 const scheduleReads = new WeakMap();
 const hotWaterWeeks = new WeakMap();
@@ -432,6 +446,36 @@ function updatedWeek(cache, endpoint, mode, changes) {
 }
 
 const nest = {
+  paired_sensor: {
+    cluster: String(PAIRED_SENSORS),
+    type: ["attributeReport", "readResponse"],
+    convert: (model, msg, publish, options, meta) => {
+      const menu = sensorMenus.get(msg.device) ?? { slots: Array(8).fill(""), selected: "" };
+      sensorMenus.set(msg.device, menu);
+      let changed = false;
+      for (const [key, value] of Object.entries(msg.data)) {
+        const slot = Number(key);
+        if (typeof value !== "string") continue;
+        if (slot === 8 && temperatureSources.includes(value)) {
+          if (menu.source === undefined) changed = true;
+          menu.source = value;
+        } else if (slot === 0) menu.selected = value;
+        else if (slot >= 1 && slot <= 7 && menu.slots[slot] !== value) {
+          menu.slots[slot] = value;
+          changed = true;
+        }
+      }
+      if (changed) meta.deviceExposesChanged();
+      const selected = menu.slots.find(
+        (s) =>
+          s &&
+          ((s === "Backplate" && menu.selected === "backplate") ||
+            s === menu.selected ||
+            s.endsWith(`[${menu.selected}]`)),
+      );
+      return { paired_sensor: selected ?? null, ...(menu.source && { temperature_source: menu.source }) };
+    },
+  },
   // Eco, as the climate's preset.
   preset: {
     cluster: "hvacThermostat",
@@ -640,7 +684,10 @@ const nest = {
     type: ["attributeReport", "readResponse"],
     convert: (model, msg) => {
       if (msg.endpoint.ID === TEMPERATURE_SOURCE && msg.data.presentValue !== undefined) {
-        return { temperature_source: msg.data.presentValue ? "external" : "backplate" };
+        if (sensorMenus.get(msg.device)?.source === undefined) {
+          return { temperature_source: msg.data.presentValue ? "external" : "backplate" };
+        }
+        return;
       }
       const name = byEndpoint(STATES, msg.endpoint.ID);
       if (name && msg.data.presentValue !== undefined) {
@@ -692,6 +739,15 @@ async function setWeeklySchedule(entity, payload, options) {
 }
 
 const set = {
+  paired_sensor: {
+    key: ["paired_sensor"],
+    convertSet: async (entity, key, value, meta) => {
+      const endpoint = meta.device.getEndpoint(PAIRED_SENSOR_ENDPOINT);
+      await endpoint.write(PAIRED_SENSORS, { 0: { type: STRING, value } }, { manufacturerCode: NEST_LABS });
+      await endpoint.read(PAIRED_SENSORS, [0], { manufacturerCode: NEST_LABS });
+    },
+    convertGet: async (entity, key, meta) => readSensorMenu(meta.device.getEndpoint(PAIRED_SENSOR_ENDPOINT)),
+  },
   preset: {
     key: ["preset"],
     convertSet: async (entity, key, value) => {
@@ -1140,6 +1196,7 @@ const definition = {
     nest.hot_water_times,
     nest.running,
     nest.backplate,
+    nest.paired_sensor,
     nest.outputs,
     nest.heat_pump,
     nest.lock_range,
@@ -1161,6 +1218,7 @@ const definition = {
     tz.fan_mode,
     tz.thermostat_temperature_display_mode,
     set.preset,
+    set.paired_sensor,
     set.schedule_enabled,
     set.hold,
     set.hold_until,
@@ -1271,10 +1329,15 @@ const definition = {
           .withDescription("Eco cools to this"),
       );
     }
-    if (has(device, TEMPERATURE_SOURCE)) {
+    const sensors = sensorMenus.get(device)?.slots.filter(Boolean) ?? [];
+    if (sensors.length >= 2) {
+      result.push(e.enum("paired_sensor", ea.ALL, sensors).withLabel("Temperature sensor"));
+    }
+    const reportsSource = sensorMenus.get(device)?.source !== undefined;
+    if (reportsSource || has(device, TEMPERATURE_SOURCE)) {
       result.push(
         e
-          .enum("temperature_source", ea.STATE, ["backplate", "external"])
+          .enum("temperature_source", ea.STATE, reportsSource ? temperatureSources : ["backplate", "external"])
           .withLabel("Temperature source")
           .withCategory("diagnostic")
           .withDescription("Which sensor regulates"),
@@ -1609,6 +1672,10 @@ const definition = {
   onEvent: async (event) => {
     const start = ["start", "deviceAnnounce"].includes(event.type);
     const interviewed = event.type === "deviceInterview" && event.data.status === "successful";
+    const selector = event.data.device?.getEndpoint?.(PAIRED_SENSOR_ENDPOINT);
+    if ((start || interviewed) && selector) {
+      await readSensorMenu(selector).catch((error) => logger.debug(`Paired sensor read: ${error}`, "zhc:nest"));
+    }
     const endpoint = event.data.device?.getEndpoint?.(HOT_WATER_BOOST);
     if ((start || interviewed) && !Number.isInteger(event.data.state?.hot_water_boost) && endpoint) {
       try {

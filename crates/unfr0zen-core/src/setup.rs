@@ -562,6 +562,8 @@ pub struct Options {
     /// Regulate from nestlocal's virtual sensor: BLE on gen 3, or the
     /// reviewed native RCS input and Sensors selector patch on gen 1 and gen 2.
     pub external_temperature: bool,
+    /// Keep nlclient on the physical gen 3 BLE chip alongside the external sensor.
+    pub ble_relay: bool,
     /// The relocatable native Sensors view helper, linked only on gen 1 and gen 2.
     pub external_temperature_screen: Vec<u8>,
     /// The gen 1's and gen 2's settings screens in the gen 3's dark palette,
@@ -912,6 +914,9 @@ pub fn set_up_with_screen<V: Volume>(
             name
         }
     };
+    if options.ble_relay && (target != Device::Diamond3 || !options.external_temperature || options.matter.is_some()) {
+        return device("BLE relay requires a gen 3 running external temperature with Matter disabled");
+    }
     if options.thread.is_some() && (options.matter.is_none() || options.zigbee) {
         return device("Matter over Thread requires Matter and exclusive radio access");
     }
@@ -1038,6 +1043,9 @@ pub fn set_up_with_screen<V: Volume>(
             let overlay = overlay.as_mut().unwrap();
             let (_, _, line) = overlay.files.iter_mut().find(|(name, _, _)| name == nestlocal::OPTIONS).unwrap();
             line.pop();
+            if options.ble_relay {
+                line.extend_from_slice(b" -ble-relay");
+            }
             line.extend_from_slice(b" -external-temperature\n");
             if matches!(target, Device::Diamond3 | Device::Onyx) {
                 let (_, _, product) =
@@ -2216,6 +2224,15 @@ esac
         assert!(!volume.text("etc/nestlabs/product.config").contains("key=\"ble_disabled\" value=\"1\""));
         set_up(&mut volume, &Options { external_temperature: false, ..options }, false).unwrap();
         assert!(!volume.text(nestlocal::OPTIONS).contains("external-temperature"));
+    }
+
+    #[test]
+    fn a_gen_three_ble_relay_keeps_stock_scanning_enabled() {
+        let mut volume = nestlocal_unit(Some(&nestlocal::generate_pki().unwrap()));
+        let options = Options { ble_relay: true, external_temperature: true, ..options() };
+        set_up(&mut volume, &options, false).unwrap();
+        assert!(volume.text(nestlocal::OPTIONS).contains(" -ble-relay -external-temperature"));
+        assert!(!volume.text("etc/nestlabs/product.config").contains("key=\"ble_disabled\" value=\"1\""));
     }
 
     #[test]

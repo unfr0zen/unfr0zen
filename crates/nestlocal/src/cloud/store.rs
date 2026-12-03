@@ -28,6 +28,12 @@ pub struct Object {
     /// Local Matter schedule handles and inactive weeks. Cloud responses only carry value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_schedules: Option<crate::thermostat::schedule::Catalog>,
+    /// Local KR1 mode numbers, indexed from one. Only bucket values reach nlclient.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paired_modes: Vec<crate::sensor::paired::Slot>,
+    /// An explicit backplate choice suppresses automatic selection on the first external sample.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backplate_selected: bool,
     /// Learning restored after suspension, protected until the device reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_learning: Option<RestoredLearning>,
@@ -192,6 +198,14 @@ impl Store {
             let mut corrected =
                 from_device && old.is_some_and(|old| crate::thermostat::schedule_control::reconcile(old, &mut o));
             if from_device {
+                if o.backplate_selected
+                    && o.value
+                        .get("active_rcs_sensors")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|s| !s.is_empty())
+                {
+                    o.backplate_selected = false;
+                }
                 if let Some(learning) = &o.restored_learning {
                     if learning.until <= chrono::Utc::now().timestamp() {
                         o.restored_learning = None;
@@ -223,7 +237,9 @@ impl Store {
                     }
                 }
             }
-            let catalog = old.and_then(|o| o.local_schedules.as_ref()) != o.local_schedules.as_ref()
+            let catalog = old.is_some_and(|o| o.backplate_selected) != o.backplate_selected
+                || old.map(|o| o.paired_modes.as_slice()).unwrap_or_default() != o.paired_modes
+                || old.and_then(|o| o.local_schedules.as_ref()) != o.local_schedules.as_ref()
                 || old.and_then(|o| o.restored_learning.as_ref()) != o.restored_learning.as_ref();
             if !changed && !catalog {
                 return Ok((o, false));
@@ -280,7 +296,9 @@ impl Store {
             for (key, o) in &mut objects {
                 let old = inner.objects.get(key);
                 let value_changed = old.is_none_or(|old| old.value != o.value);
-                let local_changed = old.and_then(|old| old.local_schedules.as_ref()) != o.local_schedules.as_ref()
+                let local_changed = old.is_some_and(|o| o.backplate_selected) != o.backplate_selected
+                    || old.map(|o| o.paired_modes.as_slice()).unwrap_or_default() != o.paired_modes
+                    || old.and_then(|old| old.local_schedules.as_ref()) != o.local_schedules.as_ref()
                     || old.and_then(|old| old.restored_learning.as_ref()) != o.restored_learning.as_ref();
                 if value_changed || local_changed {
                     if value_changed {

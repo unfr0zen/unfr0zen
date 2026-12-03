@@ -130,6 +130,9 @@ impl Bridge {
         if name == "opentherm_live_supply_limit" {
             return self.opentherm.set_live_supply(arg);
         }
+        if name == "paired_sensor" {
+            return self.select_paired(arg).inspect_err(|e| logf!("{from}: paired_sensor: {e}"));
+        }
         if name == "theme" {
             let themes = self.themes().ok_or("themes are not installed (-themes)")?;
             return themes.pick(arg).inspect_err(|e| logf!("{from}: theme: {e}"));

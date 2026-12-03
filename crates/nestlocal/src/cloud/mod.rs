@@ -47,6 +47,7 @@ pub struct Cloud {
     pub live: Option<Arc<Liveness>>,
     pub origin: String, // https://127.0.0.1
     pub verbose: bool,
+    pub paired_keys: Option<crate::sensor::paired::Keys>,
     pub hold: Duration, // how long a subscribe with nothing to send is held
     /// The device bucket to replay once at startup, so nlclient applies the
     /// restored display requests even when its cached buckets match.
@@ -220,7 +221,12 @@ impl Cloud {
                 };
                 let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
                     let cloud = cloud.clone();
-                    async move { Ok::<_, Infallible>(cloud.handle(req).await) }
+                    async move {
+                        if req.uri().path() == "/kryptonite/devicekey" && !peer.ip().is_loopback() {
+                            return Ok(empty(StatusCode::FORBIDDEN));
+                        }
+                        Ok::<_, Infallible>(cloud.handle(req).await)
+                    }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .title_case_headers(true)
@@ -240,6 +246,18 @@ impl Cloud {
     }
 
     pub async fn respond(&self, method: &Method, uri: &Uri, headers: &HeaderMap, body: &[u8]) -> Response<Body> {
+        if uri.path() == "/kryptonite/devicekey" {
+            if method != Method::POST {
+                return empty(StatusCode::METHOD_NOT_ALLOWED);
+            }
+            let id = query_value(std::str::from_utf8(body).ok(), "kryptoniteId").to_ascii_uppercase();
+            let Some(key) = self.paired_keys.as_ref().and_then(|keys| keys.read().unwrap().get(&id).cloned()) else {
+                return empty(StatusCode::NOT_FOUND);
+            };
+            let mut response = Response::new(Body { full: Some(Bytes::from(key)), held: None, live: None });
+            response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            return response;
+        }
         if self.verbose {
             let shown = if uri.path() == "/upload" {
                 format!("({} bytes)", body.len())
@@ -508,9 +526,29 @@ mod tests {
             live: None,
             origin: "https://127.0.0.1".into(),
             verbose: false,
+            paired_keys: None,
             hold: Duration::from_secs(290),
             display_replay: Mutex::new(None),
         }
+    }
+
+    #[tokio::test]
+    async fn devicekey_answers_only_for_an_available_pairing() {
+        let mut c = cloud();
+        c.verbose = true;
+        c.paired_keys = Some(Default::default());
+        c.paired_keys
+            .as_ref()
+            .unwrap()
+            .write()
+            .unwrap()
+            .insert("18B4300000000001".into(), "AAAAAAAAAAAAAAAAAAAAAA==".into());
+        let path = "/kryptonite/devicekey";
+        assert_eq!(call(&c, path, "kryptoniteId=18B4300000000002").await.0, StatusCode::NOT_FOUND);
+        let (status, headers, body) = call(&c, path, "kryptoniteId=18B4300000000001&beaconPacket=x").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[CONTENT_TYPE], "text/plain");
+        assert_eq!(body, "AAAAAAAAAAAAAAAAAAAAAA==");
     }
 
     async fn call(c: &Cloud, path: &str, body: &str) -> (StatusCode, HeaderMap, String) {
