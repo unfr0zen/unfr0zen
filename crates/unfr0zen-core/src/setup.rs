@@ -656,6 +656,13 @@ pub struct PreparedScreen {
     patch: Option<crate::nlclient::Patch>,
 }
 
+/// Whether the setup makes nlclient skip its Heat Link wiring errors
+/// (nlclient::heat_link): a Heat Link model whose radio nestlocal holds for
+/// Zigbee or Thread never reaches its Heat Link, and they (H71 on) would stop it.
+pub fn silences_heat_link(target: Device, settings: &crate::bundle::Settings) -> bool {
+    matches!(target, Device::J49 | Device::Diamond3 | Device::Onyx) && (settings.zigbee || settings.thread)
+}
+
 /// Reads the installed screen and its backup and prepares the journal, bindings and artwork.
 pub fn prepare_screen(
     volume: &mut impl Volume,
@@ -680,10 +687,11 @@ pub fn prepare_screen(
     .collect();
     let external_temperature = matches!(target, Device::Diamond | Device::J49) && settings.external_temperature;
     let dark_theme = matches!(target, Device::Diamond | Device::J49) && settings.dark_theme;
+    let heat_link = silences_heat_link(target, settings);
     let block_cloud = settings.block_cloud;
     let build_screen = &|source: &[u8]| -> Result<Vec<u8>> {
         let journal = build_screen(source, &sections)?;
-        if !block_cloud && !external_temperature && !dark_theme {
+        if !block_cloud && !external_temperature && !dark_theme && !heat_link {
             return Ok(journal);
         }
         let mut output = crate::nlclient::Patch::parse(&journal)?.apply(source, false)?;
@@ -692,6 +700,9 @@ pub fn prepare_screen(
         }
         if dark_theme {
             crate::nlclient::dark_theme::patch(source, &mut output)?;
+        }
+        if heat_link {
+            crate::nlclient::heat_link::patch(source, &mut output)?;
         }
         if block_cloud {
             patch_check_url(&mut output, crate::nlclient::BINARY, true)?;
@@ -2295,6 +2306,59 @@ esac
             assert_eq!(volume.files[crate::nlclient::BINARY].2, screen);
             assert!(!volume.text(nestlocal::OPTIONS).contains("-external-temperature"));
             assert_eq!(volume.files[scratch::name(crate::nlclient::ORIGINAL)].2, source);
+        }
+    }
+
+    #[test]
+    fn a_radio_nestlocal_holds_silences_heat_link_errors_until_it_is_given_back() {
+        let root = std::path::Path::new(env!("UNFR0ZEN_ROOT"));
+        let firmware = std::env::var_os("NLCLIENT_FIRMWARE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join(".work/firmware"));
+        let object = std::env::var_os("NLCLIENT_OBJECT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join("build/custom-screen.o"));
+        let (Ok(source), Ok(object)) = (std::fs::read(firmware.join("nlclient-gen3-6.5-14")), std::fs::read(object))
+        else {
+            assert!(
+                std::env::var_os("NLCLIENT_REQUIRE_FIRMWARE").is_none(),
+                "strict checks need the gen 3 sample and screen object"
+            );
+            return;
+        };
+        let (_, ret) = crate::nlclient::heat_link::site(&source).unwrap();
+        let pki = nestlocal::generate_pki().unwrap();
+        let mut volume = nestlocal_unit(Some(&pki));
+        volume.files.insert(crate::nlclient::BINARY.into(), ("0:0".into(), 0o755, source.clone()));
+        let run = |volume: &mut FakeVolume, options: &Options| {
+            set_up_on_device(volume, Device::Diamond3, options, b"ARMV7", &mut no_pki, false, &|source, sections| {
+                crate::nlclient::build(source, &object, sections)
+            })
+            .unwrap()
+        };
+        let off = Options { mqtt: Some(Mqtt { url: "broker".into(), ..Mqtt::default() }), ..options() };
+        run(&mut volume, &off);
+        let screen = volume.files[crate::nlclient::BINARY].2.clone();
+        // The check's word, which the radio's builds carry on top of their menus.
+        let mut silenced = screen.clone();
+        crate::nlclient::heat_link::patch(&source, &mut silenced).unwrap();
+        let changed: Vec<_> =
+            (0..screen.len() / 4 * 4).step_by(4).filter(|&i| silenced[i..i + 4] != screen[i..i + 4]).collect();
+        let [at] = changed[..] else { panic!("{} words changed", changed.len()) };
+        assert_eq!(silenced[at..at + 4], ret.to_le_bytes());
+        let thread =
+            Overlay { files: vec![("nestlabs/sbin/ot-daemon".into(), 0o755, b"OT".to_vec())], directories: vec![] };
+        let matter = Some(Matter::from_pairing_code(nestlocal::DEFAULT_MATTER_CODE).unwrap());
+        for on in [
+            Options { zigbee: true, ..off.clone() },
+            Options { matter, thread: Some(thread), ..off.clone() },
+            Options { matter, ..off.clone() },
+        ] {
+            run(&mut volume, &on);
+            let word = &volume.files[crate::nlclient::BINARY].2[at..at + 4];
+            assert_eq!(word == ret.to_le_bytes(), on.zigbee || on.thread.is_some());
+            run(&mut volume, &off);
+            assert_eq!(volume.files[crate::nlclient::BINARY].2, screen);
         }
     }
 

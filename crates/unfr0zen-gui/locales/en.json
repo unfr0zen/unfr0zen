@@ -160,7 +160,7 @@
   "form.start_disabled": "Finish the current operation, close any file picker, and disconnect any open console before starting a run",
   "form.start_hint": "Set up the connected thermostat with the selected options",
   "form.wwn_boiler": "Works With Nest boiler",
-  "form.wwn_boiler_hint": "With Zigbee or Thread on a Heat Link model: heat through W1 as a Works With Nest boiler. Without it, some firmware can stop on error H71/H74 with no Heat Link",
+  "form.wwn_boiler_hint": "With Zigbee or Thread on a Heat Link model: heat through W1 as a Works With Nest boiler. Firmware 6.4-8 has this mode; on 6.5-14 it only makes integrations offer heat",
   "form.zigbee": "Zigbee",
   "form.zigbee_disabled_hint": "Turn off Thread support first: Zigbee and Thread cannot share the radio",
   "quit.anyway": "Quit anyway",

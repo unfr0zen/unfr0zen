@@ -6,6 +6,7 @@ pub mod dark_theme;
 pub mod discovery;
 mod elf;
 pub mod external_temperature;
+pub mod heat_link;
 pub mod linker;
 mod lock;
 pub mod menu;

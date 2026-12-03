@@ -8,7 +8,7 @@ settings menu, replay the journal and restore the original executable.
 
 ```sh
 NLCLIENT_REQUIRE_FIRMWARE=1 cargo test --locked -p unfr0zen-core --test nlclient_firmware \
-  --test legacy_nlclient --test j49_dark_theme --lib
+  --test legacy_nlclient --test j49_dark_theme --test heat_link --lib
 ```
 
 Build the three screen objects with `platform/common/nlclient/build.sh build`.
