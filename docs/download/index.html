@@ -110,6 +110,8 @@ ATTRS{idVendor}=="2464", ATTRS{idProduct}=="0001", TAG+="uaccess", ENV{ID_MM_DEV
 ATTRS{idVendor}=="2464", ATTRS{idProduct}=="0002", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
 EOF
 sudo udevadm control --reload-rules &amp;&amp; sudo udevadm trigger</code></pre>
+            <p><code>uaccess</code> grants USB access to the user of the active local session. This may not grant access on a headless machine or when connecting over SSH.</p>
+            <p>If <code>lsusb</code> lists the thermostat but unfr0zen cannot open it, the <code>uaccess</code> ACL may be missing. Grant access by group as well: choose a group you belong to (<code>id -nG</code> lists them), such as <code>plugdev</code> on Debian-based distributions. Add <code>GROUP="plugdev", MODE="0660"</code> alongside <code>TAG+="uaccess"</code> in each device rule, replacing <code>plugdev</code> with your chosen group. This grants the group's members read and write access independently of the active local session. Reload the rules and reconnect the unit afterwards.</p>
         </div>
     </section>
 

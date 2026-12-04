@@ -111,7 +111,8 @@ Download the latest build from the [releases page](https://github.com/unfr0zen/u
 Run both the app and CLI as your normal user, without `sudo`. Both need the
 same one-time udev setup below; neither requests elevated privileges. Keep the
 `70-` prefix: the rule has to run before systemd's `73-seat-late.rules` for
-`uaccess` to grant the active local user USB access.
+`uaccess` to grant USB access to the user of the active local session. This may
+not grant access on a headless machine or when connecting over SSH.
 
 ```sh
 sudo tee /etc/udev/rules.d/70-unfr0zen.rules > /dev/null <<'EOF'
@@ -137,6 +138,16 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 
 Reconnect the unit afterwards if it is already plugged in. The same rules cover
 both the USB device and its HID/serial interfaces as it switches recovery modes.
+
+If `lsusb` lists the thermostat but unfr0zen cannot open it, the `uaccess` ACL
+may be missing. Grant access by group as well: choose a group you belong to
+(`id -nG` lists them), such as `plugdev` on Debian-based distributions. Add
+`GROUP="plugdev", MODE="0660"` alongside `TAG+="uaccess"` in each device rule,
+replacing `plugdev` with your chosen group. This grants the group's members
+read and write access independently of the active local session.
+
+Reload the rules with `sudo udevadm control --reload-rules && sudo udevadm trigger`
+and reconnect the unit.
 
 Both frontends save logs to `~/.local/share/unfr0zen/logs/<timestamp>/unfr0zen.log`
 (or `$XDG_DATA_HOME/unfr0zen/logs/<timestamp>/unfr0zen.log` when set).
