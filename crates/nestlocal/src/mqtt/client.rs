@@ -331,6 +331,9 @@ impl Connection {
 
         let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + KEEPALIVE, KEEPALIVE);
         let mut awaiting_pong = false;
+        // The filter each outstanding SUBSCRIBE asked for, by packet id, so a refusal names it.
+        // Emptied as the SUBACKs arrive; the bridge subscribes a handful of times per session.
+        let mut subscribing: Vec<(u16, String)> = Vec::new();
         // A ping from woke's answer is due by then, the unit held awake for it.
         let mut answer_due: Option<tokio::time::Instant> = None;
         let mut next_id: u16 = 0;
@@ -350,6 +353,9 @@ impl Connection {
                         }
                         request => {
                             next_id = next_id.wrapping_add(1).max(1);
+                            if let Request::Subscribe { filter } = &request {
+                                subscribing.push((next_id, filter.clone()));
+                            }
                             wr.write_all(&encode(request, next_id)).await?;
                         }
                     }
@@ -372,6 +378,23 @@ impl Connection {
                                 self.sent.store(unix_now(), Ordering::Relaxed);
                             }
                             handler.message(&topic, &payload, header & 1 != 0);
+                        } else if header >> 4 == 9 {
+                            // A SUBACK the broker refused leaves the bridge subscribed to
+                            // nothing while everything else looks well: it stays connected and
+                            // goes on publishing, but no command ever reaches it, and neither
+                            // side says so. An ACL that does not grant the command topics is
+                            // the way this happens in practice.
+                            let id = u16::from_be_bytes([
+                                body.first().copied().unwrap_or(0),
+                                body.get(1).copied().unwrap_or(0),
+                            ]);
+                            let filter = subscribing
+                                .iter()
+                                .position(|(sent, _)| *sent == id)
+                                .map_or_else(|| format!("packet {id}"), |at| subscribing.swap_remove(at).1);
+                            if suback_refused(&body) {
+                                logf!("mqtt: {}: the broker refused the subscription to {filter}", self.broker.url);
+                            }
                         }
                     }
                 }
@@ -401,6 +424,12 @@ fn refused(code: u8) -> String {
         5 => "refused: not authorized".into(),
         c => format!("refused: code {c}"),
     }
+}
+
+/// Whether a SUBACK refuses any filter of the SUBSCRIBE it answers: its body is the packet id
+/// then one return code per filter, and 0x80 is failure (MQTT 3.1.1, 3.9.3).
+fn suback_refused(body: &[u8]) -> bool {
+    body.get(2..).is_some_and(|codes| codes.contains(&0x80))
 }
 
 fn put_str(out: &mut Vec<u8>, s: &[u8]) {
@@ -608,6 +637,22 @@ pub mod tests {
         assert_eq!(split_packet(&mut buf).unwrap(), Some((0x90, vec![0, 1, 1])));
         assert_eq!(split_packet(&mut buf).unwrap(), None);
         assert_eq!(&buf[..], &[0x30], "a started packet is kept for the next read");
+    }
+
+    #[test]
+    fn subacks_say_when_a_filter_was_refused() {
+        // Packet id, then one return code per filter: 0, 1 and 2 are the granted QoS.
+        assert!(!suback_refused(&[0, 1, 0]));
+        assert!(!suback_refused(&[0, 1, 1]));
+        assert!(!suback_refused(&[0, 1, 2]));
+        assert!(suback_refused(&[0, 1, 0x80]));
+        // More than one filter: any refusal counts.
+        assert!(suback_refused(&[0, 1, 1, 0x80]));
+        assert!(!suback_refused(&[0, 1, 1, 1]));
+        // A body too short to hold a return code refuses nothing, and does not panic.
+        assert!(!suback_refused(&[]));
+        assert!(!suback_refused(&[0]));
+        assert!(!suback_refused(&[0, 1]));
     }
 
     #[test]
