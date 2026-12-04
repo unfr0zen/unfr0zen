@@ -250,6 +250,8 @@ DECLARE_LAYOUT(SECTIONS);
 #define ZIGBEE_STATUS        RUN "zigbee.status"
 #define MATTER_CODE          RUN "matter.code"
 #define MATTER_REQUEST       RUN "matter-reset.request"
+#define MATTER_CANCEL        RUN "matter-cancel.request"
+#define MATTER_PAIRED        RUN "matter.paired"
 #define THEME_REQUEST        RUN "theme.request"
 #define SCHEDULE_STATUS      RUN "schedule.status"
 #define THEME_STATUS         RUN "theme.status"
@@ -1039,6 +1041,8 @@ static int service_unready(const char *status) {
  * file once its service is ready. 0 once written, else nonzero. */
 static int request_action(int which, void *context) {
     struct custom_state *s = context;
+    if (which == REQUEST_MATTER_CANCEL)
+        return write_request(MATTER_CANCEL ".tmp", MATTER_CANCEL, "1", 1);
     if (which < 0) {
         char status[192], command[32];
         unsigned int fields[4];
@@ -1360,7 +1364,7 @@ static void show(void *raw, int opening) {
         if (activity) {
             /* Room for the spinner. */
             native_string_copy(&s->text[2], "\n\n");
-            native_string_copy(&s->choices[0], "BACK");
+            native_string_copy(&s->choices[0], matter_pairing ? "CANCEL" : "BACK");
             clear_choices(s, 1);
             load_activity(raw);
         } else {
@@ -1421,6 +1425,9 @@ static int click(void *raw) {
     keeper_start(PTR(common(raw), COMMON_GLOBALS));
     int selected = (int)WORD(common(raw), COMMON_SELECTION);
     enum custom_page before = s->flow.page;
+    char paired[4];
+    read_text(MATTER_PAIRED, paired, sizeof(paired), "1");
+    s->flow.matter_paired = paired[0] != '0';
     int result = custom_choose(&s->flow, selected, request_action, s);
     if (s->flow.page != before && custom_activity(s->flow.page)) {
         s->activity_ticks = 0;

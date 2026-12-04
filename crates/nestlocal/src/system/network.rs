@@ -8,7 +8,7 @@
 //! long before the WiFi, with no DNS servers.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -23,6 +23,8 @@ const SERVICE: &str = "net.connman.Service";
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 static UP: OnceLock<watch::Receiver<bool>> = OnceLock::new();
+/// The WiFi network the unit is on, its SSID and signal (0-100).
+static WIFI: Mutex<Option<(String, u8)>> = Mutex::new(None);
 
 /// What matters of one of connman's services.
 #[derive(Debug, PartialEq)]
@@ -30,6 +32,8 @@ struct Service {
     kind: String,
     state: String,
     nameservers: usize,
+    name: String,
+    strength: u8,
 }
 
 impl Service {
@@ -39,7 +43,8 @@ impl Service {
             Some(Value::Array(servers)) => servers.len(),
             _ => 0,
         };
-        Service { kind: text("Type"), state: text("State"), nameservers }
+        let strength = properties.get("Strength").and_then(|v| u8::try_from(v.clone()).ok()).unwrap_or(0);
+        Service { kind: text("Type"), state: text("State"), nameservers, name: text("Name"), strength }
     }
 }
 
@@ -58,6 +63,20 @@ async fn services(bus: &zbus::Connection) -> Result<Vec<Service>, String> {
     let list: Vec<(OwnedObjectPath, HashMap<String, OwnedValue>)> =
         reply.body().deserialize().map_err(|e| format!("connman: {e}"))?;
     Ok(list.iter().map(|(_, properties)| Service::from_properties(properties)).collect())
+}
+
+/// Keeps the WiFi the unit is on, for wifi() to tell.
+fn note(services: &[Service]) {
+    let wifi = services
+        .iter()
+        .find(|s| s.kind == "wifi" && matches!(s.state.as_str(), "ready" | "online"))
+        .map(|s| (s.name.clone(), s.strength));
+    *WIFI.lock().unwrap() = wifi;
+}
+
+/// The WiFi network the unit is online on: its SSID and signal (0-100).
+pub fn wifi() -> Option<(String, u8)> {
+    WIFI.lock().unwrap().clone()
 }
 
 fn describe(services: &[Service]) -> String {
@@ -89,6 +108,7 @@ pub async fn start() {
         Err(e) => return logf!("network: {e}"),
     };
     logf!("network: {}", describe(&first));
+    note(&first);
     let (tx, rx) = watch::channel(serving(&first).is_some());
     let _ = UP.set(rx);
     tokio::spawn(async move {
@@ -102,6 +122,7 @@ pub async fn start() {
             let Ok(now) = services(&bus).await else {
                 continue;
             };
+            note(&now);
             let up = serving(&now).is_some();
             if up != *tx.borrow() {
                 logf!("network: {}", describe(&now));
@@ -123,7 +144,7 @@ mod tests {
     use super::*;
 
     fn service(kind: &str, state: &str, nameservers: usize) -> Service {
-        Service { kind: kind.into(), state: state.into(), nameservers }
+        Service { kind: kind.into(), state: state.into(), nameservers, name: String::new(), strength: 0 }
     }
 
     #[test]
@@ -150,6 +171,16 @@ mod tests {
             OwnedValue::try_from(Value::from(vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()])).unwrap(),
         );
         assert_eq!(Service::from_properties(&properties), service("wifi", "online", 2));
+        properties.insert("Name".to_string(), OwnedValue::try_from(Value::from("Home")).unwrap());
+        properties.insert("Strength".to_string(), OwnedValue::try_from(Value::from(57u8)).unwrap());
+        let named = Service::from_properties(&properties);
+        assert_eq!((named.name.as_str(), named.strength), ("Home", 57));
+        note(&[service("lowpan", "ready", 1), named]);
+        assert_eq!(wifi(), Some(("Home".to_string(), 57)));
+        note(&[service("wifi", "association", 0)]);
+        assert_eq!(wifi(), None);
+        properties.remove("Name");
+        properties.remove("Strength");
         properties.insert("Nameservers".to_string(), OwnedValue::try_from(Value::from(Vec::<String>::new())).unwrap());
         properties.remove("State");
         assert_eq!(Service::from_properties(&properties), service("wifi", "", 0));

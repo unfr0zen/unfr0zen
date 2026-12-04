@@ -32,11 +32,10 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 /// stand-in is in place, where one is needed.
 const NLCLIENT_MAY_START: &str = "nlclient-may-start";
 
-/// Matter's BLE has the chip and nlclient's own BLE is off: nlclient still
-/// loads firmware into the chip as it starts, so it must find the stand-in.
-#[cfg(target_os = "linux")]
-fn matter_takes_ble(config: &flags::Config) -> bool {
-    config.matter && sensor::port::stock_ble_off().unwrap_or(false)
+/// Whether nestlocal holds the gen 3's BLE chip, nlclient talking to its
+/// stand-in: for the external thermometer, and for Matter's pairing to borrow.
+fn holds_da14580(config: &flags::Config) -> bool {
+    config.external_temperature || config.matter
 }
 
 /// rustls's cryptography: ring, for the server and the broker alike.
@@ -139,7 +138,7 @@ fn main() {
     }
 
     #[cfg(target_os = "linux")]
-    if let (true, Some(ble)) = (config.external_temperature || matter_takes_ble(&config), device::current().da14580()) {
+    if let (true, Some(ble)) = (holds_da14580(&config), device::current().da14580()) {
         if let Err(e) = sensor::port::start_holder(ble.uart) {
             logf!("BLE stand-in: {e}");
         }
@@ -161,17 +160,16 @@ fn paired_slots(config: &flags::Config, ble: Option<&device::Ble>) -> Option<usi
     if matches!(ble?, device::Ble::Hci(_)) {
         return Some(6 - usize::from(config.external_temperature));
     }
+    if !holds_da14580(config) {
+        return Some(6);
+    }
+    // nestlocal relays the gen 3's chip to nlclient for its paired sensors,
+    // with nlclient's own BLE on, as setup leaves it.
     #[cfg(target_os = "linux")]
-    if matter_takes_ble(config) {
+    if sensor::port::stock_ble_off().unwrap_or(false) {
         return Some(0);
     }
-    if config.ble_relay {
-        Some(5)
-    } else if config.external_temperature {
-        Some(0)
-    } else {
-        Some(6)
-    }
+    Some(6 - usize::from(config.external_temperature))
 }
 
 /// nlclient's settings file, as it should be when nlclient starts.
@@ -249,9 +247,8 @@ fn start_sensor(config: &flags::Config, store: &Arc<store::Store>) -> Option<Arc
     #[cfg(target_os = "linux")]
     {
         let result = match &device.ble {
-            Some(device::Ble::Da14580(chip)) => {
-                sensor::port::start(Some(sensor.clone()), chip, config.matter, config.ble_relay)
-            }
+            // run() starts it, with or without the sensor.
+            Some(device::Ble::Da14580(_)) => Ok(()),
             Some(device::Ble::Hci(hci)) => sensor::hci::start(sensor.clone(), hci),
             None => sensor::socket::start(sensor.clone(), store.clone(), config.serial.clone()),
         };
@@ -275,11 +272,13 @@ async fn run(config: flags::Config) {
         sensor::keep_selected(&store, &config.serial, None);
     }
     #[cfg(target_os = "linux")]
-    if let (true, false, Some(ble)) =
-        (matter_takes_ble(&config), config.external_temperature, device::current().da14580())
-    {
-        if let Err(e) = sensor::port::start(None, ble, true, false) {
-            logf!("matter BLE: stand-in: {e}");
+    if let (true, Some(ble)) = (holds_da14580(&config), device::current().da14580()) {
+        // The relay for paired physical sensors; without any, the stand-in,
+        // and the real chip sleeps.
+        let relay =
+            paired_keys.is_some() && !sensor::port::stock_ble_off().unwrap_or(false) && sensor::paired::any(&config);
+        if let Err(e) = sensor::port::start(sensor.clone(), ble, relay) {
+            logf!("BLE stand-in: {e}");
         }
     }
     // nestlocal.init holds nlclient back until here; its first commit takes
@@ -456,6 +455,23 @@ mod tests {
                 assert_eq!(paired_slots(&config, Some(&hci)), Some(if external { 5 } else { 6 }));
                 assert_eq!(paired_slots(&config, None), None);
             }
+        }
+    }
+
+    #[test]
+    fn gen_three_keeps_official_sensor_slots_beside_matter_and_the_thermometer() {
+        use super::{device, flags, paired_slots};
+        let da14580 = device::Ble::Da14580(device::Da14580 {
+            uart: "/dev/ttyble0",
+            node: "/dev/ttymxc4",
+            reset: "/sys/bus/platform/devices/0.ble0-da14580-gpios/reset",
+            firmware: "/usr/share/dialog/data/firmware/nl_ble_peripheral_app_firmware.bin",
+        });
+        let mut config = flags::parse(&[]).ok().unwrap();
+        for (external, matter, slots) in [(false, false, 6), (false, true, 6), (true, false, 5), (true, true, 5)] {
+            config.external_temperature = external;
+            config.matter = matter;
+            assert_eq!(paired_slots(&config, Some(&da14580)), Some(slots));
         }
     }
 

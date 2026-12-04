@@ -6,8 +6,6 @@ mod gtl;
 #[cfg(target_os = "linux")]
 mod uart;
 
-#[cfg(target_os = "linux")]
-use rs_matter::sc::pase::CommWindowState;
 use rs_matter::transport::network::btp::Btp;
 #[cfg(target_os = "linux")]
 use rs_matter::transport::network::{btp::AdvData, BtAddr};
@@ -18,6 +16,17 @@ use std::time::{Duration, Instant};
 
 static CONNECTED: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
+/// A pairing the settings menu started is under way: Bluetooth advertises
+/// for it, and only for it.
+static WANTED: AtomicBool = AtomicBool::new(false);
+
+pub fn want(wanted: bool) {
+    WANTED.store(wanted, Ordering::SeqCst);
+}
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn wanted() -> bool {
+    WANTED.load(Ordering::SeqCst)
+}
 
 pub fn sleep_blocked() -> bool {
     CONNECTED.load(Ordering::SeqCst)
@@ -43,9 +52,52 @@ pub async fn run(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &
 
 #[cfg(target_os = "linux")]
 async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &str) -> std::io::Result<()> {
+    use crate::sensor::port::{lease, owns_chip};
+    use std::io::{Error, ErrorKind};
     if crate::device::current().bluez() {
         return bluez::serve(matter, comm, btp, serial).await.map_err(std::io::Error::other);
     }
+    let ble = crate::device::current()
+        .da14580()
+        .ok_or_else(|| Error::new(ErrorKind::Unsupported, "this unit has no DA14580"))?;
+    gtl::firmware(&std::fs::read(ble.firmware)?)?;
+    if !owns_chip() {
+        return Err(Error::new(ErrorKind::WouldBlock, "nestlocal does not hold the BLE chip"));
+    }
+    // The chip is nlclient's, through the relay or the stand-in, but for a
+    // pairing the settings menu starts: Matter borrows it for that alone.
+    READY.store(true, Ordering::SeqCst);
+    let idle = || async_io::Timer::after(Duration::from_millis(250));
+    loop {
+        while !wanted() {
+            idle().await;
+        }
+        lease::request(true);
+        let asked = Instant::now();
+        while !lease::lent() && wanted() && asked.elapsed() < Duration::from_secs(15) {
+            idle().await;
+        }
+        let result = if lease::lent() {
+            pair(matter, comm, btp, serial).await
+        } else {
+            Err(Error::new(ErrorKind::TimedOut, "the BLE chip was not handed over"))
+        };
+        CONNECTED.store(false, Ordering::SeqCst);
+        btp.reset();
+        lease::request(false);
+        if let Err(e) = result {
+            crate::logf!("matter BLE: {e}; this pairing goes on over IP");
+            while wanted() {
+                idle().await;
+            }
+        }
+    }
+}
+
+/// Matter's own firmware on the borrowed chip, advertising for the pairing
+/// until it ends and the commissioner has left.
+#[cfg(target_os = "linux")]
+async fn pair(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &str) -> std::io::Result<()> {
     use embassy_futures::select::{select, Either};
     use std::io::{Error, ErrorKind};
     let mut uart = uart::Uart::open()?;
@@ -56,7 +108,6 @@ async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &st
     };
     let service: Vec<u8> = AdvData::new(&info, comm.discriminator).service_iter().collect();
     uart.command(2, &gtl::configuration(&service, serial)?, 4, &[1, 1]).await?;
-    READY.store(true, Ordering::SeqCst);
     crate::logf!("matter BLE: DA14580 peripheral ready");
     let mut advertising = false;
     let mut peer = None;
@@ -68,7 +119,7 @@ async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &st
     let mut closed_since = None;
     let mut packet = [0; gtl::MAX_VALUE];
     loop {
-        let open = !matches!(matter.comm_window_state(), CommWindowState::Closed);
+        let open = wanted();
         if open {
             closed_since = None;
         } else if peer.is_some() {
@@ -82,6 +133,9 @@ async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &st
             failed = None;
             CONNECTED.store(false, Ordering::SeqCst);
             btp.reset();
+        }
+        if !open && peer.is_none() {
+            return Ok(());
         }
         if peer.is_none() && open != advertising {
             uart.command(if open { 9 } else { 10 }, &[], if open { 11 } else { 12 }, &[1]).await?;

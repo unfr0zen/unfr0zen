@@ -116,6 +116,7 @@ pub(super) mod uart {
     use super::chip::STX;
     use super::*;
     use crate::device::Da14580;
+    use crate::sensor::port::{lease, write_all, StandIn, RESTART_BLE};
     use crate::sensor::Sensor;
     use std::collections::VecDeque;
     use std::fs::{self, File};
@@ -196,8 +197,8 @@ pub(super) mod uart {
         mut host: &File,
         mut events: &File,
         value: &Path,
-        sensor: &Sensor,
-    ) -> io::Result<()> {
+        sensor: Option<&Sensor>,
+    ) -> io::Result<Scan> {
         let mut radio =
             fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK).open(node)?;
         let mut relay = reset_chip(&radio, reset)?;
@@ -205,6 +206,10 @@ pub(super) mod uart {
         let mut pending = VecDeque::<u8>::new();
         let mut frame_wait = Duration::ZERO;
         loop {
+            // Matter's pairing wants the chip: the UART closes with the session.
+            if lease::requested() {
+                return Ok(std::mem::take(&mut relay.scan));
+            }
             let mut polls = [events.as_raw_fd(), host.as_raw_fd(), radio.as_raw_fd()].map(|fd| libc::pollfd {
                 fd,
                 events: libc::POLLIN,
@@ -283,6 +288,7 @@ pub(super) mod uart {
             if !pending.is_empty() {
                 continue;
             }
+            let Some(sensor) = sensor else { continue };
             if relay.scan.listening(sensor.id()) {
                 if let Some(report) = sensor.due() {
                     pending.extend(chip::Chip::advertisement(&report));
@@ -317,7 +323,7 @@ pub(super) mod uart {
         let short_id = (sensor.id() as u16).to_le_bytes();
         let reset_file = reset.clone();
         let session = std::thread::spawn(move || {
-            session(&node, &reset, &File::from(peer), &File::from(OwnedFd::from(events)), &value, &sensor)
+            session(&node, &reset, &File::from(peer), &File::from(OwnedFd::from(events)), &value, Some(&sensor))
         });
         let deadline = Instant::now() + Duration::from_secs(3);
         while fs::read(&reset_file).unwrap_or_default() != b"0\n" {
@@ -426,16 +432,50 @@ pub(super) mod uart {
         assert_eq!(retry_delay(delay, Duration::from_secs(60)), Duration::from_secs(1));
     }
 
-    pub fn run(ble: &Da14580, reset: PathBuf, master: OwnedFd, inotify: OwnedFd, value: PathBuf, sensor: Arc<Sensor>) {
+    pub fn run(
+        ble: &Da14580,
+        reset: PathBuf,
+        master: OwnedFd,
+        inotify: OwnedFd,
+        value: PathBuf,
+        sensor: Option<Arc<Sensor>>,
+    ) {
         let host = File::from(master);
         let events = File::from(inotify);
         let mut delay = Duration::ZERO;
         loop {
             let started = Instant::now();
-            if let Err(e) = session(Path::new(ble.node), &reset, &host, &events, &value, &sensor) {
-                delay = retry_delay(delay, started.elapsed());
-                crate::logf!("BLE relay: {e}; retrying in {} s", delay.as_secs());
-                std::thread::sleep(delay);
+            let result = if lease::requested() {
+                Ok(Scan::default())
+            } else {
+                session(Path::new(ble.node), &reset, &host, &events, &value, sensor.as_deref())
+            };
+            match result {
+                Ok(scan) => {
+                    // Matter's pairing has the chip. nlclient talks to the
+                    // stand-in meanwhile, scanning as it had set the chip up,
+                    // so the external thermometer's beacons go on.
+                    lease::set_lent(true);
+                    crate::logf!("BLE relay: the chip is Matter's for its pairing");
+                    let mut stand_in = StandIn::new(chip::Chip::running(scan));
+                    while lease::requested() {
+                        stand_in.turn(sensor.as_deref(), host.as_raw_fd(), events.as_raw_fd(), &value, None);
+                    }
+                    lease::set_lent(false);
+                    // nlclient loads its firmware into the real chip again and
+                    // sets it up, through a new session.
+                    write_all(host.as_raw_fd(), &[RESTART_BLE]);
+                    crate::logf!("BLE relay: the chip is back; asked nlclient to start its BLE over");
+                    delay = Duration::ZERO;
+                }
+                Err(e) => {
+                    delay = retry_delay(delay, started.elapsed());
+                    crate::logf!("BLE relay: {e}; retrying in {} s", delay.as_secs());
+                    let until = Instant::now() + delay;
+                    while Instant::now() < until && !lease::requested() {
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
             }
         }
     }

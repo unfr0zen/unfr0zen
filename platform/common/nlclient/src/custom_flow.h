@@ -73,8 +73,9 @@ static inline enum custom_page custom_root(const char *name) {
                                                    : CUSTOM_HOME;
 }
 
-/* What the screen asks nestlocal for: Matter's pairing, Zigbee's, Doom's
- * launch, and from REQUEST_THEME on the theme page's choice. */
+/* What the screen asks nestlocal for: Matter's pairing or its cancelling,
+ * Zigbee's pairing, Doom's launch, and from REQUEST_THEME on the theme
+ * page's choice. */
 enum custom_request {
     REQUEST_MATTER_PAIRING = 0,
     REQUEST_ZIGBEE_PAIRING = 1,
@@ -85,6 +86,7 @@ enum custom_request {
     REQUEST_HOLD_ON = -3,
     REQUEST_HOLD_OFF = -4,
     REQUEST_HOLD_DURATION = -5,
+    REQUEST_MATTER_CANCEL = -6,
 };
 
 /* custom_choose's results: stay on the screen, or leave it. */
@@ -107,6 +109,8 @@ struct custom_flow {
     int theme_count;
     int hold_minutes;
     int hold_fraction;
+    /* Matter has a controller: pairing asks before forgetting it. */
+    int matter_paired;
 };
 
 /* Insert `name`'s screen before the current entry in the legacy menu's
@@ -244,7 +248,8 @@ static inline int custom_matter_refresh(struct custom_flow *flow, const char *st
     }
     if (*started && !pending &&
         (starts_with(status, "Paired") || starts_with(status, "Ready to pair") ||
-         starts_with(status, "Pairing timed out"))) {
+         starts_with(status, "Pairing timed out") || starts_with(status, "Pairing failed") ||
+         starts_with(status, "Pairing cancelled"))) {
         flow->page = CUSTOM_MATTER;
         flow->action_failed = 0;
         return 1;
@@ -299,6 +304,13 @@ static int custom_choose(struct custom_flow *flow, int choice, int (*request)(in
             flow->action_failed = request(REQUEST_DOOM, context) != 0;
         else if (choice == 1)
             return custom_back_choice(flow);
+    } else if (flow->page == CUSTOM_MATTER_PAIRING) {
+        /* Matter's pairing has Cancel alone: its status brings the page back
+         * to Matter's once nestlocal has closed the window. */
+        if (choice == 0 && request(REQUEST_MATTER_CANCEL, context) != 0) {
+            flow->page = CUSTOM_MATTER;
+            flow->action_failed = 1;
+        }
     } else if (custom_activity(flow->page)) {
         /* A pairing in progress has Back alone. */
         if (choice == 0)
@@ -315,6 +327,10 @@ static int custom_choose(struct custom_flow *flow, int choice, int (*request)(in
             flow->page = flow->action_failed ? CUSTOM_ZIGBEE : CUSTOM_ZIGBEE_PAIRING;
         } else if (choice == 1)
             return custom_back_choice(flow);
+    } else if (choice == 0 && flow->page == CUSTOM_MATTER && !flow->matter_paired) {
+        /* Nothing to forget: Enable pairing opens it at once. */
+        flow->action_failed = request(REQUEST_MATTER_PAIRING, context) != 0;
+        flow->page = flow->action_failed ? CUSTOM_MATTER : CUSTOM_MATTER_PAIRING;
     } else if (choice == 0) {
         /* Matter's or Zigbee's page: Enable pairing, then confirm. */
         flow->page = flow->page == CUSTOM_MATTER ? CUSTOM_MATTER_CONFIRM : CUSTOM_ZIGBEE_CONFIRM;

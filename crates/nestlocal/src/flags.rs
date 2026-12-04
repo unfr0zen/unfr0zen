@@ -21,7 +21,6 @@ const FLAGS: &[(&str, Kind, &str, &str)] = &[
     ("themes", Kind::Bool, "false", "offer customizable home screen themes in the settings menu's THEMES entry, drawn in nlclient by the theme preload (theme/)"),
     ("event-log", Kind::Text, crate::nlclient::eventlog::EVENT_LOG, "nlclient event log (alternate path for simulation)"),
     ("external-temperature", Kind::Bool, "false", "regulate from an external thermometer's readings, as a Nest Temperature Sensor nlclient hears (sensor/); gen 1 and gen 2 need the nlclient RCS input patch"),
-    ("ble-relay", Kind::Bool, "false", "share gen 3 Bluetooth between paired sensors and the external thermometer"),
     ("sensors", Kind::Text, "/media/data/nestlocal-sensors.json", "paired KR1 sensors and their keys on gen 3 and Thermostat E"),
     ("external-temperature-store", Kind::Text, "/media/data/nestlocal-sensor.json", "where the stand-in sensor's identity is kept"),
     ("external-temperature-timeout", Kind::Duration, "30m", "how long the last reading counts; nlclient goes back to the backplate about 11.5 minutes after that"),
@@ -67,7 +66,6 @@ pub struct Config {
     pub themes: bool,
     pub event_log: String,
     pub external_temperature: bool,
-    pub ble_relay: bool,
     pub sensors: String,
     pub external_temperature_store: String,
     pub external_temperature_timeout: Duration,
@@ -220,11 +218,6 @@ pub fn parse(args: &[String]) -> Result<Config, Option<String>> {
     let get = |name: &str| values.iter().find(|(n, _)| *n == name).unwrap().1.clone();
     let flag = |name: &str| parse_bool(&get(name)).unwrap_or(false);
     let duration = |name: &str| parse_duration(&get(name)).unwrap();
-    if flag("ble-relay") && (!flag("external-temperature") || flag("matter") || flag("matter-thread")) {
-        return Err(Some(
-            "-ble-relay requires -external-temperature and exclusive use of Bluetooth (disable Matter)".into(),
-        ));
-    }
     if flag("matter-thread") && (flag("zigbee") || get("wake-iface").is_empty()) {
         return Err(Some(
             "-matter-thread requires exclusive radio access (-zigbee=false) and a nonempty -wake-iface".into(),
@@ -255,7 +248,6 @@ pub fn parse(args: &[String]) -> Result<Config, Option<String>> {
         themes: flag("themes"),
         event_log: get("event-log"),
         external_temperature: flag("external-temperature"),
-        ble_relay: flag("ble-relay"),
         sensors: get("sensors"),
         external_temperature_store: get("external-temperature-store"),
         external_temperature_timeout: duration("external-temperature-timeout"),

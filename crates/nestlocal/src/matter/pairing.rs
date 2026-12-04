@@ -23,6 +23,18 @@ fn committed(kv: &impl KvBlobStoreAccess, index: NonZeroU8) -> Result<bool, Erro
     kv.access(|store, buf| store.load(FABRIC_KEYS_START + index.get() as u16, buf).map(|data| data.is_some()))
 }
 
+/// The fabrics whose credentials are committed.
+pub fn committed_fabrics(matter: &Matter<'_>, kv: &impl KvBlobStoreAccess) -> Result<Vec<u8>, Error> {
+    let indices: Vec<_> = matter.with_state(|s| s.fabrics.iter().map(|f| f.fab_idx()).collect());
+    let mut committed_indices = Vec::new();
+    for index in indices {
+        if committed(kv, index)? {
+            committed_indices.push(index.get());
+        }
+    }
+    Ok(committed_indices)
+}
+
 pub fn has_committed_fabrics(matter: &Matter<'_>, kv: &impl KvBlobStoreAccess) -> Result<bool, Error> {
     let indices: Vec<_> = matter.with_state(|s| s.fabrics.iter().map(|f| f.fab_idx()).collect());
     for index in indices {

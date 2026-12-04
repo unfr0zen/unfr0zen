@@ -395,8 +395,6 @@ pub struct Settings {
     #[serde(default)]
     pub theme: bool,
     pub external_temperature: bool,
-    #[serde(default)]
-    pub ble_relay: bool,
     pub dark_theme: bool,
     pub ssh: bool,
     pub ssh_public_key: Option<String>,
@@ -465,7 +463,6 @@ impl Settings {
             doom: options.doom.is_some(),
             theme: options.theme.is_some(),
             external_temperature: options.external_temperature,
-            ble_relay: options.ble_relay,
             dark_theme: options.dark_theme,
             ssh: options.ssh,
             ssh_public_key: options.ssh_public_key.clone(),
@@ -523,7 +520,6 @@ impl Settings {
             doom: self.doom.then(|| bundle.take_overlay(DOOM)).transpose()?,
             theme: self.theme.then(|| bundle.take_overlay(THEME)).transpose()?,
             external_temperature: self.external_temperature,
-            ble_relay: self.ble_relay,
             // Only the gen 2's bundle has these: the gen 3 needs neither.
             external_temperature_screen: if self.external_temperature {
                 bundle.take(RCS_SCREEN).unwrap_or_default()

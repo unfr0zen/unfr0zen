@@ -54,7 +54,7 @@ pub struct Chip {
     scan: Scan,
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub(super) struct Scan {
     role: Option<u8>,
     active: bool,
@@ -74,6 +74,11 @@ fn frame(op: u16, body: &[u8]) -> Vec<u8> {
 impl Chip {
     pub fn new() -> Chip {
         Chip { mode: Mode::Firmware, input: Vec::new(), scan: Scan::default() }
+    }
+
+    /// The firmware running, scanning as nlclient last set the real chip up.
+    pub(super) fn running(scan: Scan) -> Chip {
+        Chip { mode: Mode::Firmware, input: Vec::new(), scan }
     }
 
     /// nlclient pulsed the reset line.
