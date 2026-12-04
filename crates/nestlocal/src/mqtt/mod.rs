@@ -410,6 +410,24 @@ impl Bridge {
             shown.insert("temperature_source".into(), source.into());
         }
         let menu = self.paired_menu();
+        let now = chrono::Utc::now().timestamp();
+        let mut readings = Fields::new();
+        for (choice, _) in menu.physical_sensors() {
+            let sample = self.readings.reading(&format!("kryptonite.{}", choice.id), now);
+            readings.insert(
+                choice.id.clone(),
+                serde_json::json!({
+                    "temperature": sample
+                        .map(|s| crate::thermostat::bridge::shown(Some(&s.temperature.into())))
+                        .unwrap_or(Value::Null),
+                    "battery": sample.and_then(|s| s.battery),
+                    "rssi": sample.and_then(|s| s.rssi),
+                }),
+            );
+        }
+        if !readings.is_empty() {
+            shown.insert("paired_sensor_readings".into(), Value::Object(readings));
+        }
         if menu.choices.len() > 1 {
             shown.insert("paired_sensor".into(), menu.selected.into());
             shown.insert("paired_sensors".into(), serde_json::json!(menu.choices));
