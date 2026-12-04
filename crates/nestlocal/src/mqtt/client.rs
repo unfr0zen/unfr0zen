@@ -29,6 +29,10 @@ pub const KEEPALIVE: Duration = Duration::from_secs(60 * 60);
 /// wake of a unit left alone tells the broker it is there.
 const WAKE_PING: Duration = Duration::from_secs(10 * 60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// SUBACK's control packet type, the high nibble of its fixed header.
+const SUBACK: u8 = 9;
+/// The SUBACK return code for a filter the broker refused (MQTT 3.1.1, 3.9.3).
+const SUBSCRIPTION_REFUSED: u8 = 0x80;
 /// The largest packet taken from the broker, far above any command or
 /// weather reading: a bigger one ends the session before it is buffered.
 const MAX_PACKET: usize = 256 << 10;
@@ -331,6 +335,9 @@ impl Connection {
 
         let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + KEEPALIVE, KEEPALIVE);
         let mut awaiting_pong = false;
+        // The filter each outstanding SUBSCRIBE asked for, by packet id, so a refusal names it.
+        // Emptied as the SUBACKs arrive; the bridge subscribes a handful of times per session.
+        let mut subscribing: Vec<(u16, String)> = Vec::new();
         // A ping from woke's answer is due by then, the unit held awake for it.
         let mut answer_due: Option<tokio::time::Instant> = None;
         let mut next_id: u16 = 0;
@@ -350,6 +357,9 @@ impl Connection {
                         }
                         request => {
                             next_id = next_id.wrapping_add(1).max(1);
+                            if let Request::Subscribe { filter } = &request {
+                                subscribing.push((next_id, filter.clone()));
+                            }
                             wr.write_all(&encode(request, next_id)).await?;
                         }
                     }
@@ -372,6 +382,33 @@ impl Connection {
                                 self.sent.store(unix_now(), Ordering::Relaxed);
                             }
                             handler.message(&topic, &payload, header & 1 != 0);
+                        } else if header >> 4 == SUBACK {
+                            // A refused filter is logged and the session kept. The unit sleeps to
+                            // save its battery, and ending the session here would hold it awake in
+                            // a RETRY loop for as long as the broker keeps refusing. The filters of
+                            // other SUBSCRIBEs are unaffected.
+                            match suback(&body) {
+                                Some((id, code)) => {
+                                    let filter = subscribing
+                                        .iter()
+                                        .position(|(sent, _)| *sent == id)
+                                        .map_or_else(
+                                            || format!("packet {id}"),
+                                            |at| subscribing.swap_remove(at).1,
+                                        );
+                                    if code == SUBSCRIPTION_REFUSED {
+                                        logf!(
+                                            "mqtt: {}: the broker refused the subscription to {filter}",
+                                            self.broker.url
+                                        );
+                                    }
+                                }
+                                None => logf!(
+                                    "mqtt: {}: SUBACK of {} bytes for a one-filter SUBSCRIBE",
+                                    self.broker.url,
+                                    body.len()
+                                ),
+                            }
                         }
                     }
                 }
@@ -400,6 +437,15 @@ fn refused(code: u8) -> String {
         4 => "refused: bad user name or password".into(),
         5 => "refused: not authorized".into(),
         c => format!("refused: code {c}"),
+    }
+}
+
+/// A SUBACK's packet id and its one return code. Every SUBSCRIBE this client sends carries a
+/// single filter, so the body is exactly those three bytes (MQTT 3.1.1, 3.9.2).
+fn suback(body: &[u8]) -> Option<(u16, u8)> {
+    match *body {
+        [id_high, id_low, code] => Some((u16::from_be_bytes([id_high, id_low]), code)),
+        _ => None,
     }
 }
 
@@ -608,6 +654,58 @@ pub mod tests {
         assert_eq!(split_packet(&mut buf).unwrap(), Some((0x90, vec![0, 1, 1])));
         assert_eq!(split_packet(&mut buf).unwrap(), None);
         assert_eq!(&buf[..], &[0x30], "a started packet is kept for the next read");
+    }
+
+    #[test]
+    fn a_suback_is_a_packet_id_and_one_return_code() {
+        assert_eq!(suback(&[0x0A, 0x0B, 0x01]), Some((0x0A0B, 0x01)));
+        assert_eq!(suback(&[0x00, 0x01, 0x80]), Some((1, 0x80)));
+        // Anything but the three bytes of a one-filter SUBACK.
+        for body in [&[][..], &[0][..], &[0, 1][..], &[0, 1, 0, 1][..]] {
+            assert_eq!(suback(body), None, "{body:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_subscription_keeps_the_session_working() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, mut conn) = connection(listener.local_addr().unwrap().port());
+        let handler = Arc::new(Recorder::default());
+        let session = tokio::spawn({
+            let handler = handler.clone();
+            async move { conn.session(&*handler).await }
+        });
+
+        let (mut broker, _) = listener.accept().await.unwrap();
+        let mut buf = BytesMut::new();
+        next_packet(&mut broker, &mut buf).await.unwrap();
+        broker.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+        until_connected(&client).await;
+        client.subscribe("nestlocal/S/set/#");
+        let (header, body) = next_packet(&mut broker, &mut buf).await.unwrap();
+        assert_eq!(header, 0x82, "expected a SUBSCRIBE");
+        // Refused, then a publish the session must still deliver.
+        broker.write_all(&[0x90, 3, body[0], body[1], 0x80]).await.unwrap();
+        let publish = encode(
+            Request::Publish { topic: "nestlocal/S/state".into(), payload: b"{}".to_vec(), qos: 0, retain: false },
+            0,
+        );
+        broker.write_all(&publish).await.unwrap();
+        broker.flush().await.unwrap();
+
+        for _ in 0..100 {
+            if !handler.messages.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            handler.messages.lock().unwrap().first().map(|(topic, ..)| topic.clone()),
+            Some("nestlocal/S/state".into()),
+            "a refused subscription stopped the session delivering"
+        );
+        assert!(client.is_connected(), "a refused subscription ended the session");
+        assert!(!session.is_finished(), "a refused subscription ended the session");
     }
 
     #[test]
