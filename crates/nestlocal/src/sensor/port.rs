@@ -1,10 +1,11 @@
 //! The stand-in on the unit: a PTY where nlclient looks for the BLE chip's
 //! UART, a decoy of the chip's reset line, and the thread behind them.
 //!
-//! With Matter alone there is no sensor, but nlclient still needs the
-//! stand-in: run with ble_disabled, it resets the chip and loads Nest's sleep
-//! firmware into it at each start, which on the real chip breaks an upload
-//! nestlocal has under way and replaces one it has finished.
+//! nestlocal holds the gen 3's chip for the external thermometer and for
+//! Matter's pairing. With paired physical sensors, the relay passes nlclient's
+//! BLE through to the real chip; without, the stand-in answers nlclient and
+//! the real chip sleeps. A pairing the settings menu starts borrows the chip
+//! (`lease`) for Matter's own firmware, and gives it back when it ends.
 //!
 //! nlclient's firmware loader opens /dev/ttyble0 by name and pulses
 //! <reset>/value with no delay, so both are replaced before nlclient starts:
@@ -41,7 +42,30 @@ const DECOY: &str = "ble-reset";
 const HOLDER: &[u8] = b"nestlocal-ble-pty";
 /// A byte nlclient's BLE reader does not expect between messages: it restarts
 /// its BLE, reset line and firmware upload and all.
-const RESTART_BLE: u8 = 0x02;
+pub(super) const RESTART_BLE: u8 = 0x02;
+
+/// Matter's pairing borrows the real chip from the relay or the stand-in,
+/// whichever holds it: Matter asks, the holder lets go and says so, and
+/// Matter gives the chip back once its pairing has ended.
+pub mod lease {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+    static LENT: AtomicBool = AtomicBool::new(false);
+
+    pub fn request(wanted: bool) {
+        REQUESTED.store(wanted, Ordering::SeqCst);
+    }
+    pub fn requested() -> bool {
+        REQUESTED.load(Ordering::SeqCst)
+    }
+    pub fn lent() -> bool {
+        LENT.load(Ordering::SeqCst)
+    }
+    pub(in crate::sensor) fn set_lent(lent: bool) {
+        LENT.store(lent, Ordering::SeqCst);
+    }
+}
 
 /// The real reset GPIO's directory, once the decoy covers its name.
 static REAL_RESET: OnceLock<String> = OnceLock::new();
@@ -56,8 +80,8 @@ pub fn owns_chip() -> bool {
     REAL_RESET.get().is_some()
 }
 
-/// Whether nlclient's own BLE is off (ble_disabled), as unfr0zen sets it when
-/// Matter takes the chip. With it on, the chip stays nlclient's.
+/// Whether nlclient's own BLE is off (ble_disabled), as older setups left it
+/// for Matter: nlclient then hears no physical sensor.
 pub fn stock_ble_off() -> io::Result<bool> {
     Ok(fs::read_to_string("/nestlabs/etc/product.config")?.contains("key=\"ble_disabled\" value=\"1\""))
 }
@@ -272,9 +296,9 @@ fn sleep_real_chip(ble: &'static Da14580) {
         .stderr(std::process::Stdio::null())
         .status();
     match status {
-        Ok(status) if status.success() => logf!("external temperature: the BLE chip sleeps"),
-        Ok(status) => logf!("external temperature: BLE chip's sleep firmware: {status}"),
-        Err(e) => logf!("external temperature: BLE chip's sleep firmware: {e}"),
+        Ok(status) if status.success() => logf!("BLE stand-in: the BLE chip sleeps"),
+        Ok(status) => logf!("BLE stand-in: BLE chip's sleep firmware: {status}"),
+        Err(e) => logf!("BLE stand-in: BLE chip's sleep firmware: {e}"),
     }
 }
 
@@ -293,55 +317,73 @@ pub(super) fn write_all(fd: RawFd, mut bytes: &[u8]) {
     }
 }
 
-fn run(sensor: Option<Arc<Sensor>>, master: OwnedFd, inotify: OwnedFd, value: PathBuf, wake: OwnedFd) {
-    let mut chip = Chip::new();
-    let mut buffer = [0u8; 4096];
-    let start = Instant::now();
-    let mut was_listening = false;
-    loop {
+/// The chip as nlclient sees it, answered by nestlocal (chip.rs), with the
+/// external thermometer's beacons while nlclient scans for it.
+pub(super) struct StandIn {
+    chip: Chip,
+    start: Instant,
+    was_listening: bool,
+}
+
+impl StandIn {
+    pub(super) fn new(chip: Chip) -> Self {
+        StandIn { chip, start: Instant::now(), was_listening: false }
+    }
+
+    /// Waits for nlclient, its reset line or `wake`, a second at most, and answers.
+    pub(super) fn turn(
+        &mut self,
+        sensor: Option<&Sensor>,
+        master: RawFd,
+        inotify: RawFd,
+        value: &Path,
+        wake: Option<RawFd>,
+    ) {
+        let mut buffer = [0u8; 4096];
         let mut fds = [
-            libc::pollfd { fd: master.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: inotify.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: master, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: inotify, events: libc::POLLIN, revents: 0 },
+            // poll skips a negative descriptor.
+            libc::pollfd { fd: wake.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
         ];
-        let timeout = if chip.in_rom() { 20 } else { 1000 };
+        let timeout = if self.chip.in_rom() { 20 } else { 1000 };
         // SAFETY: fds is valid for its length.
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
 
         if fds[1].revents & libc::POLLIN != 0 {
             // SAFETY: buffer is writable for its length.
-            while unsafe { libc::read(inotify.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
-            if fs::read(&value).is_ok_and(|v| v.first() == Some(&b'0')) {
-                chip.reset();
+            while unsafe { libc::read(inotify, buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
+            if fs::read(value).is_ok_and(|v| v.first() == Some(&b'0')) {
+                self.chip.reset();
             }
         }
         if fds[2].revents & libc::POLLIN != 0 {
             // SAFETY: buffer is writable for its length.
-            while unsafe { libc::read(wake.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
+            while unsafe { libc::read(fds[2].fd, buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
         }
         if fds[0].revents & libc::POLLIN != 0 {
             // SAFETY: buffer is writable for its length.
-            let read = unsafe { libc::read(master.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+            let read = unsafe { libc::read(master, buffer.as_mut_ptr().cast(), buffer.len()) };
             if read > 0 {
-                let answer = chip.received(&buffer[..read as usize]);
-                write_all(master.as_raw_fd(), &answer);
+                let answer = self.chip.received(&buffer[..read as usize]);
+                write_all(master, &answer);
             }
         }
-        let offered = chip.tick(start.elapsed().as_millis() as u64);
-        write_all(master.as_raw_fd(), &offered);
+        let offered = self.chip.tick(self.start.elapsed().as_millis() as u64);
+        write_all(master, &offered);
 
-        let Some(sensor) = &sensor else { continue };
-        let listening = chip.listening(sensor.id());
-        if listening != was_listening {
+        let Some(sensor) = sensor else { return };
+        let listening = self.chip.listening(sensor.id());
+        if listening != self.was_listening {
             logf!(
                 "external temperature: nlclient {} for the sensor",
                 if listening { "is listening" } else { "stopped listening" }
             );
-            was_listening = listening;
+            self.was_listening = listening;
         }
         if listening {
             if let Some(report) = sensor.due() {
-                write_all(master.as_raw_fd(), &Chip::advertisement(&report));
+                write_all(master, &Chip::advertisement(&report));
             }
         } else {
             sensor.quiet_tick();
@@ -349,8 +391,33 @@ fn run(sensor: Option<Arc<Sensor>>, master: OwnedFd, inotify: OwnedFd, value: Pa
     }
 }
 
-/// Puts the stand-in in place, then runs it. Returns once nlclient may start.
-pub fn start(sensor: Option<Arc<Sensor>>, ble: &'static Da14580, matter: bool, relay: bool) -> io::Result<()> {
+fn run(
+    ble: &'static Da14580,
+    sensor: Option<Arc<Sensor>>,
+    master: OwnedFd,
+    inotify: OwnedFd,
+    value: PathBuf,
+    wake: OwnedFd,
+) {
+    let mut stand_in = StandIn::new(Chip::new());
+    loop {
+        // Matter's pairing borrows the sleeping chip, and gives it back held
+        // in reset.
+        let requested = lease::requested();
+        if requested != lease::lent() {
+            if !requested {
+                std::thread::spawn(move || sleep_real_chip(ble));
+            }
+            lease::set_lent(requested);
+        }
+        stand_in.turn(sensor.as_deref(), master.as_raw_fd(), inotify.as_raw_fd(), &value, Some(wake.as_raw_fd()));
+    }
+}
+
+/// Puts the stand-in in place, then runs it: relaying nlclient's BLE to the
+/// real chip, or answering it while the real chip sleeps. Returns once
+/// nlclient may start.
+pub fn start(sensor: Option<Arc<Sensor>>, ble: &'static Da14580, relay: bool) -> io::Result<()> {
     fs::create_dir_all(DIR)?;
     let (inotify, value) = cover_reset(ble)?;
     let (master, had_one) = fetch_master()?;
@@ -359,11 +426,11 @@ pub fn start(sensor: Option<Arc<Sensor>>, ble: &'static Da14580, matter: bool, r
         logf!("BLE stand-in: asked nlclient to start its BLE over");
     }
     if relay {
-        let sensor = sensor.ok_or_else(|| io::Error::other("BLE relay requires an external sensor"))?;
         let reset = Path::new(&reset_dir(ble)).join("value");
         std::thread::Builder::new()
             .name("ble-relay".into())
             .spawn(move || super::relay::uart::run(ble, reset, master, inotify, value, sensor))?;
+        logf!("BLE relay: nlclient's BLE reaches the chip through {}", ble.uart);
         return Ok(());
     }
     let mut ends = [0 as RawFd; 2];
@@ -378,10 +445,10 @@ pub fn start(sensor: Option<Arc<Sensor>>, ble: &'static Da14580, matter: bool, r
             unsafe { libc::write(signal, b"x".as_ptr().cast(), 1) };
         });
     }
-    std::thread::Builder::new().name("ble-stand-in".into()).spawn(move || run(sensor, master, inotify, value, wake))?;
-    if !matter {
-        std::thread::spawn(move || sleep_real_chip(ble));
-    }
+    std::thread::Builder::new()
+        .name("ble-stand-in".into())
+        .spawn(move || run(ble, sensor, master, inotify, value, wake))?;
+    std::thread::spawn(move || sleep_real_chip(ble));
     logf!("BLE stand-in: nlclient's BLE goes to {}", ble.uart);
     Ok(())
 }

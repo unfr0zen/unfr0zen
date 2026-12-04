@@ -76,6 +76,16 @@ fn reconcile(path: &Path, mut stock: Roster, ours: &str) -> io::Result<Roster> {
     Ok(roster)
 }
 
+/// Whether a paired physical sensor is enabled, for nlclient to hear.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn any(config: &Config) -> bool {
+    let ours = stand_in(config);
+    load(Path::new(&config.sensors))
+        .ok()
+        .flatten()
+        .is_some_and(|roster| roster.sensors.iter().any(|sensor| sensor.enabled && sensor.id != ours))
+}
+
 pub fn prepare(config: &Config, capacity: usize, thermostat_room: Option<&str>) -> io::Result<()> {
     let path = Path::new(&config.sensors);
     let settings = Path::new(&config.settings);
@@ -473,6 +483,25 @@ mod tests {
             assert_eq!(saved.sensors.len(), 1);
             assert!(!saved.sensors[0].enabled);
             assert_eq!(saved.sensors[0].key, "AAAAAAAAAAAAAAAAAAAAAA==");
+        }
+    }
+
+    #[test]
+    fn only_an_enabled_physical_sensor_needs_the_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::flags::parse(&[]).ok().unwrap();
+        config.serial = "S".into();
+        config.sensors = dir.path().join("roster").to_str().unwrap().into();
+        config.external_temperature_store = dir.path().join("identity").to_str().unwrap().into();
+        assert!(!any(&config));
+        let entry = |id: &str, enabled: bool| serde_json::json!({"id": id, "key": "AAAAAAAAAAAAAAAAAAAAAA==", "enabled": enabled});
+        for (sensors, wanted) in [
+            (vec![entry(&stand_in(&config), true)], false),
+            (vec![entry("18B4300000000001", false)], false),
+            (vec![entry(&stand_in(&config), true), entry("18B4300000000001", true)], true),
+        ] {
+            fs::write(&config.sensors, serde_json::json!({"sensors": sensors}).to_string()).unwrap();
+            assert_eq!(any(&config), wanted);
         }
     }
 

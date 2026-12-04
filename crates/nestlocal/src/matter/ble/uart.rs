@@ -17,8 +17,8 @@ impl Uart {
         let ble = crate::device::current()
             .da14580()
             .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "this unit has no DA14580"))?;
-        if !crate::sensor::port::owns_chip() && !crate::sensor::port::stock_ble_off()? {
-            return Err(io::Error::new(io::ErrorKind::WouldBlock, "stock BLE owns the radio"));
+        if !crate::sensor::port::owns_chip() {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "nestlocal does not hold the BLE chip"));
         }
         let firmware = gtl::firmware(&std::fs::read(ble.firmware)?)?;
         let lock = OpenOptions::new()

@@ -89,6 +89,7 @@ pub fn init(matter: bool, zigbee: bool, doom: bool, theme: bool) -> std::io::Res
         "display.taken",
         "matter.request",
         "matter-reset.request",
+        "matter-cancel.request",
         "zigbee.request",
         "doom.request",
         "theme.request",
@@ -99,6 +100,7 @@ pub fn init(matter: bool, zigbee: bool, doom: bool, theme: bool) -> std::io::Res
         "schedule.status.partial",
         "matter.code",
         "matter.png",
+        "matter.paired",
     ] {
         let _ = std::fs::remove_file(Path::new(DIR).join(name));
     }
@@ -162,9 +164,10 @@ fn encode_matter_codes(
     capabilities: rs_matter::pairing::DiscoveryCapabilities,
 ) -> Result<(Vec<u8>, String), String> {
     use rs_matter::pairing::qr::{no_optional_data, CommFlowType, Qr, QrPayload};
+    // User intent: the unit advertises only once its settings menu opens pairing.
     let payload = QrPayload::new(
         capabilities,
-        CommFlowType::Standard,
+        CommFlowType::UserIntent,
         comm.clone(),
         crate::update::package::VENDOR,
         product,

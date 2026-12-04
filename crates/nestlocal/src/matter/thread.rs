@@ -6,7 +6,7 @@ use rs_matter::dm::clusters::net_comm::{
     NetCtl, NetCtlError, NetCtlStatus, NetworkCommissioningStatusEnum, NetworkScanInfo, NetworkType,
     ThreadCapabilitiesBitmap, WirelessCreds,
 };
-use rs_matter::dm::clusters::wifi_diag::WirelessDiag;
+use rs_matter::dm::clusters::wifi_diag::{WifiDiag, WirelessDiag};
 use rs_matter::dm::networks::NetChangeNotif;
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::utils::sync::DynBase;
@@ -258,6 +258,7 @@ impl WirelessDiag for Controller {
         Ok(self.status.lock().unwrap().connected)
     }
 }
+impl WifiDiag for Controller {}
 impl NetChangeNotif for Controller {
     async fn wait_changed(&self) {
         async_io::Timer::after(Duration::from_secs(2)).await;

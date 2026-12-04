@@ -52,6 +52,14 @@ static void matter_refresh_test(void) {
     f.page = CUSTOM_MATTER_PAIRING;
     assert(custom_matter_refresh(&f, "Ready to pair.", 0, &started, 3));
     assert(f.page == CUSTOM_MATTER && !f.action_failed);
+    /* Every outcome nestlocal reports ends the pairing page. */
+    const char *outcomes[] = {"Paired. New controller added.", "Pairing failed. Enable pairing to try again.",
+                              "Pairing timed out. Enable pairing to try again.", "Pairing cancelled."};
+    for (int i = 0; i < 4; i++) {
+        f.page = CUSTOM_MATTER_PAIRING;
+        assert(custom_matter_refresh(&f, outcomes[i], 0, &started, 3));
+        assert(f.page == CUSTOM_MATTER && !f.action_failed);
+    }
     f.page = CUSTOM_ZIGBEE_PAIRING;
     assert(!custom_matter_refresh(&f, paired, 0, &started, 3));
     assert(f.page == CUSTOM_ZIGBEE_PAIRING);
@@ -205,16 +213,20 @@ int main(void) {
     last = 99;
     for (int choice = 1; choice < CHOICE_ROWS; choice++)
         assert(custom_choose(&f, choice, request, 0) == CHOOSE_STAY && f.page == CUSTOM_HOME && last == 99);
-    /* Matter: Enable pairing, its confirmation, the pairing; Back goes up a
-     * page, and from Matter's own page out to the menu. */
-    f = (struct custom_flow){.page = CUSTOM_MATTER, .root = CUSTOM_MATTER};
+    /* Matter, paired: Enable pairing, its confirmation, the pairing; Back
+     * goes up a page, and from Matter's own page out to the menu. */
+    f = (struct custom_flow){.page = CUSTOM_MATTER, .root = CUSTOM_MATTER, .matter_paired = 1};
     last = -1;
     assert(custom_choose(&f, 0, request, 0) == 1 && last == -1 && f.page == CUSTOM_MATTER_CONFIRM);
     assert(custom_choose(&f, 1, request, 0) == 1 && last == -1 && f.page == CUSTOM_MATTER);
     custom_choose(&f, 0, request, 0);
     assert(custom_choose(&f, 0, request, 0) == 1 && last == 0 && f.page == CUSTOM_MATTER_PAIRING);
-    /* The pairing's Back leaves: Matter's page would show the pairing again. */
-    assert(custom_choose(&f, 0, request, 0) == 2);
+    /* The pairing's Cancel asks nestlocal and stays until its status ends it. */
+    assert(custom_choose(&f, 0, request, 0) == 1 && last == REQUEST_MATTER_CANCEL);
+    assert(f.page == CUSTOM_MATTER_PAIRING && !f.action_failed);
+    fail = 1;
+    assert(custom_choose(&f, 0, request, 0) == 1 && f.page == CUSTOM_MATTER && f.action_failed);
+    fail = 0;
     f.page = CUSTOM_MATTER;
     custom_choose(&f, 0, request, 0);
     fail = 1;
@@ -223,6 +235,11 @@ int main(void) {
     fail = 0;
     assert(custom_choose(&f, 1, request, 0) == 2 && f.page == CUSTOM_MATTER && !f.action_failed);
     assert(!custom_back(&f));
+    /* Matter, unpaired: nothing to forget, so no confirmation. */
+    f = (struct custom_flow){.page = CUSTOM_MATTER, .root = CUSTOM_MATTER};
+    last = -1;
+    assert(custom_choose(&f, 0, request, 0) == 1 && last == REQUEST_MATTER_PAIRING);
+    assert(f.page == CUSTOM_MATTER_PAIRING && !f.action_failed);
     /* Zigbee alike. */
     f = (struct custom_flow){.page = CUSTOM_ZIGBEE, .root = CUSTOM_ZIGBEE};
     last = -1;

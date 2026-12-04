@@ -48,6 +48,8 @@ const THEMES: &str = "/media/scratch/.unfr0zen/themes";
 /// The crash-loop guard's count (engine::guard), beside the themes: it
 /// outlives a reboot. A theme that has run this long has survived its start.
 const GUARD: &str = "/media/scratch/.unfr0zen/theme.guard";
+/// Whether a frame is being drawn, for the guard's next start in this boot.
+const FRAME: &str = "/var/run/unfr0zen/theme.frame";
 const GUARD_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// While this file is there when the library starts, the CPU painter times
@@ -420,7 +422,7 @@ impl Engine {
     /// Loads the theme `name` and its fonts, counted by the crash-loop guard
     /// until it has run for GUARD_WINDOW (guard::watch) or failed here.
     fn load(&mut self, name: &str) -> Result<Theme, String> {
-        guard::enter(Path::new(GUARD), name)?;
+        guard::enter(Path::new(GUARD), Path::new(FRAME), name)?;
         let loaded = Theme::load(&Path::new(THEMES).join(name)).and_then(|theme| {
             self.painting.use_fonts(&theme.fonts)?;
             Ok(theme)

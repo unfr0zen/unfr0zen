@@ -108,12 +108,9 @@ struct Args {
     /// install Doom (shareware episode), launched from the DOOM settings entry; hold the button 3 s to quit
     #[arg(long, help_heading = "Root filesystem options")]
     doom: bool,
-    /// regulate from temperatures sent over MQTT, Zigbee or Matter, using one sensor named after the thermostat's room; gen 1 and gen 2 need an nlclient whose RCS input setup finds (5.9.1-6, 5.9.4-5); paired Nest sensors work alongside it automatically on Thermostat E and with --ble-relay on gen 3; needs --mqtt, --matter or --zigbee
+    /// regulate from temperatures sent over MQTT, Zigbee or Matter, using one sensor named after the thermostat's room; gen 1 and gen 2 need an nlclient whose RCS input setup finds (5.9.1-6, 5.9.4-5); paired Nest sensors keep working alongside it on gen 3 and Thermostat E; needs --mqtt, --matter or --zigbee
     #[arg(long, help_heading = "Root filesystem options")]
     external_temperature: bool,
-    /// gen 3: keep paired Nest Temperature Sensors working alongside the external thermometer
-    #[arg(long, requires = "external_temperature", help_heading = "Root filesystem options")]
-    ble_relay: bool,
     /// gen 1 and gen 2: show the settings screens in the 3rd generation's dark colours, and the boot logo on black; requires compatible stock palette code
     #[arg(long, help_heading = "Root filesystem options")]
     dark_theme: bool,
@@ -212,7 +209,6 @@ impl Args {
             themes: self.themes,
             doom: self.doom,
             external_temperature: self.external_temperature,
-            ble_relay: self.ble_relay,
             dark_theme: self.dark_theme,
             ssh: self.ssh,
             ssh_public_key: self.ssh_public_key.clone(),

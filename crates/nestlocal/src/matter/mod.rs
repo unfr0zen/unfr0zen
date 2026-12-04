@@ -14,6 +14,7 @@
 //! rs-matter runs on a thread of its own, on its own executor; the store's
 //! watcher wakes it to report changes to subscribed controllers.
 
+mod attempt;
 mod attestation;
 mod ble;
 mod boiler;
@@ -28,6 +29,7 @@ mod thread;
 pub mod timer;
 pub mod wake_patterns;
 mod water_heater;
+mod wifi;
 
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -61,14 +63,14 @@ use rs_matter::dm::clusters::decl::thermostat_user_interface_configuration::Clus
 use rs_matter::dm::clusters::{
     net_comm::{NetCtl, NetCtlStatus, NetworkType, Networks, NetworksAccess},
     thread_diag::ThreadDiag,
+    wifi_diag::WifiDiag,
 };
 use rs_matter::dm::devices::{
     DEV_TYPE_FAN, DEV_TYPE_MODE_SELECT, DEV_TYPE_OTA_REQUESTOR, DEV_TYPE_POWER_SOURCE, DEV_TYPE_ROOT_NODE,
     DEV_TYPE_THERMOSTAT,
 };
 use rs_matter::dm::endpoints;
-use rs_matter::dm::networks::eth::EthNetwork;
-use rs_matter::dm::networks::{wireless::NoopWirelessNetCtl, NetChangeNotif};
+use rs_matter::dm::networks::NetChangeNotif;
 use rs_matter::dm::AttrChangeNotifier;
 use rs_matter::dm::HandlerContext;
 use rs_matter::dm::{Async, DataModel, Dataver, DeviceType, Endpoint, Node};
@@ -77,9 +79,7 @@ use rs_matter::im::{InteractionModel, InteractionModelState};
 use rs_matter::pairing::DiscoveryCapabilities;
 use rs_matter::persist::DirKvBlobStore;
 use rs_matter::respond::DefaultResponder;
-use rs_matter::sc::pase::{
-    CommWindowState, Spake2pVerifierPassword, Spake2pVerifierPasswordRef, MAX_COMM_WINDOW_TIMEOUT_SECS,
-};
+use rs_matter::sc::pase::{CommWindowState, Spake2pVerifierPassword, Spake2pVerifierPasswordRef};
 use rs_matter::transport::exchange::MatterBuffers;
 use rs_matter::transport::MATTER_SOCKET_BIND_ADDR;
 use rs_matter::utils::select::Coalesce;
@@ -364,7 +364,7 @@ fn run(settings: &Settings, nest: Arc<Nest>, changes: &async_channel::Receiver<(
     if settings.thread {
         run_network(settings, nest, changes, thread::ThreadNetworks::new(), thread::Controller::default())
     } else {
-        run_network(settings, nest, changes, EthNetwork::new_default(), NoopWirelessNetCtl::new(NetworkType::Ethernet))
+        run_network(settings, nest, changes, wifi::WifiNetworks::new(), wifi::Controller::default())
     }
 }
 
@@ -459,11 +459,12 @@ fn note_shape<S: rs_matter::persist::KvBlobStoreAccess>(
     matter: &Matter,
     kv: S,
     storage: &Path,
+    network: &str,
     shape: &Shape,
     endpoints: &[u16],
 ) -> bool {
     let path = storage.join(SHAPE_FILE);
-    let now = format!("{shape:?} {endpoints:?}");
+    let now = format!("{network} {shape:?} {endpoints:?}");
     if std::fs::read_to_string(&path).is_ok_and(|before| before == now) {
         return false;
     }
@@ -513,7 +514,7 @@ fn block_on_transport<F: std::future::Future>(future: F, bluez: bool) -> Result<
     }
 }
 
-fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNotif>(
+fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag + NetChangeNotif>(
     settings: &Settings,
     nest: Arc<Nest>,
     changes: &async_channel::Receiver<()>,
@@ -580,7 +581,8 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
     let current_shape = || Shape::of(&nest).retain_boiler(&previous);
     let shape = current_shape();
     let external = nest.bridge.sensor.get().is_some();
-    if note_shape(&matter, &kv, &settings.storage, &shape, &shape.endpoints(settings.thread, external)) {
+    let network = if settings.thread { "thread" } else { "wifi" };
+    if note_shape(&matter, &kv, &settings.storage, network, &shape, &shape.endpoints(settings.thread, external)) {
         logf!("matter: the node's endpoints changed; configuration version bumped");
     }
     let endpoints = endpoints_for(&shape, settings.thread, external);
@@ -682,16 +684,18 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
     });
     let mut updates = pin!(ota::run(&matter, &crypto, &ota, &im, nest.bridge.updates().cloned(), &settings.storage));
 
-    // Initial enrollment is commissionable by default; paired units open on request.
     matter.print_standard_qr_text(DiscoveryCapabilities::IP)?;
     let mut replacement = pairing::Replacement::load(&settings.storage)?;
     let mut commissionable = pin!(async {
         let mut thread_cleared = false;
         let mut ble_ready = false;
-        // An unpaired unit opens for commissioning by itself once a start, for
-        // the window's 15 minutes: an open window keeps it awake. After that
-        // the settings menu opens it, as for a paired unit.
-        let mut first = true;
+        // Only the settings menu opens a window, for attempt::TIMEOUT, paired
+        // or not; an open window keeps the unit awake. The attempt's outcome
+        // stays on the menu's status line until the next one.
+        let mut attempt: Option<attempt::Attempt> = None;
+        let mut outcome: Option<attempt::Outcome> = None;
+        // The settings menu asks before forgetting a controller only when there is one.
+        let mut published_paired = None;
         loop {
             if ble_ready != ble::ready() {
                 ble_ready = ble::ready();
@@ -749,6 +753,7 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
                 let _ = refresh_mdns.try_send(());
             }
             let requested = crate::nlclient::settings_ui::take_request("matter");
+            let cancel = crate::nlclient::settings_ui::take_request("matter-cancel");
             if requested && !reset {
                 SLEEP_BLOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
                 replacement.begin(&matter, &kv)?;
@@ -756,24 +761,57 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + NetChangeNot
             if requested {
                 matter.close_comm_window(&im)?;
             }
-            if (reset || requested || (std::mem::take(&mut first) && !matter.has_fabrics()))
-                && matches!(matter.comm_window_state(), CommWindowState::Closed)
-            {
-                matter.open_basic_comm_window(MAX_COMM_WINDOW_TIMEOUT_SECS, &crypto, &im)?;
+            if (reset || requested) && matches!(matter.comm_window_state(), CommWindowState::Closed) {
+                matter.open_basic_comm_window(attempt::TIMEOUT.as_secs() as u16, &crypto, &im)?;
+                attempt =
+                    Some(attempt::Attempt::new(std::time::Instant::now(), &pairing::committed_fabrics(&matter, &kv)?));
+                outcome = None;
                 logf!(
                     "matter: open for commissioning (passcode {}, discriminator {})",
                     settings.passcode,
                     settings.discriminator
                 );
             }
+            if let Some(current) = attempt.as_mut() {
+                let committed = pairing::committed_fabrics(&matter, &kv)?;
+                let fabrics: Vec<u8> = matter.with_state(|s| s.fabrics.iter().map(|f| f.fab_idx().get()).collect());
+                let pase = matter.with_state(|state| {
+                    state.sessions.iter().any(|session| {
+                        matches!(session.get_session_mode(), rs_matter::transport::session::SessionMode::Pase { .. })
+                    })
+                });
+                let seen = attempt::Seen {
+                    open: !matches!(matter.comm_window_state(), CommWindowState::Closed),
+                    pase,
+                    bluetooth: ble::sleep_blocked(),
+                    busy: matter.is_icd_busy(),
+                    fabrics: &fabrics,
+                    committed: &committed,
+                };
+                if let Some(end) = current.step(std::time::Instant::now(), &seen, cancel) {
+                    matter.close_comm_window(&im)?;
+                    logf!("matter: pairing ended: {}", end.status());
+                    attempt = None;
+                    outcome = Some(end);
+                }
+            }
+            ble::want(attempt.is_some());
             SLEEP_BLOCKED.store(
-                !matches!(matter.comm_window_state(), CommWindowState::Closed),
+                attempt.is_some() || !matches!(matter.comm_window_state(), CommWindowState::Closed),
                 std::sync::atomic::Ordering::SeqCst,
             );
             let paired = pairing::has_committed_fabrics(&matter, &kv)?;
+            if published_paired != Some(paired) {
+                match crate::nlclient::settings_ui::publish("matter.paired", if paired { b"1" } else { b"0" }) {
+                    Ok(()) => published_paired = Some(paired),
+                    Err(e) => logf!("matter UI: {e}"),
+                }
+            }
             crate::nlclient::settings_ui::status(
                 "matter",
-                if matches!(matter.comm_window_state(), CommWindowState::Closed) {
+                if let (None, Some(outcome)) = (&attempt, outcome) {
+                    outcome.status()
+                } else if matches!(matter.comm_window_state(), CommWindowState::Closed) {
                     if paired {
                         "Paired. Enable pairing to replace the controller."
                     } else {
@@ -809,11 +847,11 @@ const DEV_TYPE_ON_OFF_PLUG_IN_UNIT: DeviceType = DeviceType { dtype: 0x010A, dre
 /// The OTA Software Update Provider cluster, which the requestor is a client of.
 const OTA_PROVIDER: u32 = 0x0029;
 
-/// The root endpoint, for a node already on its network; an OTA requestor.
+/// The root endpoint, on the WiFi nlclient joined (wifi.rs); an OTA requestor.
 const ROOT: Endpoint<'static> = Endpoint::new_with_clients(
     endpoints::ROOT_ENDPOINT_ID,
     devices!(DEV_TYPE_ROOT_NODE, DEV_TYPE_OTA_REQUESTOR),
-    clusters!(eth; OtaRequestorHandler::CLUSTER),
+    clusters!(wifi; OtaRequestorHandler::CLUSTER),
     &[OTA_PROVIDER],
 );
 const THREAD_ROOT: Endpoint<'static> = Endpoint::new_with_clients(
@@ -1018,7 +1056,7 @@ impl IdentifyHooks for WakeScreen {
 
 /// The cluster handlers, by cluster; each serves every endpoint it is on.
 #[allow(clippy::too_many_arguments)]
-fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag>(
+fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag>(
     node: Node<'a>,
     mut rand: impl rand::Rng + Copy + 'a,
     nest: Arc<Nest>,
@@ -1065,6 +1103,10 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag>(
             .chain(
                 if thread { |e, _| e == 0 } else { |_, _| false },
                 endpoints::ThreadSysHandlerBuilder::new(controller, controller).netif_diag(&netifs::Netifs).build(rand),
+            )
+            .chain(
+                if thread { |_, _| false } else { |e, _| e == 0 },
+                endpoints::WifiSysHandlerBuilder::new(controller, controller).netif_diag(&netifs::Netifs).build(rand),
             )
             .chain(
                 |e, c| e == ota::ENDPOINT && c == OtaRequestorHandler::CLUSTER.id,
@@ -1645,7 +1687,8 @@ mod tests {
         let counter = diagnostics.attributes.iter().find(|attr| attr.id == 22).unwrap();
         assert!((diagnostics.with_attrs)(counter, diagnostics.revision, diagnostics.feature_map));
         assert!(!THREAD_ROOT.clusters.iter().any(|cluster| cluster.id == 0x37));
-        assert_eq!(ROOT.clusters.iter().find(|cluster| cluster.id == 0x31).unwrap().feature_map & 7, 4);
+        assert_eq!(ROOT.clusters.iter().find(|cluster| cluster.id == 0x31).unwrap().feature_map & 7, 1);
+        assert!(ROOT.clusters.iter().any(|cluster| cluster.id == 0x36), "WiFi diagnostics");
     }
 
     #[test]
@@ -1779,7 +1822,8 @@ mod tests {
         let first = version();
         let note = |thread, external| {
             let shape = Shape::of(&unit);
-            note_shape(&matter, &kv, &dir, &shape, &shape.endpoints(thread, external))
+            let network = if thread { "thread" } else { "wifi" };
+            note_shape(&matter, &kv, &dir, network, &shape, &shape.endpoints(thread, external))
         };
         assert!(note(false, false), "none served before");
         assert!(!note(false, false), "the same again");

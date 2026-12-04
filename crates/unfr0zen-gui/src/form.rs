@@ -325,7 +325,6 @@ impl Form {
             wwn_boiler: self.wwn_boiler && self.offers_wwn_boiler(),
             themes: self.themes,
             doom: self.doom,
-            ble_relay: false,
             external_temperature: self.external_temperature && self.external_temperature_enabled(),
             dark_theme: self.dark_theme && self.offers_dark_theme(),
             ssh: self.ssh,

@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use async_channel::Sender;
 use async_io::Async;
 use embassy_futures::select::{select3, Either3};
-use rs_matter::sc::pase::CommWindowState;
 use rs_matter::transport::network::{
     btp::{AdvData, Btp},
     BtAddr,
@@ -256,7 +255,7 @@ pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial:
     let mut mtu = MIN_MTU;
     let mut advertising = false;
     loop {
-        let open = !matches!(matter.comm_window_state(), CommWindowState::Closed);
+        let open = super::wanted();
         if open {
             closed_since = None;
         } else if connected.is_some() {
