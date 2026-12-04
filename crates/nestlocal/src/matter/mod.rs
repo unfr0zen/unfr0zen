@@ -396,6 +396,7 @@ struct Shape {
     switches: Vec<Switch>,
     themes: bool,
     paired: bool,
+    paired_sensors: Vec<(u16, String)>,
     heat_pump: HeatPump,
 }
 
@@ -443,6 +444,15 @@ impl Shape {
             switches: extras::switches(nest),
             themes: nest.bridge.themes().is_some(),
             paired: nest.bridge.has_sensor_endpoint(),
+            paired_sensors: nest
+                .bridge
+                .paired_menu()
+                .physical_sensors()
+                .into_iter()
+                .take(extras::PAIRED_SENSOR_LIMIT)
+                .enumerate()
+                .map(|(i, (_, name))| (extras::PAIRED_SENSOR_TEMPERATURES + i as u16, name))
+                .collect(),
             heat_pump: HeatPump::of(nest),
         }
     }
@@ -597,6 +607,7 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag + N
             nest.clone(),
             shape.equipment,
             shape.switches.clone(),
+            shape.paired_sensors.clone(),
             &controller,
             &ota,
             settings.thread,
@@ -891,7 +902,7 @@ const THERMOSTAT_ENDPOINT: Endpoint<'static> = thermostat_endpoint!(Equipment::B
 
 /// The node's endpoints, ascending.
 fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'static>> {
-    let Shape { has_fan, equipment, hot_water, switches, themes, paired, heat_pump, boiler } = shape;
+    let Shape { has_fan, equipment, hot_water, switches, themes, paired, paired_sensors, heat_pump, boiler } = shape;
     use extras::{BACKPLATE, BATTERY, EXTERNAL_TEMPERATURE, FAN, FAN_SCHEDULE, FAN_TIMER, TEMPERATURE_SOURCE};
     let mut endpoints = vec![
         if thread { THREAD_ROOT } else { ROOT },
@@ -1034,6 +1045,19 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
             endpoints.push(Endpoint::new(id, devices!(DEV_TYPE_TEMPERATURE_SENSOR), clusters));
         }
     }
+    for &(id, _) in paired_sensors {
+        endpoints.push(Endpoint::new(
+            id,
+            devices!(DEV_TYPE_TEMPERATURE_SENSOR),
+            clusters!(
+                desc::DescHandler::CLUSTER,
+                identify::CLUSTER,
+                Backplate::CLUSTER,
+                extras::SensorBattery::CLUSTER,
+                Labels::CLUSTER
+            ),
+        ));
+    }
     endpoints.sort_by_key(|e| e.id);
     endpoints
 }
@@ -1062,39 +1086,42 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag>(
     nest: Arc<Nest>,
     equipment: Equipment,
     switches: Vec<Switch>,
+    paired_sensors: Vec<(u16, String)>,
     controller: &'a C,
     ota: &'a ota::Ota,
     thread: bool,
 ) -> impl DataModel + 'a {
     use extras::{BACKPLATE, BATTERY, EXTERNAL_TEMPERATURE, FAN, FAN_SCHEDULE, FAN_TIMER, TEMPERATURE_SOURCE};
-    let mut names = vec![
-        (BACKPLATE, "Backplate temperature"),
-        (BATTERY, "Battery"),
-        (FAN, "Fan"),
-        (FAN_TIMER, "Fan timer duration"),
-        (EXTERNAL_TEMPERATURE, "External temperature"),
-        (TEMPERATURE_SOURCE, "Temperature source"),
-        (extras::PAIRED_SENSOR, "Temperature sensor"),
-        (FAN_SCHEDULE, "Fan schedule run time"),
-        (FAN_SCHEDULE + 1, "Fan schedule start"),
-        (FAN_SCHEDULE + 2, "Fan schedule end"),
-        (water_heater::WATER_HEATER, "Hot water"),
-        (extras::HOT_WATER_BOOST, "Hot water boost"),
-        (extras::HOLD_DURATION, "Hold duration"),
-        (extras::SCREEN_TIMEOUT, "Screen timeout"),
-        (extras::SCREEN_BRIGHTNESS, "Screen brightness"),
-        (extras::THEME, "Home screen theme"),
-        (extras::HEAT_PUMP_BALANCE, "Heat Pump Balance"),
-        (extras::AUX_LOCKOUT, "Aux heat lockout"),
-        (extras::COMPRESSOR_LOCKOUT, "Compressor lockout"),
-        (extras::LOCK_LOW, "Temperature lock low"),
-        (extras::LIVE_SUPPLY_LIMIT, "Maximum supply temperature"),
-        (extras::DHW_TARGET, "DHW Target Temperature"),
-        (extras::RADIANT_DURATION, "True Radiant Max Duration"),
-        (extras::LOCK_HIGH, "Temperature lock high"),
+    use std::borrow::Cow;
+    let mut names: Vec<(u16, Cow<'static, str>)> = vec![
+        (BACKPLATE, Cow::Borrowed("Backplate temperature")),
+        (BATTERY, Cow::Borrowed("Battery")),
+        (FAN, Cow::Borrowed("Fan")),
+        (FAN_TIMER, Cow::Borrowed("Fan timer duration")),
+        (EXTERNAL_TEMPERATURE, Cow::Borrowed("External temperature")),
+        (TEMPERATURE_SOURCE, Cow::Borrowed("Temperature source")),
+        (extras::PAIRED_SENSOR, Cow::Borrowed("Temperature sensor")),
+        (FAN_SCHEDULE, Cow::Borrowed("Fan schedule run time")),
+        (FAN_SCHEDULE + 1, Cow::Borrowed("Fan schedule start")),
+        (FAN_SCHEDULE + 2, Cow::Borrowed("Fan schedule end")),
+        (water_heater::WATER_HEATER, Cow::Borrowed("Hot water")),
+        (extras::HOT_WATER_BOOST, Cow::Borrowed("Hot water boost")),
+        (extras::HOLD_DURATION, Cow::Borrowed("Hold duration")),
+        (extras::SCREEN_TIMEOUT, Cow::Borrowed("Screen timeout")),
+        (extras::SCREEN_BRIGHTNESS, Cow::Borrowed("Screen brightness")),
+        (extras::THEME, Cow::Borrowed("Home screen theme")),
+        (extras::HEAT_PUMP_BALANCE, Cow::Borrowed("Heat Pump Balance")),
+        (extras::AUX_LOCKOUT, Cow::Borrowed("Aux heat lockout")),
+        (extras::COMPRESSOR_LOCKOUT, Cow::Borrowed("Compressor lockout")),
+        (extras::LOCK_LOW, Cow::Borrowed("Temperature lock low")),
+        (extras::LIVE_SUPPLY_LIMIT, Cow::Borrowed("Maximum supply temperature")),
+        (extras::DHW_TARGET, Cow::Borrowed("DHW Target Temperature")),
+        (extras::RADIANT_DURATION, Cow::Borrowed("True Radiant Max Duration")),
+        (extras::LOCK_HIGH, Cow::Borrowed("Temperature lock high")),
     ];
-    names.extend(extras::BOILER_TEMPERATURES.iter().map(|&(id, _, name)| (id, name)));
-    names.extend(switches.iter().map(|s| (s.endpoint, s.name)));
+    names.extend(extras::BOILER_TEMPERATURES.iter().map(|&(id, _, name)| (id, Cow::Borrowed(name))));
+    names.extend(switches.iter().map(|s| (s.endpoint, Cow::Borrowed(s.name))));
+    names.extend(paired_sensors.into_iter().map(|(id, name)| (id, Cow::Owned(name))));
     (
         node,
         endpoints::EthSysHandlerBuilder::new()
@@ -1162,7 +1189,9 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag>(
             )
             .chain(
                 |e, c| {
-                    (e == BACKPLATE || extras::BOILER_TEMPERATURES.iter().any(|x| x.0 == e))
+                    (e == BACKPLATE
+                        || extras::BOILER_TEMPERATURES.iter().any(|x| x.0 == e)
+                        || extras::is_paired_sensor_endpoint(e))
                         && c == Backplate::CLUSTER.id
                 },
                 Async(temperature_measurement::HandlerAdaptor(Backplate {
@@ -1177,6 +1206,13 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag>(
             .chain(
                 |e, c| e == BATTERY && c == Battery::CLUSTER.id,
                 Async(power_source::HandlerAdaptor(Battery {
+                    dataver: Dataver::new_rand(&mut rand),
+                    nest: nest.clone(),
+                })),
+            )
+            .chain(
+                |e, c| extras::is_paired_sensor_endpoint(e) && c == extras::SensorBattery::CLUSTER.id,
+                Async(power_source::HandlerAdaptor(extras::SensorBattery {
                     dataver: Dataver::new_rand(&mut rand),
                     nest: nest.clone(),
                 })),

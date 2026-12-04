@@ -144,6 +144,8 @@ pub struct Slot {
     id: String,
     // None reserves the mode number while the sensor is unavailable.
     label: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    room: String,
 }
 
 #[derive(Serialize)]
@@ -152,18 +154,33 @@ pub struct Choice {
     pub label: String,
     #[serde(skip)]
     pub mode: u8,
+    #[serde(skip)]
+    pub room: String,
 }
 
 impl Choice {
+    /// Whether this choice is a physical paired Nest Temperature Sensor (KR1).
+    pub fn is_physical(&self) -> bool {
+        (1..u8::MAX).contains(&self.mode)
+    }
+
+    /// The sensor's custom label, falling back to its stock Nest room name.
+    pub fn base_name(&self) -> Option<&str> {
+        if !self.label.is_empty() {
+            return Some(&self.label);
+        }
+        nest_sensors::room_name(&self.room)
+    }
+
     /// Matter mode labels fit 64 bytes. The serial distinguishes even identical room names.
     pub fn display(&self) -> String {
         if self.id == "backplate" {
             return self.label.clone();
         }
-        if self.label.is_empty() {
+        let Some(base) = self.base_name() else {
             return self.id.clone();
-        }
-        let label = &self.label[..self.label.floor_char_boundary(45)];
+        };
+        let label = &base[..base.floor_char_boundary(45)];
         format!("{label} [{}]", self.id)
     }
 }
@@ -174,6 +191,29 @@ pub struct Menu {
 }
 
 impl Menu {
+    /// Physical paired Nest Temperature Sensors in slot order, with disambiguated display names.
+    pub fn physical_sensors(&self) -> Vec<(&Choice, String)> {
+        let physical: Vec<_> = self.choices.iter().filter(|c| c.is_physical()).collect();
+        let mut counts = BTreeMap::new();
+        for choice in &physical {
+            if let Some(base) = choice.base_name() {
+                *counts.entry(base.to_ascii_lowercase()).or_insert(0usize) += 1;
+            }
+        }
+        physical
+            .into_iter()
+            .map(|choice| {
+                let name = match choice.base_name() {
+                    Some(base) if counts.get(&base.to_ascii_lowercase()).copied().unwrap_or(0) > 1 => {
+                        format!("{base} [{}]", choice.id)
+                    }
+                    Some(base) => base.to_owned(),
+                    None => choice.id.clone(),
+                };
+                (choice, name)
+            })
+            .collect()
+    }
     fn from_settings(o: &crate::cloud::store::Object, external: Option<&str>) -> Self {
         let associated = listed(o.value.get("associated_rcs_sensors"));
         let mut choices: Vec<_> = o
@@ -186,16 +226,31 @@ impl Menu {
                 if Some(bucket.as_str()) == external || !associated.iter().any(|s| s == &bucket) {
                     return None;
                 }
-                Some(Choice { id: slot.id.clone(), label: label.clone(), mode: u8::try_from(i + 1).ok()? })
+                let resolved = if !label.is_empty() {
+                    label.clone()
+                } else {
+                    nest_sensors::room_name(&slot.room).unwrap_or("").to_owned()
+                };
+                Some(Choice {
+                    id: slot.id.clone(),
+                    label: resolved,
+                    mode: u8::try_from(i + 1).ok()?,
+                    room: slot.room.clone(),
+                })
             })
             .collect();
         if let Some(id) =
             external.filter(|bucket| associated.iter().any(|s| s == bucket)).and_then(|s| s.strip_prefix("kryptonite."))
         {
             // The physical sensors keep their assigned modes 1 through 254.
-            choices.push(Choice { id: id.into(), label: "External thermometer".into(), mode: u8::MAX });
+            choices.push(Choice {
+                id: id.into(),
+                label: "External thermometer".into(),
+                mode: u8::MAX,
+                room: String::new(),
+            });
         }
-        choices.push(Choice { id: "backplate".into(), label: "Backplate".into(), mode: 0 });
+        choices.push(Choice { id: "backplate".into(), label: "Backplate".into(), mode: 0, room: String::new() });
         let active = o
             .value
             .get("active_rcs_sensors")
@@ -251,11 +306,16 @@ impl crate::thermostat::bridge::Bridge {
 
 fn update_slots(slots: &mut Vec<Slot>, visible: &[&Paired]) {
     for slot in slots.iter_mut() {
-        slot.label = visible.iter().find(|s| s.id == slot.id).map(|s| s.label.clone());
+        if let Some(sensor) = visible.iter().find(|s| s.id == slot.id) {
+            slot.label = Some(sensor.label.clone());
+            slot.room = sensor.room.clone();
+        } else {
+            slot.label = None;
+        }
     }
     for s in visible {
         if !slots.iter().any(|slot| slot.id == s.id) {
-            let slot = Slot { id: s.id.clone(), label: Some(s.label.clone()) };
+            let slot = Slot { id: s.id.clone(), label: Some(s.label.clone()), room: s.room.clone() };
             if slots.len() < 254 {
                 slots.push(slot);
             } else if let Some(free) = slots.iter_mut().find(|s| s.label.is_none()) {

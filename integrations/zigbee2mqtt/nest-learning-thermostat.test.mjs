@@ -7,8 +7,17 @@ import { runInNewContext } from "node:vm";
 const source = readFileSync(new URL("./nest-learning-thermostat.mjs", import.meta.url), "utf8")
   .replace(/^import .*;\n/gm, "")
   .replace("export default [definition, gen2];", "[definition, gen2];");
+const exposeStub = (property) => {
+  const obj = { property };
+  return new Proxy(obj, {
+    get: (target, prop) => (prop in target ? target[prop] : () => exposeStub(property)),
+  });
+};
 const [definition] = runInNewContext(source, {
-  exposes: { presets: {}, access: {} },
+  exposes: {
+    presets: new Proxy({}, { get: () => (property) => exposeStub(property) }),
+    access: {},
+  },
   fz: {},
   tz: {},
   logger: { debug() {} },
@@ -354,4 +363,41 @@ test("paired sensor reports combine split lists and track selection by serial", 
   assert.equal(entity.writes[0][0], 0xfc03);
   assert.equal(entity.writes[0][1][0].value, b);
   assert.equal(entity.writes[0][1][0].type, 0x42);
+
+  // Per-sensor temperature, battery and signal telemetry.
+  const telemDevice = { endpoints: [], getEndpoint: (id) => (id === 56 ? entity : undefined) };
+  const telemMeta = { device: telemDevice, deviceExposesChanged: () => {} };
+  const living = "18B4300000000001";
+  const bedroom = "18B4300000000002";
+  const state = converter.convert(
+    null,
+    {
+      device: telemDevice,
+      data: {
+        0: "backplate",
+        1: `Living Room [${living}]`,
+        2: `Bedroom [${bedroom}]`,
+        3: "Backplate",
+        17: 2125,
+        33: 95,
+        49: -51,
+        18: -32768,
+        34: 255,
+        50: -32768,
+      },
+    },
+    null,
+    null,
+    telemMeta,
+  );
+  assert.equal(state[`paired_sensor_${living.toLowerCase()}_temperature`], 21.25);
+  assert.equal(state[`paired_sensor_${living.toLowerCase()}_battery`], 95);
+  assert.equal(state[`paired_sensor_${living.toLowerCase()}_rssi`], -51);
+  assert.equal(state[`paired_sensor_${bedroom.toLowerCase()}_temperature`], null);
+  assert.equal(state[`paired_sensor_${bedroom.toLowerCase()}_battery`], null);
+  assert.equal(state[`paired_sensor_${bedroom.toLowerCase()}_rssi`], null);
+  const exposed = definition.exposes(telemDevice, {});
+  assert.ok(exposed.some((ex) => ex.property === `paired_sensor_${living.toLowerCase()}_temperature`));
+  assert.ok(exposed.some((ex) => ex.property === `paired_sensor_${living.toLowerCase()}_battery`));
+  assert.ok(exposed.some((ex) => ex.property === `paired_sensor_${living.toLowerCase()}_rssi`));
 });

@@ -623,6 +623,43 @@ impl Bridge {
                 },
             );
         }
+        for (choice, name) in menu.physical_sensors() {
+            let base = format!("paired_sensor_{}", choice.id.to_ascii_lowercase());
+            let field = |metric: &str| {
+                format!(
+                    "{{{{ ((value_json.paired_sensor_readings or {{}}).get('{}') or {{}}).get('{metric}') }}}}",
+                    choice.id
+                )
+            };
+            sensor(
+                &mut add,
+                &format!("{base}_temperature"),
+                &format!("{name} temperature"),
+                "°C",
+                "temperature",
+                fields! {"value_template" => field("temperature")},
+            );
+            sensor(
+                &mut add,
+                &format!("{base}_battery"),
+                &format!("{name} battery"),
+                "%",
+                "battery",
+                fields! {"value_template" => field("battery"), "entity_category" => "diagnostic"},
+            );
+            sensor(
+                &mut add,
+                &format!("{base}_rssi"),
+                &format!("{name} signal"),
+                "dBm",
+                "signal_strength",
+                fields! {
+                    "value_template" => field("rssi"),
+                    "entity_category" => "diagnostic",
+                    "icon" => "mdi:bluetooth",
+                },
+            );
+        }
         if let Some(themes) = self.themes() {
             // Its options follow the themes folder: a theme added or removed
             // announces it again.
