@@ -1,6 +1,6 @@
 //! The Heat Link wiring check. A Heat Link model (gen 2, gen 3 and
 //! Thermostat E) whose radio nestlocal holds for Zigbee or Thread never
-//! reaches its Heat Link, and nlclient's wiring check then stops it on a
+//! reaches a wireless Heat Link, and nlclient's wiring check then stops it on a
 //! Heat Link error (H71 "no heat" and its neighbours, the firmware's
 //! errorheatlinkconnection* and errorheatlink* wiring errors). One function
 //! raises them all: it first calls the error collector it is given (its

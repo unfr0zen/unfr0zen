@@ -1,5 +1,5 @@
 //! A Works With Nest boiler. Firmware 6.4-8 on a gen3 Display-3.x or
-//! Display-5.x expects a Heat Link, which only connects through the radio
+//! Display-5.x expects a Heat Link; a wireless one connects through the radio
 //! nestlocal holds with Zigbee or Thread. nlclient skips that check for a
 //! Works With Nest boiler, which it reads at start from using_wwn_boiler in
 //! its settings file: unfr0zen's rcS sets it before nlclient starts on a

@@ -24,7 +24,7 @@ const NTP_LINES: [(&str, &str); 2] = [("etc/ntp.conf", "server "), ("etc/connman
 const BACKPLATE_SIM: [&str; 3] =
     ["backplatesimulationrun", "backplatesimulationhvactype", "backplatesimulatetempandhum"];
 /// A Heat Link model (Display-3.x, Display-5.x) whose radio nestlocal holds
-/// has no Heat Link any more: nlclient would block on its loss. Asked for,
+/// has no wireless Heat Link any more: nlclient would block on its loss. Asked for,
 /// rcS sets using_wwn_boiler in nlclient's settings before it starts, so it
 /// runs as heating a Works With Nest boiler through W1 instead: on, every
 /// boot; off, once, if the marker says an earlier run set it. nlclient keeps
@@ -658,7 +658,7 @@ pub struct PreparedScreen {
 
 /// Whether the setup makes nlclient skip its Heat Link wiring errors
 /// (nlclient::heat_link): a Heat Link model whose radio nestlocal holds for
-/// Zigbee or Thread never reaches its Heat Link, and they (H71 on) would stop it.
+/// Zigbee or Thread never reaches a wireless Heat Link, and they (H71 on) would stop it.
 pub fn silences_heat_link(target: Device, settings: &crate::bundle::Settings) -> bool {
     matches!(target, Device::J49 | Device::Diamond3 | Device::Onyx) && (settings.zigbee || settings.thread)
 }

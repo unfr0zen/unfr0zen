@@ -93,13 +93,13 @@ struct Args {
     /// Matter pairing code to enter on the phone, 11 digits (implies --matter; default: 0347-100-5534)
     #[arg(long, value_name = "CODE", help_heading = "Root filesystem options")]
     matter_code: Option<String>,
-    /// serve Matter over Thread too, through the unit's radio (needs --matter; replaces Heat Link, excludes --zigbee)
+    /// serve Matter over Thread too, through the unit's radio (needs --matter; replaces the wireless Heat Link, excludes --zigbee)
     #[arg(long, help_heading = "Root filesystem options")]
     matter_thread: bool,
-    /// join a Zigbee network through the unit's radio, as a thermostat (replaces Heat Link); pair by permitting joins on the coordinator
+    /// join a Zigbee network through the unit's radio, as a thermostat (replaces the wireless Heat Link); pair by permitting joins on the coordinator
     #[arg(long, help_heading = "Root filesystem options")]
     zigbee: bool,
-    /// run a Heat Link model (Display-3.x, Display-5.x) as heating a Works With Nest boiler through W1; without it firmware 6.4-8 can stop on H71 with no Heat Link (needs --zigbee or --matter-thread)
+    /// run a Heat Link model (Display-3.x, Display-5.x) as heating a Works With Nest boiler through W1; without it firmware 6.4-8 can stop on H71 with no wireless Heat Link (needs --zigbee or --matter-thread)
     #[arg(long, help_heading = "Root filesystem options")]
     wwn_boiler: bool,
     /// Customizable home screen themes: a few built in, picked from the THEMES settings entry and drawn in place of the dial; needs a firmware the themes support

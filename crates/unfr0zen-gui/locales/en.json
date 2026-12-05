@@ -157,10 +157,12 @@
   "form.password_hide": "Hide the password",
   "form.password_show": "Show the password",
   "form.radio": "Onboard radio",
-  "form.radio.about": "Thread and Zigbee each need the radio that Nest uses for Heat Link.",
-  "form.radio.heat_link": "Heat Link keeps its radio.",
+  "form.radio.about": "Thread and Zigbee each need the radio that Nest uses for the wireless Heat Link.",
+  "form.radio.heat_link": "A wireless Heat Link keeps its radio.",
   "form.radio.nest": "Nest default",
+  "form.radio.nest_heat_link": "Heat Link",
   "form.radio.nest_hint": "Keep Nest radio firmware",
+  "form.radio.nest_opentherm": "OpenTherm",
   "form.radio.off": "Matter and Zigbee off",
   "form.radio.result": "With these choices",
   "form.radio.wifi": "Matter over Wi-Fi",
@@ -171,7 +173,7 @@
   "form.start_disabled": "Finish the current operation, close any file picker, and disconnect any open console before starting a run",
   "form.start_hint": "Set up the connected thermostat with the selected options",
   "form.wwn_boiler": "Heat without the Heat Link",
-  "form.wwn_boiler_hint": "Zigbee and Thread take the radio from the Heat Link. With this on, the thermostat heats through W1 where its software allows, and your integrations can control heating. If nothing is wired to W1, switch the boiler from the target temperature, for example with a relay in Home Assistant.",
+  "form.wwn_boiler_hint": "Zigbee and Thread take the radio from a wireless Heat Link. With this on, the thermostat heats through W1 where its software allows, and your integrations can control heating. If nothing is wired to W1, switch the boiler from the target temperature, for example with a relay in Home Assistant.",
   "form.zigbee": "Zigbee",
   "quit.anyway": "Quit anyway",
   "quit.description": "unfr0zen is still writing to the thermostat. Quitting now can leave it unable to start. Keep it plugged in until the run finishes.",
@@ -362,5 +364,5 @@
   "setup.ssh_login": "Log in afterwards from a terminal with:",
   "setup.ssh_address": "<thermostat's IP address>",
   "setup.ssh_needs_secret": "Choose a key, or allow password login, to continue.",
-  "setup.radio_warning": "A Nest Heat Link can no longer connect to this thermostat."
+  "setup.radio_warning": "A wireless Nest Heat Link can no longer connect to this thermostat."
 }

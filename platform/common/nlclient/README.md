@@ -155,7 +155,7 @@ also sets.
 
 A Heat Link model (a gen 2 on a Heat Link base, gen 3 Display-3.x and
 Display-5.x, Thermostat E) whose radio nestlocal holds for Zigbee or Thread
-never reaches its Heat Link, and nlclient's wiring check then stops it on a
+never reaches a wireless Heat Link, and nlclient's wiring check then stops it on a
 Heat Link error (H71 and its neighbours). One function raises them all: it
 calls the error collector it is given (virtual slot 8), then raises each
 error by its index in nlclient's wiring error names, from

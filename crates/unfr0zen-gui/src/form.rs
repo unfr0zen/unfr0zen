@@ -287,7 +287,7 @@ impl Form {
         matches!(self.unit(), Some(Device::Diamond | Device::J49))
     }
 
-    /// Whether nestlocal takes the radio from a Heat Link.
+    /// Whether nestlocal takes the radio from a wireless Heat Link.
     fn holds_radio(&self) -> bool {
         self.radio == Radio::Zigbee || (self.matter.on && self.radio == Radio::Thread)
     }
@@ -431,7 +431,7 @@ impl Form {
     fn matter_and_radio_ui(&mut self, ui: &mut egui::Ui) {
         let held = self.holds_radio();
         self.radio_ui(ui);
-        // Taking the radio leaves a Heat Link model no other way to heat.
+        // Taking the radio leaves a model on a wireless Heat Link no other way to heat.
         if !held && self.holds_radio() {
             self.wwn_boiler = true;
         }
@@ -461,8 +461,11 @@ impl Form {
 
         ui.label(egui::RichText::new(crate::tr!("form.radio")).font(crate::medium(15.0)));
         crate::muted_line(ui, crate::tr!("form.radio.about"));
+        let green = |text| (text, crate::setup::OK_LIGHT, crate::setup::OK_FILL);
+        let nest_badges =
+            [green(crate::tr!("form.radio.nest_heat_link")), green(crate::tr!("form.radio.nest_opentherm"))];
         let choices = [
-            (Radio::Nest, crate::tr!("form.radio.nest"), crate::tr!("form.radio.nest_hint")),
+            (Radio::Nest, crate::tr!("form.radio.nest"), crate::tr!("form.radio.nest_hint"), &nest_badges[..]),
             (
                 Radio::Thread,
                 crate::tr!("form.matter.thread"),
@@ -471,12 +474,19 @@ impl Form {
                 } else {
                     crate::tr!("form.matter.thread_disabled_hint")
                 },
+                &[],
             ),
-            (Radio::Zigbee, crate::tr!("form.zigbee"), crate::tr!("setup.zigbee_about")),
+            (Radio::Zigbee, crate::tr!("form.zigbee"), crate::tr!("setup.zigbee_about"), &[]),
         ];
-        let mut choice = |ui: &mut egui::Ui, (mode, title, about)| {
+        // Side by side, each card takes the tallest one's height from the last frame.
+        let height_id = ui.id().with("radio_card_height");
+        let tallest = ui.data(|d| d.get_temp::<f32>(height_id)).unwrap_or(0.0);
+        let mut measured = 0.0f32;
+        let mut choice = |ui: &mut egui::Ui, (mode, title, about, badges), min_height| {
             ui.add_enabled_ui(mode != Radio::Thread || self.matter.on, |ui| {
-                if crate::setup::choice_card(ui, self.radio == mode, title, about, None).clicked() {
+                let card = crate::setup::choice_card(ui, self.radio == mode, title, about, badges, min_height);
+                measured = measured.max(card.inner);
+                if card.response.clicked() {
                     self.radio = mode;
                 }
             });
@@ -484,13 +494,17 @@ impl Form {
         if ui.available_width() >= 540.0 {
             ui.columns(choices.len(), |columns| {
                 for (column, option) in columns.iter_mut().zip(choices) {
-                    choice(column, option);
+                    choice(column, option, tallest);
                 }
             });
         } else {
             for option in choices {
-                choice(ui, option);
+                choice(ui, option, 0.0);
             }
+        }
+        if measured != tallest {
+            ui.data_mut(|d| d.insert_temp(height_id, measured));
+            ui.ctx().request_repaint();
         }
         ui.add_space(8.0);
         crate::card(ui, |ui| {

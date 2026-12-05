@@ -1,7 +1,7 @@
 # Matter over Thread on EM3581 and EM357
 
 Experimental radio and Linux transport for the Nest gen3 and gen2. In the GUI, enable
-Matter and select **Thread support (replaces Heat Link)**, or pass
+Matter and select **Thread support (replaces the wireless Heat Link)**, or pass
 `--matter-thread` with `--matter` to the command-line tool, to install the radio
 firmware, SPI bridge and OpenThread daemon. Thread and Zigbee disable each other's
 checkbox. Both are off by default and require exclusive use of the onboard radio.
@@ -108,7 +108,7 @@ c++ -std=c++11 -Wall -Wextra -Werror -I .work/openthread/include \
 .work/test-thread-diag
 ```
 
-Thread occupies the same radio as Zigbee and Heat Link. Neither `wpantund` nor
+Thread occupies the same radio as Zigbee and the wireless Heat Link. Neither `wpantund` nor
 nestlocal's Zigbee worker may access it while the bridge runs. Wi-Fi can remain
 available for SSH without carrying the Thread interface's packets.
 

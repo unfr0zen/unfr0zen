@@ -65,8 +65,8 @@ const ACCENT_TINT: egui::Color32 = egui::Color32::from_rgb(0x1c, 0x26, 0x30);
 /// A switch that is off, and an outlined button's edge.
 pub(crate) const OFF: egui::Color32 = egui::Color32::from_rgb(0x35, 0x3b, 0x47);
 /// A done step's mark.
-const OK_FILL: egui::Color32 = egui::Color32::from_rgb(0x16, 0x2a, 0x1d);
-const OK_LIGHT: egui::Color32 = egui::Color32::from_rgb(0x9e, 0xe0, 0xa3);
+pub(crate) const OK_FILL: egui::Color32 = egui::Color32::from_rgb(0x16, 0x2a, 0x1d);
+pub(crate) const OK_LIGHT: egui::Color32 = egui::Color32::from_rgb(0x9e, 0xe0, 0xa3);
 
 /// What the Set up page shows now.
 #[derive(Debug, PartialEq, Eq)]
@@ -372,15 +372,20 @@ impl App {
                     self.form.backup_first,
                     tr!("setup.backup_yes"),
                     tr!("setup.backup_yes_about"),
-                    Some(tr!("setup.recommended")),
+                    &[(tr!("setup.recommended"), ON_ACCENT, ACCENT)],
+                    0.0,
                 )
+                .response
                 .clicked()
                 {
                     self.form.backup_first = true;
                 }
                 ui.add_space(10.0);
                 let skip_about = format!("{} {latest}", tr!("setup.backup_no_about"));
-                if choice_card(ui, !self.form.backup_first, tr!("setup.backup_no"), &skip_about, None).clicked() {
+                if choice_card(ui, !self.form.backup_first, tr!("setup.backup_no"), &skip_about, &[], 0.0)
+                    .response
+                    .clicked()
+                {
                     self.form.backup_first = false;
                 }
             });
@@ -894,14 +899,16 @@ fn card_with(
 }
 
 /// A choice card with a radio mark,
-/// outlined in the accent when chosen.
+/// outlined in the accent when chosen, its content at least `min_height`
+/// tall; the inner value is the height its content takes by itself.
 pub(crate) fn choice_card(
     ui: &mut egui::Ui,
     chosen: bool,
     title: &str,
     about: &str,
-    badge: Option<&str>,
-) -> egui::Response {
+    badges: &[(&str, egui::Color32, egui::Color32)],
+    min_height: f32,
+) -> egui::InnerResponse<f32> {
     let fill = if chosen { ACCENT_TINT } else { CARD };
     let stroke = egui::Stroke::new(2.0, if chosen { ACCENT } else { egui::Color32::TRANSPARENT });
     let inner = egui::Frame::new()
@@ -911,7 +918,8 @@ pub(crate) fn choice_card(
         .inner_margin(egui::Margin::symmetric(16, 14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_top(|ui| {
+            ui.set_min_height(min_height);
+            let row = ui.horizontal_top(|ui| {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
                 let c = rect.center();
                 ui.painter().circle_stroke(c, 8.0, egui::Stroke::new(1.5, if chosen { ACCENT } else { MUTED }));
@@ -922,22 +930,27 @@ pub(crate) fn choice_card(
                 ui.vertical(|ui| {
                     ui.label(egui::RichText::new(title).font(medium(14.5)));
                     ui.add(egui::Label::new(egui::RichText::new(about).color(MUTED).size(13.0)).wrap());
-                    if let Some(badge) = badge {
+                    if !badges.is_empty() {
                         ui.add_space(4.0);
-                        egui::Frame::new()
-                            .fill(ACCENT)
-                            .corner_radius(10)
-                            .inner_margin(egui::Margin::symmetric(9, 2))
-                            .show(ui, |ui| {
-                                ui.label(egui::RichText::new(badge).font(medium(11.5)).color(ON_ACCENT));
-                            });
+                        ui.horizontal_wrapped(|ui| {
+                            for &(badge, fg, bg) in badges {
+                                egui::Frame::new()
+                                    .fill(bg)
+                                    .corner_radius(10)
+                                    .inner_margin(egui::Margin::symmetric(9, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(egui::RichText::new(badge).font(medium(11.5)).color(fg));
+                                    });
+                            }
+                        });
                     }
                 });
             });
+            row.response.rect.height()
         });
     let response = ui.interact(inner.response.rect, ui.id().with(title), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), chosen, title));
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    egui::InnerResponse::new(inner.inner, response.on_hover_cursor(egui::CursorIcon::PointingHand))
 }
 
 /// What a rounded button does, which its colours say.
