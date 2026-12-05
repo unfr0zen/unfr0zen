@@ -5,6 +5,7 @@
 //! each named by a fixed label (ha_entitylabel, which Home Assistant names
 //! the test vendor's entities by).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use rs_matter::dm::clusters::decl::globals::{LabelStructArrayBuilder, LabelStructBuilder};
@@ -45,6 +46,9 @@ pub const FAN_TIMER: u16 = 5;
 pub const EXTERNAL_TEMPERATURE: u16 = 6;
 pub const TEMPERATURE_SOURCE: u16 = 7;
 pub const PAIRED_SENSOR: u16 = 9;
+/// Up to six physical paired Nest Temperature Sensors (temperature and battery).
+pub const PAIRED_SENSOR_TEMPERATURES: u16 = 80;
+pub const PAIRED_SENSOR_LIMIT: usize = 6;
 /// The first switch's endpoint; the others follow.
 pub const SWITCHES: u16 = 10;
 /// The hot water switches' endpoints, past the others: a Heat Link can
@@ -168,7 +172,7 @@ macro_rules! dataver {
 /// The names of the endpoints that are not the thermostat.
 pub struct Labels {
     pub dataver: Dataver,
-    pub names: Vec<(u16, &'static str)>,
+    pub names: Vec<(u16, Cow<'static, str>)>,
 }
 
 impl fixed_label::ClusterHandler for Labels {
@@ -182,7 +186,7 @@ impl fixed_label::ClusterHandler for Labels {
         builder: ArrayAttributeRead<LabelStructArrayBuilder<P>, LabelStructBuilder<P>>,
     ) -> Result<P, Error> {
         let endpoint = ctx.attr().endpoint_id;
-        let name = self.names.iter().find(|(e, _)| *e == endpoint).map(|(_, n)| *n);
+        let name = self.names.iter().find(|(e, _)| *e == endpoint).map(|(_, n)| n.as_ref());
         match (builder, name) {
             (ArrayAttributeRead::ReadAll(array), Some(name)) => {
                 array.push()?.label("ha_entitylabel")?.value(name)?.end()?.end()
@@ -267,7 +271,21 @@ impl ui_config::ClusterHandler for Display {
     }
 }
 
-/// The backplate's own temperature sensor.
+pub fn is_paired_sensor_endpoint(endpoint: u16) -> bool {
+    (PAIRED_SENSOR_TEMPERATURES..PAIRED_SENSOR_TEMPERATURES + PAIRED_SENSOR_LIMIT as u16).contains(&endpoint)
+}
+
+fn paired_sensor_sample(nest: &Nest, endpoint: u16) -> Option<crate::sensor::readings::Sample> {
+    let index = usize::from(endpoint.checked_sub(PAIRED_SENSOR_TEMPERATURES)?);
+    if index >= PAIRED_SENSOR_LIMIT {
+        return None;
+    }
+    let menu = nest.bridge.paired_menu();
+    let (choice, _) = menu.physical_sensors().into_iter().nth(index)?;
+    nest.bridge.readings.reading(&format!("kryptonite.{}", choice.id), chrono::Utc::now().timestamp())
+}
+
+/// The backplate's own temperature sensor, and each boiler or paired KR1 temperature endpoint.
 pub struct Backplate {
     pub dataver: Dataver,
     pub nest: Arc<Nest>,
@@ -292,15 +310,101 @@ impl temperature_measurement::ClusterHandler for Backplate {
                 .filter(|v| (-27315.0..=32767.0).contains(v));
             return Ok(Nullable::new(value.map(|v| v as i16)));
         }
+        if is_paired_sensor_endpoint(ctx.attr().endpoint_id) {
+            let value = paired_sensor_sample(&self.nest, ctx.attr().endpoint_id)
+                .map(|s| (s.temperature * 100.0).round())
+                .filter(|v| (-27315.0..=32767.0).contains(v))
+                .map(|v| v as i16);
+            return Ok(Nullable::new(value));
+        }
         Ok(Nullable::new(self.nest.view().device_centi("backplate_temperature")))
     }
 
     fn min_measured_value(&self, ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
-        Ok(Nullable::new((ctx.attr().endpoint_id == BACKPLATE).then_some(-1000)))
+        let min = if ctx.attr().endpoint_id == BACKPLATE {
+            Some(-1000)
+        } else if is_paired_sensor_endpoint(ctx.attr().endpoint_id) {
+            Some(-3000)
+        } else {
+            None
+        };
+        Ok(Nullable::new(min))
     }
 
     fn max_measured_value(&self, ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
-        Ok(Nullable::new((ctx.attr().endpoint_id == BACKPLATE).then_some(6000)))
+        let max = if ctx.attr().endpoint_id == BACKPLATE || is_paired_sensor_endpoint(ctx.attr().endpoint_id) {
+            Some(6000)
+        } else {
+            None
+        };
+        Ok(Nullable::new(max))
+    }
+}
+
+/// A paired Nest Temperature Sensor's replaceable CR2 battery.
+pub struct SensorBattery {
+    pub dataver: Dataver,
+    pub nest: Arc<Nest>,
+}
+
+impl power_source::ClusterHandler for SensorBattery {
+    const CLUSTER: Cluster<'static> =
+        power_source::FULL_CLUSTER.with_features(power_source::Feature::BATTERY.bits()).with_attrs(with!(
+            required;
+            power_source::AttributeId::BatPercentRemaining
+                | power_source::AttributeId::BatChargeLevel
+                | power_source::AttributeId::BatReplacementNeeded
+                | power_source::AttributeId::BatReplaceability
+        ));
+
+    dataver!();
+
+    fn status(&self, _ctx: impl ReadContext) -> Result<power_source::PowerSourceStatusEnum, Error> {
+        Ok(power_source::PowerSourceStatusEnum::Active)
+    }
+
+    fn order(&self, _ctx: impl ReadContext) -> Result<u8, Error> {
+        Ok(0)
+    }
+
+    fn description<P: TLVBuilderParent>(&self, _ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
+        builder.set("Battery")
+    }
+
+    fn endpoint_list<P: TLVBuilderParent>(
+        &self,
+        ctx: impl ReadContext,
+        builder: ArrayAttributeRead<ToTLVArrayBuilder<P, u16>, ToTLVBuilder<P, u16>>,
+    ) -> Result<P, Error> {
+        let endpoint = ctx.attr().endpoint_id;
+        match builder {
+            ArrayAttributeRead::ReadAll(array) => array.push(&endpoint)?.end(),
+            ArrayAttributeRead::ReadOne(0, item) => item.set(&endpoint),
+            ArrayAttributeRead::ReadOne(..) => Err(ErrorCode::ConstraintError.into()),
+            ArrayAttributeRead::ReadNone(array) => array.end(),
+        }
+    }
+
+    /// Percent, in halves.
+    fn bat_percent_remaining(&self, ctx: impl ReadContext) -> Result<Nullable<u8>, Error> {
+        let pct = paired_sensor_sample(&self.nest, ctx.attr().endpoint_id).and_then(|s| s.battery);
+        Ok(Nullable::new(pct.map(|p| p * 2)))
+    }
+
+    fn bat_charge_level(&self, ctx: impl ReadContext) -> Result<power_source::BatChargeLevelEnum, Error> {
+        Ok(match paired_sensor_sample(&self.nest, ctx.attr().endpoint_id).and_then(|s| s.battery) {
+            Some(p) if p < 10 => power_source::BatChargeLevelEnum::Critical,
+            Some(p) if p < 20 => power_source::BatChargeLevelEnum::Warning,
+            _ => power_source::BatChargeLevelEnum::OK,
+        })
+    }
+
+    fn bat_replacement_needed(&self, ctx: impl ReadContext) -> Result<bool, Error> {
+        Ok(paired_sensor_sample(&self.nest, ctx.attr().endpoint_id).and_then(|s| s.battery).is_some_and(|p| p < 15))
+    }
+
+    fn bat_replaceability(&self, _ctx: impl ReadContext) -> Result<power_source::BatReplaceabilityEnum, Error> {
+        Ok(power_source::BatReplaceabilityEnum::UserReplaceable)
     }
 }
 
@@ -2265,7 +2369,10 @@ mod tests {
     fn labels_name_each_endpoint_beside_the_thermostat() {
         let labels = Labels {
             dataver: Dataver::new(0),
-            names: vec![(BACKPLATE, "Backplate temperature"), (SWITCHES, "Auto-Schedule")],
+            names: vec![
+                (BACKPLATE, Cow::Borrowed("Backplate temperature")),
+                (SWITCHES, Cow::Borrowed("Auto-Schedule")),
+            ],
         };
         let read = |endpoint: u16| {
             let mut buf = [0u8; 128];
@@ -2284,5 +2391,46 @@ mod tests {
         assert_eq!(read(SWITCHES), [("ha_entitylabel".to_string(), "Auto-Schedule".to_string())]);
         assert_eq!(read(BACKPLATE)[0].1, "Backplate temperature");
         assert!(read(SWITCHES + 1).is_empty());
+    }
+
+    #[test]
+    fn paired_sensor_endpoints_report_temperature_and_battery_independently() {
+        use crate::nlclient::eventlog::Reader;
+        use crate::sensor::paired::offer;
+        use power_source::ClusterHandler as Power;
+        use temperature_measurement::ClusterHandler as Temp;
+        let unit = nest(fields! {}, fields! {});
+        let a = ("18B4300000000001", "Office");
+        let b = ("18B4300000000002", "Bedroom");
+        offer(&unit.bridge, &[a, b]);
+        let shape = super::super::Shape::of(&unit);
+        let endpoints = shape.endpoints(false, false);
+        assert!(endpoints.contains(&PAIRED_SENSOR_TEMPERATURES));
+        assert!(endpoints.contains(&(PAIRED_SENSOR_TEMPERATURES + 1)));
+        assert!(!endpoints.contains(&(PAIRED_SENSOR_TEMPERATURES + 2)));
+
+        let temp = Backplate { dataver: Dataver::new(0), nest: unit.clone() };
+        let battery = SensorBattery { dataver: Dataver::new(0), nest: unit.clone() };
+        assert!(temp.measured_value(ctx(PAIRED_SENSOR_TEMPERATURES)).unwrap().is_none());
+        assert!(battery.bat_percent_remaining(ctx(PAIRED_SENSOR_TEMPERATURES)).unwrap().is_none());
+        assert_eq!(temp.min_measured_value(ctx(PAIRED_SENSOR_TEMPERATURES)).unwrap().into_option(), Some(-3000));
+        assert_eq!(temp.max_measured_value(ctx(PAIRED_SENSOR_TEMPERATURES)).unwrap().into_option(), Some(6000));
+
+        let now = chrono::Utc::now();
+        let ts = now.format("%Y-%m-%dT%H:%M:%S");
+        unit.bridge.readings.line(&format!("{ts} KR1Data \"kryptonite.{}\" 20.5 20.5 20.5 20.5 20.5 85 1 -55", a.0));
+        unit.bridge
+            .readings
+            .line(&format!("{ts} KR1Data \"kryptonite.{}\" 18.25 18.25 18.25 18.25 18.25 12 2 -62", b.0));
+        assert_eq!(temp.measured_value(ctx(PAIRED_SENSOR_TEMPERATURES)).unwrap().into_option(), Some(2050));
+        assert_eq!(battery.bat_percent_remaining(ctx(PAIRED_SENSOR_TEMPERATURES)).unwrap().into_option(), Some(170));
+        assert!(!battery.bat_replacement_needed(ctx(PAIRED_SENSOR_TEMPERATURES)).unwrap());
+        assert_eq!(temp.measured_value(ctx(PAIRED_SENSOR_TEMPERATURES + 1)).unwrap().into_option(), Some(1825));
+        assert_eq!(battery.bat_percent_remaining(ctx(PAIRED_SENSOR_TEMPERATURES + 1)).unwrap().into_option(), Some(24));
+        assert!(battery.bat_replacement_needed(ctx(PAIRED_SENSOR_TEMPERATURES + 1)).unwrap());
+
+        unit.bridge.readings.tick(now.timestamp() + 693);
+        assert!(temp.measured_value(ctx(PAIRED_SENSOR_TEMPERATURES)).unwrap().is_none());
+        assert!(battery.bat_percent_remaining(ctx(PAIRED_SENSOR_TEMPERATURES)).unwrap().is_none());
     }
 }

@@ -748,3 +748,102 @@ fn external_and_official_sensors_follow_live_file_changes() {
     assert_eq!(selected(), "backplate");
     assert!(b.apply("mqtt", "paired_sensor", official).is_err());
 }
+
+#[test]
+fn paired_sensors_expose_independent_telemetry_entities_and_readings() {
+    use crate::nlclient::eventlog::Reader;
+    use crate::thermostat::bridge::tests::{eventually, external_sensor};
+    let b = test_bridge();
+    let dir = tempfile::tempdir().unwrap();
+    let _external = external_sensor(&b, dir.path());
+    let mut config = crate::flags::parse(&[]).ok().unwrap();
+    config.serial.clone_from(&b.serial);
+    config.sensors = dir.path().join("sensors.json").to_str().unwrap().into();
+    config.external_temperature_store = dir.path().join("identity").to_str().unwrap().into();
+    config.settings = dir.path().join("settings").to_str().unwrap().into();
+    let living = "18B4300000000001";
+    let bedroom_a = "18B4300000000002";
+    let bedroom_b = "18B4300000000003";
+    let unnamed = "18B4300000000004";
+    std::fs::write(
+        &config.sensors,
+        json!({"sensors":[
+            {"id": living, "room": "00000000-0000-0000-0000-00010000000c", "label": "", "key": "AAAAAAAAAAAAAAAAAAAAAA=="},
+            {"id": bedroom_a, "room": "", "label": "Bedroom", "key": "AAAAAAAAAAAAAAAAAAAAAA=="},
+            {"id": bedroom_b, "room": "", "label": "Bedroom", "key": "AAAAAAAAAAAAAAAAAAAAAA=="},
+            {"id": unnamed, "room": "", "label": "", "key": "AAAAAAAAAAAAAAAAAAAAAA=="}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    crate::sensor::paired::start(&config, &b.store, 5);
+    eventually(|| b.paired_menu().choices.iter().filter(|c| c.is_physical()).count() == 4);
+
+    b.announce(&fields! {}, &fields! {});
+    let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
+    let selector: Value =
+        serde_json::from_str(&configs["homeassistant/select/nestlocal_s/paired_sensor/config"]).unwrap();
+    assert_eq!(selector["options"][0], format!("Living Room [{living}]"));
+    let entity = |id: &str, metric: &str| -> Value {
+        let key = format!("homeassistant/sensor/nestlocal_s/paired_sensor_{}_{metric}/config", id.to_ascii_lowercase());
+        serde_json::from_str(&configs[&key]).unwrap()
+    };
+    assert_eq!(entity(living, "temperature")["name"], "Living Room temperature");
+    assert_eq!(entity(living, "battery")["name"], "Living Room battery");
+    assert_eq!(entity(living, "rssi")["name"], "Living Room signal");
+    assert_eq!(entity(bedroom_a, "temperature")["name"], format!("Bedroom [{bedroom_a}] temperature"));
+    assert_eq!(entity(bedroom_b, "temperature")["name"], format!("Bedroom [{bedroom_b}] temperature"));
+    assert_eq!(entity(unnamed, "temperature")["name"], format!("{unnamed} temperature"));
+    for id in [living, bedroom_a, bedroom_b, unnamed] {
+        let temp = entity(id, "temperature");
+        assert_eq!((&temp["device_class"], &temp["unit_of_measurement"]), (&json!("temperature"), &json!("°C")));
+        assert_eq!(temp["state_class"], "measurement");
+        assert!(temp.get("entity_category").is_none());
+        let battery = entity(id, "battery");
+        assert_eq!((&battery["device_class"], &battery["unit_of_measurement"]), (&json!("battery"), &json!("%")));
+        assert_eq!(battery["entity_category"], "diagnostic");
+        let rssi = entity(id, "rssi");
+        assert_eq!((&rssi["device_class"], &rssi["unit_of_measurement"]), (&json!("signal_strength"), &json!("dBm")));
+        assert_eq!(rssi["entity_category"], "diagnostic");
+    }
+    // Only the 4 physical KR1 sensors get paired_sensor_* entities (3 each), not backplate or external.
+    assert_eq!(configs.keys().filter(|k| k.contains("/sensor/nestlocal_s/paired_sensor_")).count(), 12);
+
+    // Readings update independently while the thermostat remains on backplate.
+    let now = chrono::Utc::now();
+    let ts = now.format("%Y-%m-%dT%H:%M:%S");
+    b.readings.line(&format!("{ts} KR1Data \"kryptonite.{living}\" 21.250 21.200 21.200 21.200 21.200 95 1 -51"));
+    b.readings.line(&format!("{ts} KR1Data \"kryptonite.{bedroom_a}\" 19.800 19.800 19.800 19.800 19.800 100 2 -59"));
+    let state = b.shown(&fields! {}, &fields! {});
+    assert_eq!(state["paired_sensor"], "backplate");
+    assert_eq!(state["paired_sensors"][0], json!({"id": living, "label": "Living Room"}));
+    assert_eq!(
+        state["paired_sensor_readings"],
+        json!({
+            living: {"temperature": 21.25, "battery": 95, "rssi": -51},
+            bedroom_a: {"temperature": 19.8, "battery": 100, "rssi": -59},
+            bedroom_b: {"temperature": null, "battery": null, "rssi": null},
+            unnamed: {"temperature": null, "battery": null, "rssi": null},
+        })
+    );
+
+    // Expiring readings revert to null.
+    b.readings.tick(now.timestamp() + 693);
+    assert_eq!(
+        b.shown(&fields! {}, &fields! {})["paired_sensor_readings"],
+        json!({
+            living: {"temperature": null, "battery": null, "rssi": null},
+            bedroom_a: {"temperature": null, "battery": null, "rssi": null},
+            bedroom_b: {"temperature": null, "battery": null, "rssi": null},
+            unnamed: {"temperature": null, "battery": null, "rssi": null},
+        })
+    );
+
+    // Removing all physical sensors removes their entities and state map.
+    std::fs::write(&config.sensors, r#"{"sensors":[]}"#).unwrap();
+    eventually(|| b.paired_menu().choices.iter().filter(|c| c.is_physical()).count() == 0);
+    b.announce(&fields! {}, &fields! {});
+    let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
+    assert_eq!(configs.keys().filter(|k| k.contains("/sensor/nestlocal_s/paired_sensor_")).count(), 0);
+    assert!(!b.shown(&fields! {}, &fields! {}).contains_key("paired_sensor_readings"));
+}

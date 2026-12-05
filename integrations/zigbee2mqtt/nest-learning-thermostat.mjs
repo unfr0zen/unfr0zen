@@ -320,8 +320,34 @@ const HOT_WATER_NAME = String(HOT_WATER); // the cluster's name in Zigbee2MQTT's
 const LOCK = 0xfc02;
 const PAIRED_SENSOR_ENDPOINT = 56;
 const PAIRED_SENSORS = 0xfc03;
+const PAIRED_TEMP_BASE = 0x0011;
+const PAIRED_BATTERY_BASE = 0x0021;
+const PAIRED_RSSI_BASE = 0x0031;
 const temperatureSources = ["backplate", "external", "sensor"];
 const sensorMenus = new WeakMap();
+
+function physicalSensor(slot) {
+  if (!slot || slot === "Backplate" || slot.startsWith("External thermometer [")) return null;
+  const match = slot.match(/^(?:(.*?)\s+\[)?(18B430[0-9A-F]{10})\]?$/i);
+  if (!match) return null;
+  return { id: match[2].toUpperCase(), label: (match[1] ?? "").trim() };
+}
+
+function physicalSensors(slots) {
+  const list = [];
+  for (let slot = 1; slot <= 6; slot++) {
+    const info = physicalSensor(slots[slot]);
+    if (info) list.push({ slot, ...info });
+  }
+  const counts = new Map();
+  for (const s of list) {
+    if (s.label) counts.set(s.label.toLowerCase(), (counts.get(s.label.toLowerCase()) ?? 0) + 1);
+  }
+  return list.map((s) => ({
+    ...s,
+    name: !s.label ? s.id : counts.get(s.label.toLowerCase()) > 1 ? `${s.label} [${s.id}]` : s.label,
+  }));
+}
 
 async function readSensorMenu(endpoint) {
   // A single labelled option can fill most of a Zigbee frame.
@@ -331,6 +357,13 @@ async function readSensorMenu(endpoint) {
   await endpoint
     .read(PAIRED_SENSORS, [8], { manufacturerCode: NEST_LABS })
     .catch((error) => logger.debug(`Temperature source read: ${error}`, "zhc:nest"));
+  for (const base of [PAIRED_TEMP_BASE, PAIRED_BATTERY_BASE, PAIRED_RSSI_BASE]) {
+    await endpoint
+      .read(PAIRED_SENSORS, [base, base + 1, base + 2, base + 3, base + 4, base + 5], {
+        manufacturerCode: NEST_LABS,
+      })
+      .catch((error) => logger.debug(`Paired sensor telemetry read: ${error}`, "zhc:nest"));
+  }
 }
 const heatingWeeks = new WeakMap();
 const scheduleReads = new WeakMap();
@@ -450,19 +483,40 @@ const nest = {
     cluster: String(PAIRED_SENSORS),
     type: ["attributeReport", "readResponse"],
     convert: (model, msg, publish, options, meta) => {
-      const menu = sensorMenus.get(msg.device) ?? { slots: Array(8).fill(""), selected: "" };
+      const menu = sensorMenus.get(msg.device) ?? {
+        slots: Array(8).fill(""),
+        selected: "",
+        readings: { temperature: Array(7), battery: Array(7), rssi: Array(7) },
+      };
       sensorMenus.set(msg.device, menu);
       let changed = false;
+      const telemetrySlots = new Set();
       for (const [key, value] of Object.entries(msg.data)) {
-        const slot = Number(key);
-        if (typeof value !== "string") continue;
-        if (slot === 8 && temperatureSources.includes(value)) {
-          if (menu.source === undefined) changed = true;
-          menu.source = value;
-        } else if (slot === 0) menu.selected = value;
-        else if (slot >= 1 && slot <= 7 && menu.slots[slot] !== value) {
-          menu.slots[slot] = value;
-          changed = true;
+        const attr = Number(key);
+        if (typeof value === "string") {
+          if (attr === 8 && temperatureSources.includes(value)) {
+            if (menu.source === undefined) changed = true;
+            menu.source = value;
+          } else if (attr === 0) menu.selected = value;
+          else if (attr >= 1 && attr <= 7 && menu.slots[attr] !== value) {
+            menu.slots[attr] = value;
+            changed = true;
+            if (attr <= 6) telemetrySlots.add(attr);
+          }
+        } else if (typeof value === "number") {
+          if (attr >= PAIRED_TEMP_BASE && attr < PAIRED_TEMP_BASE + 6) {
+            const slot = attr - PAIRED_TEMP_BASE + 1;
+            menu.readings.temperature[slot] = value === -32768 ? null : Math.round(value) / 100;
+            telemetrySlots.add(slot);
+          } else if (attr >= PAIRED_BATTERY_BASE && attr < PAIRED_BATTERY_BASE + 6) {
+            const slot = attr - PAIRED_BATTERY_BASE + 1;
+            menu.readings.battery[slot] = value === 255 ? null : value;
+            telemetrySlots.add(slot);
+          } else if (attr >= PAIRED_RSSI_BASE && attr < PAIRED_RSSI_BASE + 6) {
+            const slot = attr - PAIRED_RSSI_BASE + 1;
+            menu.readings.rssi[slot] = value === -32768 ? null : value;
+            telemetrySlots.add(slot);
+          }
         }
       }
       if (changed) meta.deviceExposesChanged();
@@ -473,7 +527,22 @@ const nest = {
             s === menu.selected ||
             s.endsWith(`[${menu.selected}]`)),
       );
-      return { paired_sensor: selected ?? null, ...(menu.source && { temperature_source: menu.source }) };
+      const out = { paired_sensor: selected ?? null, ...(menu.source && { temperature_source: menu.source }) };
+      for (const slot of telemetrySlots) {
+        const info = physicalSensor(menu.slots[slot]);
+        if (!info) continue;
+        const base = `paired_sensor_${info.id.toLowerCase()}`;
+        if (menu.readings.temperature[slot] !== undefined) {
+          out[`${base}_temperature`] = menu.readings.temperature[slot];
+        }
+        if (menu.readings.battery[slot] !== undefined) {
+          out[`${base}_battery`] = menu.readings.battery[slot];
+        }
+        if (menu.readings.rssi[slot] !== undefined) {
+          out[`${base}_rssi`] = menu.readings.rssi[slot];
+        }
+      }
+      return out;
     },
   },
   // Eco, as the climate's preset.
@@ -1329,9 +1398,26 @@ const definition = {
           .withDescription("Eco cools to this"),
       );
     }
-    const sensors = sensorMenus.get(device)?.slots.filter(Boolean) ?? [];
+    const slotStrings = sensorMenus.get(device)?.slots ?? [];
+    const sensors = slotStrings.filter(Boolean);
     if (sensors.length >= 2) {
       result.push(e.enum("paired_sensor", ea.ALL, sensors).withLabel("Temperature sensor"));
+    }
+    for (const sensor of physicalSensors(slotStrings)) {
+      const base = `paired_sensor_${sensor.id.toLowerCase()}`;
+      result.push(
+        e.numeric(`${base}_temperature`, ea.STATE).withUnit("°C").withLabel(`${sensor.name} temperature`),
+        e
+          .numeric(`${base}_battery`, ea.STATE)
+          .withUnit("%")
+          .withCategory("diagnostic")
+          .withLabel(`${sensor.name} battery`),
+        e
+          .numeric(`${base}_rssi`, ea.STATE)
+          .withUnit("dBm")
+          .withCategory("diagnostic")
+          .withLabel(`${sensor.name} signal`),
+      );
     }
     const reportsSource = sensorMenus.get(device)?.source !== undefined;
     if (reportsSource || has(device, TEMPERATURE_SOURCE)) {

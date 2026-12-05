@@ -121,7 +121,38 @@ pub const HOT_WATER: u16 = 0xFC01;
 pub const LOCK: u16 = 0xFC02;
 const PAIRED_SENSOR_ENDPOINT: u8 = 56;
 const PAIRED_SENSOR: u16 = 0xFC03;
-const SENSOR_ATTRIBUTES: &[u16] = &[0, 1, 2, 3, 4, 5, 6, 7, 8];
+const PAIRED_TEMP_BASE: u16 = 0x0011;
+const PAIRED_BATTERY_BASE: u16 = 0x0021;
+const PAIRED_RSSI_BASE: u16 = 0x0031;
+const SENSOR_ATTRIBUTES: &[u16] = &[
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    PAIRED_TEMP_BASE,
+    PAIRED_TEMP_BASE + 1,
+    PAIRED_TEMP_BASE + 2,
+    PAIRED_TEMP_BASE + 3,
+    PAIRED_TEMP_BASE + 4,
+    PAIRED_TEMP_BASE + 5,
+    PAIRED_BATTERY_BASE,
+    PAIRED_BATTERY_BASE + 1,
+    PAIRED_BATTERY_BASE + 2,
+    PAIRED_BATTERY_BASE + 3,
+    PAIRED_BATTERY_BASE + 4,
+    PAIRED_BATTERY_BASE + 5,
+    PAIRED_RSSI_BASE,
+    PAIRED_RSSI_BASE + 1,
+    PAIRED_RSSI_BASE + 2,
+    PAIRED_RSSI_BASE + 3,
+    PAIRED_RSSI_BASE + 4,
+    PAIRED_RSSI_BASE + 5,
+];
 const LOCK_PIN: u16 = 0x0000;
 const HOT_WATER_ATTRIBUTES: &[u16] = &[0x0000, 0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0006];
 const OUTDOOR_TEMPERATURE: u16 = 0x0000;
@@ -1153,6 +1184,14 @@ fn time(weather: &BTreeMap<u16, Value>, attribute: u16) -> Option<DateTime<Fixed
     }
 }
 
+impl Nest {
+    fn paired_slot_sample(&self, index: usize) -> Option<crate::sensor::readings::Sample> {
+        let menu = self.bridge.paired_menu();
+        let choice = menu.choices.get(index).filter(|c| c.is_physical())?;
+        self.bridge.readings.reading(&format!("kryptonite.{}", choice.id), chrono::Utc::now().timestamp())
+    }
+}
+
 impl Clusters for Nest {
     fn attributes(&self, endpoint: u8, cluster: u16) -> Option<&'static [u16]> {
         if !self.has(endpoint, cluster) {
@@ -1274,6 +1313,18 @@ impl Clusters for Nest {
                 let menu = self.bridge.paired_menu();
                 Some(Value::Str(menu.choices.get(usize::from(a - 1)).map(|c| c.display()).unwrap_or_default()))
             }
+            (PAIRED_SENSOR, a @ 0x0011..=0x0016) => {
+                let temp = self.paired_slot_sample(usize::from(a - PAIRED_TEMP_BASE)).map(|s| centi(s.temperature));
+                Some(Value::I16(temp.unwrap_or(NONE)))
+            }
+            (PAIRED_SENSOR, a @ 0x0021..=0x0026) => {
+                let pct = self.paired_slot_sample(usize::from(a - PAIRED_BATTERY_BASE)).and_then(|s| s.battery);
+                Some(Value::U8(pct.unwrap_or(NO_HUMIDITY)))
+            }
+            (PAIRED_SENSOR, a @ 0x0031..=0x0036) => {
+                let rssi = self.paired_slot_sample(usize::from(a - PAIRED_RSSI_BASE)).and_then(|s| s.rssi);
+                Some(Value::I16(rssi.unwrap_or(NONE)))
+            }
             (WEATHER, a) => self.weather(a),
             (HOT_WATER, day @ 0x0000..=0x0006) => {
                 let hw = self.bridge.hot_water_schedule().map(|o| o.value).unwrap_or_default();
@@ -1379,9 +1430,26 @@ mod tests {
         assert_eq!(read(0), Value::Str(b.0.into()));
         assert_eq!(read(8), Value::Str("backplate".into()), "still waiting for its first reading");
         use crate::nlclient::eventlog::Reader;
-        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S");
-        n.bridge.readings.line(&format!("{now} KR1Data \"kryptonite.{}\" 22.5", b.0));
+        let now = chrono::Utc::now();
+        let ts = now.format("%Y-%m-%dT%H:%M:%S");
+        assert_eq!(read(PAIRED_TEMP_BASE), Value::I16(NONE));
+        assert_eq!(read(PAIRED_BATTERY_BASE), Value::U8(NO_HUMIDITY));
+        assert_eq!(read(PAIRED_RSSI_BASE), Value::I16(NONE));
+        n.bridge.readings.line(&format!("{ts} KR1Data \"kryptonite.{}\" 20.1 20.1 20.1 20.1 20.0 95 1 -59", a.0));
+        n.bridge.readings.line(&format!("{ts} KR1Data \"kryptonite.{}\" 22.5 22.5 22.5 22.5 22.5 100 2 -51", b.0));
         assert_eq!(read(8), Value::Str("sensor".into()));
+        // Both sensors report telemetry regardless of which sensor is selected.
+        assert_eq!(read(PAIRED_TEMP_BASE), Value::I16(2010));
+        assert_eq!(read(PAIRED_BATTERY_BASE), Value::U8(95));
+        assert_eq!(read(PAIRED_RSSI_BASE), Value::I16(-59));
+        assert_eq!(read(PAIRED_TEMP_BASE + 1), Value::I16(2250));
+        assert_eq!(read(PAIRED_BATTERY_BASE + 1), Value::U8(100));
+        assert_eq!(read(PAIRED_RSSI_BASE + 1), Value::I16(-51));
+        assert_eq!(read(PAIRED_TEMP_BASE + 2), Value::I16(NONE), "backplate slot carries no KR1 telemetry");
+        n.bridge.readings.tick(now.timestamp() + 693);
+        assert_eq!(read(PAIRED_TEMP_BASE), Value::I16(NONE));
+        assert_eq!(read(PAIRED_BATTERY_BASE), Value::U8(NO_HUMIDITY));
+        assert_eq!(read(PAIRED_RSSI_BASE), Value::I16(NONE));
         assert_eq!(
             n.write(PAIRED_SENSOR_ENDPOINT, PAIRED_SENSOR, 0, Value::Str("18B4300000000010".into())),
             status::INVALID_VALUE
