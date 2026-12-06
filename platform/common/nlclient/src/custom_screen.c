@@ -9,7 +9,7 @@
  * The payload has no writable data: all state lives in the layer object
  * (struct custom_state, after the stock layer's PRIMARY_SIZE bytes), and
  * what must outlive it in files under /var/run. */
-#include "custom_flow.h"
+#include "custom_locale.h"
 typedef unsigned int u32;
 typedef unsigned char u8;
 
@@ -388,12 +388,13 @@ struct theme_catalog {
 };
 struct custom_state {
     struct custom_flow flow;
+    enum custom_locale locale;
     int active;
     int at_top;
     void *refresh_request;
     char status[96];
     char code[32];
-    char detail[192];
+    char detail[256];
     /* The saved schedule's state: 1 on, 0 off, -1 none or unknown. */
     int schedule_on;
     enum custom_page image_page;
@@ -534,6 +535,24 @@ static void read_text(const char *path, char *out, unsigned int size, const char
     while (n && (out[n - 1] == '\n' || out[n - 1] == '\r'))
         n--;
     out[n] = 0;
+}
+/* Stock saves the selected display language in current_locale. */
+static enum custom_locale read_locale(void) {
+    void *file = native_fopen("/media/user-config/settings.config", "r");
+    if (!file)
+        return CUSTOM_EN;
+    struct custom_locale_scan scan = {0};
+    char bytes[256];
+    unsigned int n;
+    enum custom_locale locale = CUSTOM_EN;
+    while ((n = native_fread(bytes, 1, sizeof(bytes), file))) {
+        if (custom_locale_feed(&scan, bytes, n)) {
+            locale = custom_locale_code(scan.code);
+            break;
+        }
+    }
+    native_fclose(file);
+    return locale;
 }
 /* The decimal number at text[*at], up to `count`, moving *at past it. */
 static u32 parse_number(const char *text, int *at, int count) {
@@ -703,24 +722,13 @@ static int read_pid(const char *path) {
     u32 unused;
     return (int)read_numbers(path, &unused);
 }
-/* Writes `value` in decimal at `text`: its length. */
-static unsigned int put_number(char *text, u32 value) {
-    unsigned int length = 0;
-    for (u32 rest = value; rest; rest /= 10)
-        length++;
-    if (!length)
-        length = 1;
-    for (unsigned int i = length; i > 0; value /= 10)
-        text[--i] = '0' + value % 10;
-    return length;
-}
 /* Writes `first`, and with `both` a space and `second`, as the file. */
 static void write_numbers(const char *path, u32 first, u32 second, int both) {
     char text[24];
-    unsigned int length = put_number(text, first);
+    unsigned int length = custom_put_number(text, first);
     if (both) {
         text[length++] = ' ';
-        length += put_number(text + length, second);
+        length += custom_put_number(text + length, second);
     }
     void *file = native_fopen(path, "w");
     if (!file)
@@ -907,7 +915,7 @@ static void apply_brightness(void *globals) {
         bytes_copy(state, "auto", 4);
     } else {
         float level = FLOAT(manager, BRIGHTNESS_HIGH_OFFSET - (BRIGHTNESS_HIGH_MODE - mode) * 4);
-        length = put_number(state, (u32)(level + 0.5f));
+        length = custom_put_number(state, (u32)(level + 0.5f));
     }
     state[length] = 0;
     read_text(BRIGHTNESS_STATE, shown, sizeof(shown), "");
@@ -1063,7 +1071,7 @@ static int request_action(int which, void *context) {
         while (*text)
             command[length++] = *text++;
         if (which == REQUEST_HOLD_DURATION) {
-            length += put_number(command + length, s->flow.hold_minutes);
+            length += custom_put_number(command + length, s->flow.hold_minutes);
         } else {
             text = which == REQUEST_SCHEDULE_ON || which == REQUEST_HOLD_ON ? "ON" : "OFF";
             while (*text)
@@ -1101,11 +1109,12 @@ static int request_action(int which, void *context) {
 /* The Matter pairing page's body: the code, a blank line, the status. */
 static void matter_detail(struct custom_state *s) {
     unsigned int n = 0;
-    const char *code = s->activity_started ? s->code : "";
+    const char *code = s->activity_started ? custom_tr(s->locale, s->code) : "";
     const char *status =
         s->flow.page == CUSTOM_MATTER_PAIRING && !s->activity_started ? "Opening pairing..." : s->status;
     if (starts_with(status, "Pairing open. "))
         status += sizeof("Pairing open. ") - 1;
+    status = custom_tr(s->locale, status);
     while (*code && n < sizeof(s->detail) - 1)
         s->detail[n++] = *code++;
     if (n < sizeof(s->detail) - 1)
@@ -1206,16 +1215,19 @@ static void schedule_detail(struct custom_state *s) {
     }
     if (s->flow.action_failed)
         label = "Request failed. Try again.";
+    const char *translated = custom_tr(s->locale, label);
+    /* Unexpected service errors can contain implementation details. For a
+     * translated page show a generic error if there is no matching text. */
+    if (s->locale != CUSTOM_EN && *label && translated == label)
+        translated = custom_tr(s->locale, "Request failed. Try again.");
+    label = translated;
     unsigned int n = 0;
-    while (*label && n < sizeof(s->detail) - 32)
+    while (*label && n < sizeof(s->detail) - 64)
         s->detail[n++] = *label++;
     if (remaining && !s->flow.action_failed) {
         if (n)
             s->detail[n++] = '\n';
-        n += put_number(s->detail + n, remaining);
-        const char *suffix = " min remaining";
-        while (*suffix)
-            s->detail[n++] = *suffix++;
+        n += custom_number_text(s->locale, "%u min remaining", remaining, s->detail + n, sizeof(s->detail) - n - 1);
     }
     /* A blank line parts the status from the hint below it. */
     if (n)
@@ -1225,9 +1237,13 @@ static void schedule_detail(struct custom_state *s) {
 /* A schedule page's texts: its detail over `hint`, or the hint alone as
  * the first row, since an empty row still takes a line. */
 static void schedule_texts(struct custom_state *s, const char *hint) {
+    hint = custom_tr(s->locale, hint);
     native_string_copy(&s->text[0], *s->detail ? s->detail : hint);
     native_string_copy(&s->text[1], *s->detail ? hint : "");
     s->config.text_count = *s->detail ? 2 : 1;
+}
+static void localized_copy(struct custom_state *s, nl_string *out, const char *text) {
+    native_string_copy(out, custom_tr(s->locale, text));
 }
 /* Lays out the current page: its texts, choices, selection and scroll.
  * `opening` is entering the page; otherwise its status refreshed and the
@@ -1236,6 +1252,8 @@ static void show(void *raw, int opening) {
     float old_y = FLOAT(raw, LAYER_SCROLL_Y);
     int old_selection = WORD(common(raw), COMMON_SELECTION);
     struct custom_state *s = state(raw);
+    if (opening)
+        s->locale = read_locale();
     int doom = s->flow.page == CUSTOM_DOOM, theme = s->flow.page == CUSTOM_THEMES;
     int schedule = custom_schedule_page(s->flow.page);
     if (schedule)
@@ -1268,9 +1286,14 @@ static void show(void *raw, int opening) {
      * anchors. Matter labels its open window above the code, which
      * nestlocal draws at the display's size: on the gen E's smaller
      * display a line less holds it. */
-    const char *heading = s->activity_started ? (s->gen_e ? "Ready to pair\n\n\n\n" : "Ready to pair\n\n\n\n\n")
-                          : s->gen_e          ? "Opening pairing...\n\n\n\n"
-                                              : "Opening pairing...\n\n\n\n\n";
+    char heading[96];
+    const char *prompt = custom_tr(s->locale, s->activity_started ? "Ready to pair" : "Opening pairing...");
+    unsigned int heading_length = 0;
+    while (*prompt && heading_length < sizeof(heading) - 6)
+        heading[heading_length++] = *prompt++;
+    for (int i = 0; i < (s->gen_e ? 4 : 5); i++)
+        heading[heading_length++] = '\n';
+    heading[heading_length] = 0;
     native_string_copy(&s->text[0], s->flow.page == CUSTOM_HOME ? "\n\n\n\n\n"
                                     : doom                      ? "\n\n\n\n\n"
                                     : matter_pairing            ? heading
@@ -1280,14 +1303,14 @@ static void show(void *raw, int opening) {
         char name[64];
         read_text("/etc/unfr0zen/version", name, sizeof(name), "unfr0zen");
         native_string_copy(&s->text[1], name);
-        native_string_copy(&s->choices[0], "DONE");
+        localized_copy(s, &s->choices[0], "DONE");
         clear_choices(s, 1);
     } else if (s->flow.page == CUSTOM_SCHEDULE_HOME) {
         schedule_texts(s, "Pause the schedule or hold your current temperature.");
-        native_string_copy(&s->choices[0], "Schedule");
-        native_string_copy(&s->choices[1], "Hold");
-        native_string_copy(&s->choices[2], "Hold duration");
-        native_string_copy(&s->choices[3], "DONE");
+        localized_copy(s, &s->choices[0], "Schedule");
+        localized_copy(s, &s->choices[1], "Hold");
+        localized_copy(s, &s->choices[2], "Hold duration");
+        localized_copy(s, &s->choices[3], "DONE");
         clear_choices(s, 4);
         /* Checkable, none checked: only for the gap above DONE. */
         check_choices(s, 3, -1);
@@ -1297,51 +1320,44 @@ static void show(void *raw, int opening) {
                               ? "Hold keeps your temperature until expiry. Cancel resumes the saved schedule."
                               : "Turn the ring to choose 1-1440 minutes. Click to save; Back cancels.");
         if (s->flow.page == CUSTOM_HOLD_DURATION) {
-            char label[32];
-            unsigned int n = 0;
-            const char *prefix = "Save ";
-            while (*prefix)
-                label[n++] = *prefix++;
-            n += put_number(label + n, s->flow.hold_minutes);
-            bytes_copy(label + n, " min", 5);
+            char label[96];
+            custom_number_text(s->locale, "Save %u min", s->flow.hold_minutes, label, sizeof(label));
             native_string_copy(&s->choices[0], label);
             clear_choices(s, 1);
         } else {
-            char label[40];
-            const char *prefix = "Start / renew: ";
-            unsigned int n = 0;
-            while (*prefix)
-                label[n++] = *prefix++;
-            n += put_number(label + n, s->flow.hold_minutes);
-            bytes_copy(label + n, " min", 5);
-            native_string_copy(&s->choices[0], s->flow.page == CUSTOM_SCHEDULE ? "On" : label);
-            native_string_copy(&s->choices[1], s->flow.page == CUSTOM_SCHEDULE ? "Off" : "Cancel hold");
-            native_string_copy(&s->choices[2], "BACK");
+            char label[96];
+            custom_number_text(s->locale, "Start / renew: %u min", s->flow.hold_minutes, label, sizeof(label));
+            native_string_copy(&s->choices[0], s->flow.page == CUSTOM_SCHEDULE ? custom_tr(s->locale, "On") : label);
+            localized_copy(s, &s->choices[1], s->flow.page == CUSTOM_SCHEDULE ? "Off" : "Cancel hold");
+            localized_copy(s, &s->choices[2], "BACK");
             clear_choices(s, 3);
             if (s->flow.page == CUSTOM_SCHEDULE && s->schedule_on >= 0)
                 check_choices(s, 2, s->schedule_on ? 0 : 1);
         }
     } else if (theme) {
-        native_string_copy(&s->text[0], s->flow.action_failed ? "nestlocal is unavailable. Try again."
-                                                              : "The theme used on the home screen.");
+        localized_copy(s, &s->text[0],
+                       s->flow.action_failed ? "nestlocal is unavailable. Try again."
+                                             : "The theme used on the home screen.");
         native_string_copy(&s->text[1], "");
         s->config.text_count = 1;
         char shown[64];
         read_text(THEME_STATUS, shown, sizeof(shown), "");
         int current = -1;
         for (int i = 0; i < s->themes.count; i++) {
-            native_string_copy(&s->choices[i], s->themes.labels[i]);
+            native_string_copy(&s->choices[i], same_text(s->themes.ids[i], "stock")
+                                                   ? custom_tr(s->locale, s->themes.labels[i])
+                                                   : s->themes.labels[i]);
             if (same_text(shown, s->themes.labels[i]))
                 current = i;
         }
         check_choices(s, s->themes.count, current);
-        native_string_copy(&s->choices[s->themes.count], "BACK");
+        localized_copy(s, &s->choices[s->themes.count], "BACK");
     } else if (doom) {
-        native_string_copy(&s->text[1], s->flow.action_failed
-                                            ? "Doom is unavailable. Try again."
-                                            : "Doom runs full screen until you hold the button for three seconds.");
-        native_string_copy(&s->choices[0], "Play");
-        native_string_copy(&s->choices[1], "BACK");
+        localized_copy(s, &s->text[1],
+                       s->flow.action_failed ? "Doom is unavailable. Try again."
+                                             : "Doom runs full screen until you hold the button for three seconds.");
+        localized_copy(s, &s->choices[0], "Play");
+        localized_copy(s, &s->choices[1], "BACK");
         clear_choices(s, 2);
     } else {
         /* Matter's and Zigbee's pages: status, confirmation or pairing. */
@@ -1349,28 +1365,30 @@ static void show(void *raw, int opening) {
         if (matter_pairing) {
             /* Under the image: the code and the status. */
             matter_detail(s);
-            native_string_copy(&s->text[1], s->flow.action_failed ? SERVICE_FAILED : s->detail);
+            native_string_copy(&s->text[1], s->flow.action_failed ? custom_tr(s->locale, SERVICE_FAILED) : s->detail);
         } else {
             /* Text-only pages start at their first real row. Empty rows still
              * occupy native line height and must not create scroll margins. */
-            native_string_copy(&s->text[0], s->flow.action_failed                   ? SERVICE_FAILED
-                                            : s->flow.page == CUSTOM_MATTER_CONFIRM ? MATTER_CONFIRM_TEXT
-                                            : s->flow.page == CUSTOM_ZIGBEE_CONFIRM ? ZIGBEE_CONFIRM_TEXT
-                                            : activity && !s->activity_started      ? "Starting pairing..."
-                                                                                    : s->status);
+            const char *text = s->flow.action_failed                   ? SERVICE_FAILED
+                               : s->flow.page == CUSTOM_MATTER_CONFIRM ? MATTER_CONFIRM_TEXT
+                               : s->flow.page == CUSTOM_ZIGBEE_CONFIRM ? ZIGBEE_CONFIRM_TEXT
+                               : activity && !s->activity_started      ? "Starting pairing..."
+                                                                       : s->status;
+            char status[96];
+            native_string_copy(&s->text[0], custom_status_text(s->locale, text, status, sizeof(status)));
             native_string_copy(&s->text[1], activity ? "\n\n" : "");
             s->config.text_count = activity ? 2 : 1;
         }
         if (activity) {
             /* Room for the spinner. */
             native_string_copy(&s->text[2], "\n\n");
-            native_string_copy(&s->choices[0], matter_pairing ? "CANCEL" : "BACK");
+            localized_copy(s, &s->choices[0], matter_pairing ? "CANCEL" : "BACK");
             clear_choices(s, 1);
             load_activity(raw);
         } else {
-            native_string_copy(&s->choices[0],
-                               s->flow.page == CUSTOM_MATTER_CONFIRM ? "Forget and pair" : "Enable pairing");
-            native_string_copy(&s->choices[1], "BACK");
+            localized_copy(s, &s->choices[0],
+                           s->flow.page == CUSTOM_MATTER_CONFIRM ? "Forget and pair" : "Enable pairing");
+            localized_copy(s, &s->choices[1], "BACK");
             clear_choices(s, 2);
         }
     }
@@ -1675,7 +1693,9 @@ __attribute__((noinline)) static const char *schedule_subtitle(void) {
     return "OFF";
 }
 static void title(void *screen) {
-    enum custom_page root = state(raw_layer(screen))->flow.root;
+    struct custom_state *s = state(raw_layer(screen));
+    enum custom_page root = s->flow.root;
+    s->locale = read_locale();
     /* Local volatile stores prevent an absolute-pointer lookup table: the
      * injected PIE payload has no loader-relocated data section. */
     const char *volatile heading = "\nUNFR0ZEN";
@@ -1689,9 +1709,9 @@ static void title(void *screen) {
         heading = "\nDOOM";
     if (root == CUSTOM_SCHEDULE_HOME)
         heading = "\nSCHEDULE MODE";
-    native_string_copy((nl_string *)((u8 *)screen + SCREEN_TITLE), heading);
-    native_string_copy((nl_string *)((u8 *)screen + SCREEN_SUBTITLE),
-                       root == CUSTOM_SCHEDULE_HOME ? schedule_subtitle() : "");
+    localized_copy(s, (nl_string *)((u8 *)screen + SCREEN_TITLE), heading);
+    localized_copy(s, (nl_string *)((u8 *)screen + SCREEN_SUBTITLE),
+                   root == CUSTOM_SCHEDULE_HOME ? schedule_subtitle() : "");
     native_rebuild_title(screen);
 }
 /* A copy of the drawing context's vtable whose text call lifts the title,
@@ -1725,8 +1745,8 @@ static int screen_draw(void *screen, void *context) {
     int menu_visible = !native_menu_hidden(globals);
     struct title_context view;
     struct custom_state *s = state(raw_layer(screen));
-    /* The tile's subtitle follows the schedule each time the menu appears. */
-    if (menu_visible && !s->menu_shown && s->flow.root == CUSTOM_SCHEDULE_HOME)
+    /* The tile follows the language and schedule each time the menu appears. */
+    if (menu_visible && !s->menu_shown)
         title(screen);
     s->menu_shown = menu_visible;
     if (menu_visible) {
