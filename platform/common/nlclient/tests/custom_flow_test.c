@@ -235,7 +235,7 @@ static void translation_test(void) {
                        "Associé. Activez l'association pour remplacer le contrôleur."));
     assert(custom_same(custom_tr(CUSTOM_FR, "Enable pairing"), "Activer l'association"));
     assert(custom_same(custom_tr(CUSTOM_FR, "BACK"), "RETOUR"));
-    assert(custom_same(custom_tr(CUSTOM_FR, "\nSCHEDULE MODE"), "\nPROGRAMMATION"));
+    assert(custom_same(custom_tr(CUSTOM_FR, "\nSCHEDULE MODE"), "\nPROGRAMME"));
     const char *code = "1234-567-8910";
     assert(custom_tr(CUSTOM_DE, code) == code);
     char text[96];
