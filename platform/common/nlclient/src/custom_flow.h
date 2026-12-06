@@ -162,9 +162,13 @@ static inline int custom_duration_wheel(struct custom_flow *flow, int value) {
     return flow->hold_minutes != before;
 }
 
+/* schedule.status's numbers: available, enabled, hold expiry, hold minutes. */
+#define CUSTOM_SCHEDULE_FIELDS 4
+
 /* Strict numeric fields followed by an optional human-readable error. */
-static inline int custom_schedule_status(const char *text, unsigned int fields[4], const char **error) {
-    for (int i = 0; i < 4; i++) {
+static inline int custom_schedule_status(const char *text, unsigned int fields[CUSTOM_SCHEDULE_FIELDS],
+                                         const char **error) {
+    for (int i = 0; i < CUSTOM_SCHEDULE_FIELDS; i++) {
         unsigned int value = 0;
         if (*text < '0' || *text > '9')
             return 0;
@@ -175,7 +179,7 @@ static inline int custom_schedule_status(const char *text, unsigned int fields[4
             value = value * 10 + digit;
         }
         fields[i] = value;
-        if (i < 3 && *text++ != ' ')
+        if (i < CUSTOM_SCHEDULE_FIELDS - 1 && *text++ != ' ')
             return 0;
     }
     if (*text && *text != '\n')

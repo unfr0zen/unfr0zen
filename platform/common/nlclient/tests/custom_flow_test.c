@@ -67,7 +67,7 @@ static void matter_refresh_test(void) {
 }
 static void schedule_test(void) {
     struct custom_flow f = {.page = CUSTOM_SCHEDULE_HOME, .root = CUSTOM_SCHEDULE_HOME, .hold_minutes = 120};
-    unsigned int fields[4];
+    unsigned int fields[CUSTOM_SCHEDULE_FIELDS];
     const char *error;
     assert(custom_schedule_status("1 0 1800000000 120\n", fields, &error));
     assert(fields[0] == 1 && fields[1] == 0 && fields[2] == 1800000000 && fields[3] == 120 && !*error);

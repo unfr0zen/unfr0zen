@@ -129,6 +129,8 @@ DECLARE_LAYOUT(SECTIONS);
 #define CONTEXT_VTABLE_SIZE    0xb4
 #define MENU_NAMES_OFFSET      0x68
 #define MENU_SCREENS_OFFSET    0xd4
+/* The menu's fixed array of names. */
+#define LEGACY_MENU_NAMES      27
 #else
 #define COMMON_WIDTH           0x64
 #define COMMON_HEIGHT          0x68
@@ -383,6 +385,35 @@ extern void *native_mmap(void *, unsigned int, int, int, int, int);
 typedef void draw_image_fn(void *context, int x, int y, void *image, int style);
 typedef void draw_scaled_fn(void *context, int x, int y, void *image, int style, int scale, void *unused);
 
+/* Text buffer sizes, the terminator included. */
+/* A service's status file: Matter's, Zigbee's or the schedule's. */
+#define STATUS_SIZE           96
+/* Matter's pairing code. */
+#define CODE_SIZE             32
+/* A command for the schedule worker. */
+#define COMMAND_SIZE          32
+/* A page's body: a status with Matter's code or the hold's remaining time. */
+#define DETAIL_SIZE           256
+/* The detail's room past its status, for the remaining time's line. */
+#define REMAINING_ROOM        64
+/* A translated label with its number, or the pairing heading. */
+#define LABEL_SIZE            96
+/* A short line read from a file: a version, a theme's name, a board model. */
+#define LINE_SIZE             64
+/* Two decimal numbers and the space between them. */
+#define NUMBERS_SIZE          24
+/* A setting nestlocal writes: a timeout or a brightness. */
+#define SETTING_SIZE          16
+/* The brightness state: auto or a level. */
+#define BRIGHTNESS_TEXT_SIZE  8
+/* matter.paired: 0 or 1. */
+#define PAIRED_SIZE           4
+/* theme.catalog's first allocation, doubled as it grows. */
+#define THEME_CATALOG_START   256
+/* Blank lines under the pairing heading for Matter's code image; the gen E
+ * needs one less. */
+#define PAIRING_HEADING_LINES 5
+
 /* --- State ------------------------------------------------------------------ */
 struct theme_catalog {
     char *text;
@@ -395,9 +426,9 @@ struct custom_state {
     int active;
     int at_top;
     void *refresh_request;
-    char status[96];
-    char code[32];
-    char detail[256];
+    char status[STATUS_SIZE];
+    char code[CODE_SIZE];
+    char detail[DETAIL_SIZE];
     /* The saved schedule's state: 1 on, 0 off, -1 none or unknown. */
     int schedule_on;
     enum custom_page image_page;
@@ -557,7 +588,7 @@ static u32 parse_number(const char *text, int *at, int count) {
 }
 /* The framebuffer's width: 480 on a gen 3, 320 on a gen 1 or gen 2. */
 static int display_width(void) {
-    char size[24];
+    char size[NUMBERS_SIZE];
     int at = 0;
     read_text("/sys/class/graphics/fb0/virtual_size", size, sizeof(size), "480");
     int width = (int)parse_number(size, &at, sizeof(size));
@@ -565,7 +596,7 @@ static int display_width(void) {
 }
 /* Whether the device tree names a gen E (its board is Onyx). */
 static int gen_e_board(void) {
-    char model[64];
+    char model[LINE_SIZE];
     read_text("/proc/device-tree/model", model, sizeof(model), "");
     for (const char *at = model; *at; at++) {
         if (at[0] == 'O' && at[1] == 'n' && at[2] == 'y' && at[3] == 'x')
@@ -697,7 +728,7 @@ static void downlink_activity(void *bucket) {
 #define KEEPER_PERIOD 2
 /* The file's leading number, and the second, after a space, in *second. */
 static u32 read_numbers(const char *path, u32 *second) {
-    char text[32];
+    char text[NUMBERS_SIZE];
     *second = 0;
     int fd = native_open(path, 0);
     if (fd < 0)
@@ -718,7 +749,7 @@ static int read_pid(const char *path) {
 }
 /* Writes `first`, and with `both` a space and `second`, as the file. */
 static void write_numbers(const char *path, u32 first, u32 second, int both) {
-    char text[24];
+    char text[NUMBERS_SIZE];
     unsigned int length = custom_put_number(text, first);
     if (both) {
         text[length++] = ' ';
@@ -844,7 +875,7 @@ int custom_flip(void *fb, void *surface) {
 static void apply_screen_timeout(void *globals) {
     if (!SLEEP_DEFAULT_OFFSET || !SLEEP_ACTIVE_OFFSET)
         return;
-    char text[16];
+    char text[SETTING_SIZE];
     read_text(SCREEN_TIMEOUT, text, sizeof(text), "");
     int at = 0;
     u32 timeout = parse_number(text, &at, sizeof(text));
@@ -881,7 +912,7 @@ static void apply_brightness(void *globals) {
     void *manager = PTR(globals, BRIGHTNESS_GLOBALS_OFFSET);
     if (!manager)
         return;
-    char text[16];
+    char text[SETTING_SIZE];
     read_text(SCREEN_BRIGHTNESS, text, sizeof(text), "");
     int at = 0, automatic = same_text(text, "auto");
     u32 code = automatic ? BRIGHTNESS_AUTO_CODE : parse_number(text, &at, sizeof(text));
@@ -903,7 +934,7 @@ static void apply_brightness(void *globals) {
     u32 mode = WORD(manager, BRIGHTNESS_MODE_OFFSET);
     if (mode > BRIGHTNESS_AUTO_MODE)
         return;
-    char state[8], shown[8];
+    char state[BRIGHTNESS_TEXT_SIZE], shown[BRIGHTNESS_TEXT_SIZE];
     unsigned int length = 4;
     if (mode == BRIGHTNESS_AUTO_MODE) {
         bytes_copy(state, "auto", 4);
@@ -940,7 +971,7 @@ int custom_schedule_commit(void *bucket) { return after_commit(bucket, native_sc
 /* The themes nestlocal offers (theme.catalog, "id\tlabel\n" lines), or
  * Stock alone. */
 static void load_themes(struct theme_catalog *themes) {
-    unsigned int capacity = 256, used = 0;
+    unsigned int capacity = THEME_CATALOG_START, used = 0;
     char *text = native_new(capacity);
     void *file = native_fopen(RUN "theme.catalog", "r");
     if (file) {
@@ -1046,8 +1077,8 @@ static int request_action(int which, void *context) {
     if (which == REQUEST_MATTER_CANCEL)
         return write_request(MATTER_CANCEL ".tmp", MATTER_CANCEL, "1", 1);
     if (which < 0) {
-        char status[192], command[32];
-        unsigned int fields[4];
+        char status[STATUS_SIZE], command[COMMAND_SIZE];
+        unsigned int fields[CUSTOM_SCHEDULE_FIELDS];
         const char *error;
         read_text(SCHEDULE_STATUS, status, sizeof(status), "");
         if (!custom_schedule_status(status, fields, &error))
@@ -1094,7 +1125,7 @@ static int request_action(int which, void *context) {
         status_path = MATTER_STATUS, tmp = MATTER_REQUEST ".tmp", path = MATTER_REQUEST;
         break;
     }
-    char status[96];
+    char status[STATUS_SIZE];
     read_text(status_path, status, sizeof(status), "Unavailable");
     if (service_unready(status))
         return -1;
@@ -1166,7 +1197,7 @@ static void load_activity(void *raw) {
         if (s->activity_images[i])
             continue;
         /* The digit, before ".png" and the terminator. */
-        path[sizeof(path) - 6] = '0' + i;
+        path[sizeof(path) - sizeof(".png") - 1] = '0' + i;
         void *file = native_fopen(path, "rb");
         if (!file)
             continue;
@@ -1186,7 +1217,7 @@ static void clear_choices(struct custom_state *s, int from) {
 }
 /* The schedule state is authoritative; rendering never changes it. */
 static void schedule_detail(struct custom_state *s) {
-    unsigned int fields[4];
+    unsigned int fields[CUSTOM_SCHEDULE_FIELDS];
     const char *error;
     read_text(SCHEDULE_STATUS, s->status, sizeof(s->status), "");
     const char *label = "Schedule unavailable";
@@ -1216,7 +1247,7 @@ static void schedule_detail(struct custom_state *s) {
         translated = custom_tr(s->locale, "Request failed. Try again.");
     label = translated;
     unsigned int n = 0;
-    while (*label && n < sizeof(s->detail) - 64)
+    while (*label && n < sizeof(s->detail) - REMAINING_ROOM)
         s->detail[n++] = *label++;
     if (remaining && !s->flow.action_failed) {
         if (n)
@@ -1280,12 +1311,12 @@ static void show(void *raw, int opening) {
      * anchors. Matter labels its open window above the code, which
      * nestlocal draws at the display's size: on the gen E's smaller
      * display a line less holds it. */
-    char heading[96];
+    char heading[LABEL_SIZE];
     const char *prompt = custom_tr(s->locale, s->activity_started ? "Ready to pair" : "Opening pairing...");
     unsigned int heading_length = 0;
-    while (*prompt && heading_length < sizeof(heading) - 6)
+    while (*prompt && heading_length < sizeof(heading) - PAIRING_HEADING_LINES - 1)
         heading[heading_length++] = *prompt++;
-    for (int i = 0; i < (s->gen_e ? 4 : 5); i++)
+    for (int i = 0; i < (s->gen_e ? PAIRING_HEADING_LINES - 1 : PAIRING_HEADING_LINES); i++)
         heading[heading_length++] = '\n';
     heading[heading_length] = 0;
     native_string_copy(&s->text[0], s->flow.page == CUSTOM_HOME ? "\n\n\n\n\n"
@@ -1294,7 +1325,7 @@ static void show(void *raw, int opening) {
                                                                 : "");
     native_string_copy(&s->text[2], "");
     if (s->flow.page == CUSTOM_HOME) {
-        char name[64];
+        char name[LINE_SIZE];
         read_text("/etc/unfr0zen/version", name, sizeof(name), "unfr0zen");
         native_string_copy(&s->text[1], name);
         localized_copy(s, &s->choices[0], "DONE");
@@ -1314,12 +1345,12 @@ static void show(void *raw, int opening) {
                               ? "Hold keeps your temperature until expiry. Cancel resumes the saved schedule."
                               : "Turn the ring to choose 1-1440 minutes. Click to save; Back cancels.");
         if (s->flow.page == CUSTOM_HOLD_DURATION) {
-            char label[96];
+            char label[LABEL_SIZE];
             custom_number_text(s->locale, "Save %u min", s->flow.hold_minutes, label, sizeof(label));
             native_string_copy(&s->choices[0], label);
             clear_choices(s, 1);
         } else {
-            char label[96];
+            char label[LABEL_SIZE];
             custom_number_text(s->locale, "Start / renew: %u min", s->flow.hold_minutes, label, sizeof(label));
             native_string_copy(&s->choices[0], s->flow.page == CUSTOM_SCHEDULE ? custom_tr(s->locale, "On") : label);
             localized_copy(s, &s->choices[1], s->flow.page == CUSTOM_SCHEDULE ? "Off" : "Cancel hold");
@@ -1334,7 +1365,7 @@ static void show(void *raw, int opening) {
                                              : "The theme used on the home screen.");
         native_string_copy(&s->text[1], "");
         s->config.text_count = 1;
-        char shown[64];
+        char shown[LINE_SIZE];
         read_text(THEME_STATUS, shown, sizeof(shown), "");
         int current = -1;
         for (int i = 0; i < s->themes.count; i++) {
@@ -1368,7 +1399,7 @@ static void show(void *raw, int opening) {
                                : s->flow.page == CUSTOM_ZIGBEE_CONFIRM ? ZIGBEE_CONFIRM_TEXT
                                : activity && !s->activity_started      ? "Starting pairing..."
                                                                        : s->status;
-            char status[96];
+            char status[STATUS_SIZE];
             native_string_copy(&s->text[0], custom_status_text(s->locale, text, status, sizeof(status)));
             native_string_copy(&s->text[1], activity ? "\n\n" : "");
             s->config.text_count = activity ? 2 : 1;
@@ -1437,7 +1468,7 @@ static int click(void *raw) {
     keeper_start(PTR(common(raw), COMMON_GLOBALS));
     int selected = (int)WORD(common(raw), COMMON_SELECTION);
     enum custom_page before = s->flow.page;
-    char paired[4];
+    char paired[PAIRED_SIZE];
     read_text(MATTER_PAIRED, paired, sizeof(paired), "1");
     s->flow.matter_paired = paired[0] != '0';
     int result = custom_choose(&s->flow, selected, request_action, s);
@@ -1475,7 +1506,7 @@ static void refresh_status(void *raw) {
         if (request)
             native_fclose(request);
     }
-    char status[96], code[32];
+    char status[STATUS_SIZE], code[CODE_SIZE];
     read_status(s->flow.page, status, sizeof(status));
     read_text(MATTER_CODE, code, sizeof(code), "Code unavailable");
     int changed = !same_text(status, s->status) || !same_text(code, s->code);
@@ -1674,8 +1705,8 @@ static int draw_common(void *base, void *context) { return draw((u8 *)base - COM
 /* The schedule tile's subtitle: ON, OFF or ON HOLD, or nothing without a
  * saved schedule. */
 __attribute__((noinline)) static const char *schedule_subtitle(void) {
-    char status[96];
-    unsigned int fields[4];
+    char status[STATUS_SIZE];
+    unsigned int fields[CUSTOM_SCHEDULE_FIELDS];
     const char *error;
     read_text(SCHEDULE_STATUS, status, sizeof(status), "");
     if (!custom_schedule_status(status, fields, &error) || !fields[0] || *error)
@@ -1840,8 +1871,8 @@ static void menu_insert(u32 *registers, void *menu, const char *name) {
         return;
     if (MENU_NAMES_REGISTER) {
 #ifdef CUSTOM_LEGACY_ABI
-        /* Leave three slots in the 27-name array for insertion and sentinels. */
-        if (registers[MENU_NAMES_REGISTER] > 24)
+        /* Leave three slots in the name array for insertion and sentinels. */
+        if (registers[MENU_NAMES_REGISTER] > LEGACY_MENU_NAMES - 3)
             return;
 #endif
         custom_insert_legacy((const char **)((u8 *)menu + MENU_NAMES_OFFSET),
