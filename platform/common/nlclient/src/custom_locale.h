@@ -16,7 +16,7 @@ enum custom_locale {
 };
 
 static inline enum custom_locale custom_locale_code(const char *code) {
-    if (!code[0] || !code[1] || (code[2] && code[2] != '_' && code[2] != '-'))
+    if (!code || !code[0] || !code[1] || (code[2] && code[2] != '_' && code[2] != '-'))
         return CUSTOM_EN;
     if (code[0] == 'd' && code[1] == 'e')
         return CUSTOM_DE;
@@ -29,33 +29,6 @@ static inline enum custom_locale custom_locale_code(const char *code) {
     if (code[0] == 'n' && code[1] == 'l')
         return CUSTOM_NL;
     return CUSTOM_EN;
-}
-
-/* Read only the display's current_locale from settings.config. The key
- * and its value can span reads; other settings are never copied. */
-struct custom_locale_scan {
-    unsigned int matched;
-    unsigned int length;
-    char code[16];
-};
-
-static inline int custom_locale_feed(struct custom_locale_scan *scan, const char *bytes, unsigned int size) {
-    static const char key[] = "<s key=\"current_locale\" value=\"";
-    for (unsigned int i = 0; i < size; i++) {
-        char c = bytes[i];
-        if (scan->matched < sizeof(key) - 1) {
-            scan->matched = c == key[scan->matched] ? scan->matched + 1 : (unsigned int)(c == key[0]);
-        } else if (c == '"') {
-            scan->code[scan->length] = 0;
-            return 1;
-        } else if (scan->length == sizeof(scan->code) - 1) {
-            scan->code[0] = 0;
-            return 1;
-        } else {
-            scan->code[scan->length++] = c;
-        }
-    }
-    return 0;
 }
 
 /* Each language's NUL-separated catalog contains no pointer table. */

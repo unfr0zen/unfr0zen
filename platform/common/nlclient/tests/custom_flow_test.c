@@ -198,24 +198,7 @@ static void locale_test(void) {
     assert(custom_locale_code("zh_CN") == CUSTOM_EN && custom_locale_code("french") == CUSTOM_EN);
     assert(custom_locale_code("") == CUSTOM_EN && custom_locale_code("f") == CUSTOM_EN);
 
-    const char settings[] = "<settings>\n<s key=\"device_locale\" value=\"en_US\"/>\n"
-                            "<s key=\"language\" value=\"en_US\"/>\n"
-                            "<s key=\"current_locale\" value=\"fr_CA\"/>\n</settings>";
-    /* The key and locale may cross any read boundary. */
-    for (unsigned int split = 0; split < sizeof(settings) - 1; split++) {
-        struct custom_locale_scan scan = {0};
-        int found = custom_locale_feed(&scan, settings, split);
-        if (!found)
-            found = custom_locale_feed(&scan, settings + split, sizeof(settings) - 1 - split);
-        assert(found && custom_locale_code(scan.code) == CUSTOM_FR);
-    }
-    struct custom_locale_scan scan = {0};
-    const char missing[] = "<s key=\"language\" value=\"de_DE\"/>";
-    assert(!custom_locale_feed(&scan, missing, sizeof(missing) - 1));
-    const char too_long[] = "<s key=\"current_locale\" value=\"fr_abcdefghijklmnopqrst\"/>";
-    scan = (struct custom_locale_scan){0};
-    assert(custom_locale_feed(&scan, too_long, sizeof(too_long) - 1));
-    assert(custom_locale_code(scan.code) == CUSTOM_EN);
+    assert(custom_locale_code(0) == CUSTOM_EN);
 }
 
 static void translation_test(void) {

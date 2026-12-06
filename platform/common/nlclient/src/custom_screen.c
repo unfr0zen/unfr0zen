@@ -318,6 +318,9 @@ extern int native_attach(void *, void *);
 extern void native_string_ctor(nl_string *);
 extern void native_string_copy(nl_string *, const char *);
 extern void native_string_destroy(nl_string *);
+/* GetCurrentLocale constructs the returned nlString in the caller's storage. */
+extern void native_current_locale(nl_string *);
+extern const char *native_string_utf8(const nl_string *);
 extern void native_config_invalidate(text_config *);
 extern void native_config_layout(void *, text_config *, int, int);
 extern int native_config_y(text_config *, void *, int, int, int);
@@ -536,22 +539,13 @@ static void read_text(const char *path, char *out, unsigned int size, const char
         n--;
     out[n] = 0;
 }
-/* Stock saves the selected display language in current_locale. */
+/* The live bundle locale follows the stock language picker, independently
+ * of when nlclient saves settings.config. */
 static enum custom_locale read_locale(void) {
-    void *file = native_fopen("/media/user-config/settings.config", "r");
-    if (!file)
-        return CUSTOM_EN;
-    struct custom_locale_scan scan = {0};
-    char bytes[256];
-    unsigned int n;
-    enum custom_locale locale = CUSTOM_EN;
-    while ((n = native_fread(bytes, 1, sizeof(bytes), file))) {
-        if (custom_locale_feed(&scan, bytes, n)) {
-            locale = custom_locale_code(scan.code);
-            break;
-        }
-    }
-    native_fclose(file);
+    nl_string language;
+    native_current_locale(&language);
+    enum custom_locale locale = custom_locale_code(native_string_utf8(&language));
+    native_string_destroy(&language);
     return locale;
 }
 /* The decimal number at text[*at], up to `count`, moving *at past it. */

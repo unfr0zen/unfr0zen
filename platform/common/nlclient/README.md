@@ -39,9 +39,11 @@ tile shows its own 80px glyph (`G_unfr0zen_<section>_80px.png`; UNFR0ZEN's is
 `G_unfr0zen_glyph_80px.png`) above its name. The Thermostat E uses opaque white
 52 px glyphs from `assets/gen-e/`. An entry opens its page
 directly, and Back on that page returns to the menu. The tiles and pages follow
-the stock display language (`current_locale` in `settings.config`): English,
+the stock display language (`nlBundle::GetCurrentLocale`): English,
 German, Spanish, French, Italian and Dutch, with regional variants sharing
-their language's translations. Unknown or missing locales use English. Pairing
+their language's translations. Unknown or missing locales use English. Each
+language has its own `src/locales/*.inc` catalog, using the same message IDs
+in the same order as English; numeric labels use a `%u` placeholder. Pairing
 codes, theme names and service commands retain their original values.
 The UNFR0ZEN page has the
 **192×192 unfr0zen icon**, the line “unfr0zen” with the version of the app
