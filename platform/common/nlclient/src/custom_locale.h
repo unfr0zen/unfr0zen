@@ -3,13 +3,16 @@
 
 #include "custom_flow.h"
 
-/* Stock's regional English, Spanish and French selections share the
- * respective translations of the custom settings. */
+/* Stock words Spain's and the US's Spanish, and France's and Canada's
+ * French, differently: each has its own catalog. Both English selections
+ * share one, and other regions use their language's first catalog. */
 enum custom_locale {
     CUSTOM_EN,
     CUSTOM_DE,
     CUSTOM_ES,
+    CUSTOM_ES_US,
     CUSTOM_FR,
+    CUSTOM_FR_CA,
     CUSTOM_IT,
     CUSTOM_NL,
     CUSTOM_LOCALE_COUNT,
@@ -18,12 +21,13 @@ enum custom_locale {
 static inline enum custom_locale custom_locale_code(const char *code) {
     if (!code || !code[0] || !code[1] || (code[2] && code[2] != '_' && code[2] != '-'))
         return CUSTOM_EN;
+    const char *region = code[2] ? code + 3 : "";
     if (code[0] == 'd' && code[1] == 'e')
         return CUSTOM_DE;
     if (code[0] == 'e' && code[1] == 's')
-        return CUSTOM_ES;
+        return region[0] == 'U' && region[1] == 'S' && !region[2] ? CUSTOM_ES_US : CUSTOM_ES;
     if (code[0] == 'f' && code[1] == 'r')
-        return CUSTOM_FR;
+        return region[0] == 'C' && region[1] == 'A' && !region[2] ? CUSTOM_FR_CA : CUSTOM_FR;
     if (code[0] == 'i' && code[1] == 't')
         return CUSTOM_IT;
     if (code[0] == 'n' && code[1] == 'l')
@@ -43,9 +47,17 @@ static const char *custom_catalog(enum custom_locale locale) {
         return
 #include "locales/es.inc"
             ;
+    case CUSTOM_ES_US:
+        return
+#include "locales/es_us.inc"
+            ;
     case CUSTOM_FR:
         return
 #include "locales/fr.inc"
+            ;
+    case CUSTOM_FR_CA:
+        return
+#include "locales/fr_ca.inc"
             ;
     case CUSTOM_IT:
         return

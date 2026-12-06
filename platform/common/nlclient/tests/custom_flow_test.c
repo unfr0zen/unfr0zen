@@ -190,9 +190,10 @@ static void menu_insertion_test(void) {
 static void locale_test(void) {
     assert(custom_locale_code("en_US") == CUSTOM_EN && custom_locale_code("en_GB") == CUSTOM_EN);
     assert(custom_locale_code("de_DE") == CUSTOM_DE);
-    assert(custom_locale_code("es_ES") == CUSTOM_ES && custom_locale_code("es_US") == CUSTOM_ES);
+    assert(custom_locale_code("es_ES") == CUSTOM_ES && custom_locale_code("es_US") == CUSTOM_ES_US);
     assert(custom_locale_code("es_MX") == CUSTOM_ES);
-    assert(custom_locale_code("fr_FR") == CUSTOM_FR && custom_locale_code("fr_CA") == CUSTOM_FR);
+    assert(custom_locale_code("fr_FR") == CUSTOM_FR && custom_locale_code("fr_CA") == CUSTOM_FR_CA);
+    assert(custom_locale_code("es") == CUSTOM_ES && custom_locale_code("fr_CAX") == CUSTOM_FR);
     assert(custom_locale_code("it_IT") == CUSTOM_IT && custom_locale_code("nl_NL") == CUSTOM_NL);
     assert(custom_locale_code("fr-FR") == CUSTOM_FR);
     assert(custom_locale_code("zh_CN") == CUSTOM_EN && custom_locale_code("french") == CUSTOM_EN);
@@ -211,7 +212,11 @@ static void translation_test(void) {
         ,
 #include "../src/locales/es.inc"
         ,
+#include "../src/locales/es_us.inc"
+        ,
 #include "../src/locales/fr.inc"
+        ,
+#include "../src/locales/fr_ca.inc"
         ,
 #include "../src/locales/it.inc"
         ,
@@ -235,21 +240,23 @@ static void translation_test(void) {
                        "Associé. Activez l'association pour remplacer le contrôleur."));
     assert(custom_same(custom_tr(CUSTOM_FR, "Enable pairing"), "Activer l'association"));
     assert(custom_same(custom_tr(CUSTOM_FR, "BACK"), "RETOUR"));
+    assert(custom_same(custom_tr(CUSTOM_FR_CA, "BACK"), "PRÉCÉDENT"));
+    assert(custom_same(custom_tr(CUSTOM_ES_US, "DONE"), "OK"));
     assert(custom_same(custom_tr(CUSTOM_FR, "\nSCHEDULE MODE"), "\nPROGRAMME"));
     const char *code = "1234-567-8910";
     assert(custom_tr(CUSTOM_DE, code) == code);
     char text[96];
     custom_number_text(CUSTOM_NL, "Save %u min", 1440, text, sizeof(text));
-    assert(custom_same(text, "1440 min opslaan"));
+    assert(custom_same(text, "1440\u00a0min opslaan"));
     custom_number_text(CUSTOM_FR, "%u min remaining", 1, text, sizeof(text));
-    assert(custom_same(text, "Il reste 1 min"));
+    assert(custom_same(text, "Encore 1\u00a0min"));
     custom_number_text(CUSTOM_EN, "Start / renew: %u min", 120, text, sizeof(text));
     assert(custom_same(text, "Start / renew: 120 min"));
     const char *countdown = "Pairing... 29s remaining";
-    assert(custom_same(custom_status_text(CUSTOM_FR, countdown, text, sizeof(text)), "Association… encore 29 s"));
+    assert(custom_same(custom_status_text(CUSTOM_FR, countdown, text, sizeof(text)), "Association… encore 29\u00a0s"));
     assert(custom_same(custom_status_text(CUSTOM_EN, countdown, text, sizeof(text)), countdown));
     assert(custom_same(custom_status_text(CUSTOM_FR, "Pairing... 0s remaining", text, sizeof(text)),
-                       "Association… encore 0 s"));
+                       "Association… encore 0\u00a0s"));
     assert(
         custom_same(custom_status_text(CUSTOM_FR, "Paired successfully", text, sizeof(text)), "Association réussie"));
     const char *unknown = "unknown status";
