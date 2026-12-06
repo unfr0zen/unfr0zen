@@ -302,4 +302,75 @@ mod tests {
             }
         }
     }
+
+    /// The string literals in each `settings_ui::status(...)` call after the
+    /// protocol, and in `Outcome::status`, skipping format strings.
+    fn status_texts(source: &str) -> Vec<String> {
+        let mut texts = Vec::new();
+        for start in source
+            .match_indices("settings_ui::status(")
+            .map(|(at, _)| at)
+            .chain(source.match_indices("pub fn status(self) -> &'static str {").map(|(at, _)| at))
+        {
+            let (mut depth, mut literal, mut text, mut index, mut escaped) = (0, false, String::new(), 0, false);
+            for c in source[start..].chars() {
+                if literal {
+                    if escaped {
+                        text.push(c);
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == '"' {
+                        literal = false;
+                        if index > 0 && !text.contains('{') {
+                            texts.push(std::mem::take(&mut text));
+                        }
+                        text.clear();
+                        index += 1;
+                    } else {
+                        text.push(c);
+                    }
+                    continue;
+                }
+                match c {
+                    '"' => literal = true,
+                    '(' | '{' => depth += 1,
+                    ')' | '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn every_menu_status_has_a_translation_catalog_entry() {
+        // custom_screen.c translates a status by its exact English text.
+        let catalog = include_str!("../../../../platform/common/nlclient/src/locales/en.inc");
+        let mut checked = 0;
+        for source in
+            [include_str!("../matter/mod.rs"), include_str!("../matter/attempt.rs"), include_str!("../zigbee/mod.rs")]
+        {
+            for text in status_texts(source) {
+                assert!(catalog.contains(&format!("\"{text}\")")), "{text:?} is not in en.inc");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 15, "found only {checked} statuses");
+        for error in [
+            "set the unit's clock before starting a timed hold",
+            "a timed hold needs a saved schedule to resume",
+            "timed holds require a supported wake alarm",
+        ] {
+            assert!(include_str!("../thermostat/schedule_control.rs").contains(&format!("\"{error}\"")));
+            assert!(catalog.contains(&format!("\"{error}\"")), "{error:?} is not in en.inc");
+        }
+        assert!(catalog.contains("\"Pairing... %us remaining\""));
+        assert!(include_str!("../zigbee/mod.rs").contains("\"Pairing... {seconds}s remaining\""));
+    }
 }
