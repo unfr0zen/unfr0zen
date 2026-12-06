@@ -139,6 +139,29 @@ const OFFICIAL_IVT_ADDR: u32 = 0x877F_F400;
 const OFFICIAL_DCD_OFFSET: usize = 44;
 const OFFICIAL_DCD_END: usize = 652;
 const OFFICIAL_DCD_STAGING: u32 = 0x0091_0000;
+/// The boot ROM's record of the DCD it accepted, its address then its
+/// length. The ROM clears it only on entering serial download, and on a
+/// HAB-closed unit refuses DCD_WRITE while it is set (ROM 0x11, handler
+/// at 0x2000), so a second load in one power-on finds the first one's here.
+const ROM_DCD_RECORD: u32 = 0x0090_0A04;
+/// The only ROM version whose record address is known, from its 0x80 word.
+const ROM_VERSION: u32 = 0x11;
+
+/// The ROM's DCD record, when this ROM version has one where we look.
+fn dcd_record(rom: &mut impl sdp::Hid) -> Option<(u32, u32)> {
+    let mut record = || -> Result<Option<(u32, u32)>> {
+        let version = sdp::read_word(rom, 0x80)?;
+        if version != ROM_VERSION {
+            log::info!("Boot ROM version {version:#x} has no known DCD record; applying the DCD");
+            return Ok(None);
+        }
+        Ok(Some((sdp::read_word(rom, ROM_DCD_RECORD)?, sdp::read_word(rom, ROM_DCD_RECORD + 4)?)))
+    };
+    record().unwrap_or_else(|error| {
+        log::warn!("The ROM's DCD record at {ROM_DCD_RECORD:#x} not read: {error}");
+        None
+    })
+}
 /// The official loader uploads only its active extent, not its trailing zeros.
 const OFFICIAL_UPLOAD_LEN: usize = 0x6_0C00;
 /// Where the official loader looks for a legacy image to boot.
@@ -173,10 +196,30 @@ fn legacy_image(payload: &[u8], load: u32, entry: u32) -> Vec<u8> {
 fn official_loader(rom: &mut impl sdp::Hid) -> Result<()> {
     let image = crate::diamond3::assets::OFFICIAL_LOADER;
     let dcd = &image[OFFICIAL_DCD_OFFSET..OFFICIAL_DCD_END];
-    sdp::dcd_write(rom, OFFICIAL_DCD_STAGING, dcd)?;
-    log::info!("DCD applied: {} bytes at {OFFICIAL_DCD_STAGING:#x}", dcd.len());
+    let reused = match dcd_record(rom) {
+        Some(record) if record == (OFFICIAL_DCD_STAGING, dcd.len() as u32) => true,
+        Some((at, len)) if at != 0 => {
+            return Err(Error::Device(format!(
+                "The boot ROM already took a DCD of {len} bytes at {at:#x} in this power-on and takes \
+                 no other; power-cycle the unit"
+            )))
+        }
+        _ => false,
+    };
+    if reused {
+        log::info!("DCD already applied in this power-on: {} bytes at {OFFICIAL_DCD_STAGING:#x}", dcd.len());
+    } else {
+        sdp::dcd_write(rom, OFFICIAL_DCD_STAGING, dcd)?;
+        log::info!("DCD applied: {} bytes at {OFFICIAL_DCD_STAGING:#x}", dcd.len());
+    }
     let loader = &image[..OFFICIAL_UPLOAD_LEN];
-    sdp::write_checked(rom, OFFICIAL_IVT_ADDR, loader)?;
+    sdp::write_checked(rom, OFFICIAL_IVT_ADDR, loader).map_err(|error| match error {
+        // An earlier load's DCD may not have set up DDR, and the ROM runs no second one.
+        Error::Device(message) if reused => {
+            Error::Device(format!("{message}; the boot ROM runs one DCD per power-on, so power-cycle the unit"))
+        }
+        error => error,
+    })?;
     log::info!("Official loader: {} bytes at {OFFICIAL_IVT_ADDR:#x}; read back intact", loader.len());
     let payload = legacy_image(crate::diamond3::assets::RECOVERY, UBOOT_BASE, UBOOT_BASE);
     let padded_len = payload.len().div_ceil(sdp::HID_DATA_SIZE) * sdp::HID_DATA_SIZE;
@@ -195,6 +238,138 @@ fn official_loader(rom: &mut impl sdp::Hid) -> Result<()> {
         log::info!("HAB {state}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod official_loader_tests {
+    use super::*;
+    use std::collections::{HashMap, VecDeque};
+
+    /// The HAB-closed ROM's SDP as disassembled: the DCD record gates
+    /// DCD_WRITE, and every answer follows a HAB report.
+    #[derive(Default)]
+    struct Rom {
+        memory: HashMap<u32, u8>,
+        replies: VecDeque<Vec<u8>>,
+        /// Command, next address and bytes still to come of a transfer.
+        transfer: Option<(u16, u32, u32)>,
+        commands: Vec<u16>,
+        jumped: bool,
+    }
+
+    impl Rom {
+        fn with_version(version: u32) -> Rom {
+            let mut rom = Rom::default();
+            rom.store(0x80, &version.to_le_bytes());
+            rom
+        }
+
+        fn with_record(address: u32, len: u32) -> Rom {
+            let mut rom = Rom::with_version(ROM_VERSION);
+            rom.store(ROM_DCD_RECORD, &address.to_le_bytes());
+            rom.store(ROM_DCD_RECORD + 4, &len.to_le_bytes());
+            rom
+        }
+
+        fn store(&mut self, address: u32, bytes: &[u8]) {
+            for (i, byte) in bytes.iter().enumerate() {
+                self.memory.insert(address + i as u32, *byte);
+            }
+        }
+
+        fn word(&self, address: u32) -> u32 {
+            u32::from_le_bytes(std::array::from_fn(|i| self.memory.get(&(address + i as u32)).copied().unwrap_or(0)))
+        }
+
+        fn answer(&mut self, status: &[u8]) {
+            self.replies.push_back(vec![3, 0x12, 0x34, 0x34, 0x12]);
+            self.replies.push_back([&[4], status].concat());
+        }
+    }
+
+    impl sdp::Hid for Rom {
+        fn write(&mut self, report: &[u8]) -> Result<usize> {
+            if report[0] == 2 {
+                let (kind, address, left) = self.transfer.take().expect("data without a transfer");
+                let take = left.min(1024);
+                self.store(address, &report[1..1 + take as usize]);
+                match (kind, left - take) {
+                    (0x0404, 0) => self.answer(&[0x88; 4]),
+                    (0x0A0A, 0) => self.answer(&[0x12, 0x8a, 0x8a, 0x12]),
+                    (_, rest) => self.transfer = Some((kind, address + take, rest)),
+                }
+                return Ok(report.len());
+            }
+            let kind = u16::from_be_bytes([report[1], report[2]]);
+            let address = u32::from_be_bytes(report[3..7].try_into().unwrap());
+            let count = u32::from_be_bytes(report[8..12].try_into().unwrap());
+            self.commands.push(kind);
+            match kind {
+                0x0101 => {
+                    self.replies.push_back(vec![3, 0x12, 0x34, 0x34, 0x12]);
+                    let data: Vec<u8> =
+                        (0..count).map(|i| self.memory.get(&(address + i)).copied().unwrap_or(0)).collect();
+                    for chunk in data.chunks(64) {
+                        self.replies.push_back([&[4], chunk].concat());
+                    }
+                }
+                0x0404 => self.transfer = Some((kind, address, count)),
+                0x0A0A if self.word(0x80) == ROM_VERSION && self.word(ROM_DCD_RECORD) != 0 => {
+                    self.answer(&[0xf0, 0, 0, 0])
+                }
+                0x0A0A => {
+                    self.store(ROM_DCD_RECORD, &address.to_le_bytes());
+                    self.store(ROM_DCD_RECORD + 4, &count.to_le_bytes());
+                    self.transfer = Some((kind, address, count));
+                }
+                0x0B0B => {
+                    self.replies.push_back(vec![3, 0x12, 0x34, 0x34, 0x12]);
+                    self.jumped = true;
+                }
+                other => panic!("unexpected SDP command {other:#06x}"),
+            }
+            Ok(report.len())
+        }
+
+        fn read(&mut self, _: i32) -> Result<Vec<u8>> {
+            Ok(self.replies.pop_front().unwrap_or_default())
+        }
+    }
+
+    const DCD_LEN: u32 = (OFFICIAL_DCD_END - OFFICIAL_DCD_OFFSET) as u32;
+
+    #[test]
+    fn a_first_load_applies_the_dcd() {
+        let mut rom = Rom::with_version(ROM_VERSION);
+        official_loader(&mut rom).unwrap();
+        assert!(rom.commands.contains(&0x0A0A));
+        assert_eq!((rom.word(ROM_DCD_RECORD), rom.word(ROM_DCD_RECORD + 4)), (OFFICIAL_DCD_STAGING, DCD_LEN));
+        assert!(rom.jumped);
+    }
+
+    #[test]
+    fn a_load_after_a_failed_one_in_the_same_power_on_reuses_its_dcd() {
+        let mut rom = Rom::with_record(OFFICIAL_DCD_STAGING, DCD_LEN);
+        official_loader(&mut rom).unwrap();
+        assert!(!rom.commands.contains(&0x0A0A));
+        assert!(rom.jumped);
+    }
+
+    #[test]
+    fn another_dcd_taken_in_this_power_on_asks_for_a_power_cycle() {
+        let mut rom = Rom::with_record(0x0090_7000, 0x100);
+        let error = official_loader(&mut rom).unwrap_err().to_string();
+        assert!(error.contains("power-cycle"), "{error}");
+        assert!(!rom.commands.contains(&0x0A0A) && !rom.jumped);
+    }
+
+    #[test]
+    fn another_rom_version_applies_the_dcd_whatever_the_record_address_holds() {
+        let mut rom = Rom::with_version(0x12);
+        rom.store(ROM_DCD_RECORD, &0x1234_5678u32.to_le_bytes());
+        official_loader(&mut rom).unwrap();
+        assert!(rom.commands.contains(&0x0A0A) && rom.jumped);
+    }
 }
 
 #[cfg(test)]
