@@ -439,10 +439,6 @@ fn join(ezsp: &mut Ezsp, ui_deadline: Option<Instant>) -> Result<bool, String> {
     const HAVE_PRECONFIGURED_KEY: u16 = 0x0100;
     const REQUIRE_ENCRYPTED_KEY: u16 = 0x0800;
     const TRUST_CENTER_GLOBAL_LINK_KEY: u16 = 0x0004;
-    // A controller that hands out the well-known global link key, as ZHA and
-    // Zigbee2MQTT do, never runs key establishment; asking for a link key
-    // when joining (EMBER_GET_LINK_KEY_WHEN_JOINING) makes the stack wait for
-    // one nobody sends and drop the network it just joined.
     let mut security =
         (HAVE_PRECONFIGURED_KEY | REQUIRE_ENCRYPTED_KEY | TRUST_CENTER_GLOBAL_LINK_KEY).to_le_bytes().to_vec();
     security.extend(GLOBAL_LINK_KEY);
