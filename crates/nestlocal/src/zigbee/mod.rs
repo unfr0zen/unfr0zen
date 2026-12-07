@@ -432,18 +432,15 @@ fn configure(ezsp: &mut Ezsp, nest: &Nest) -> Result<(), String> {
 
 /// Joins the strongest network that permits joining, as a router, the way a
 /// Zigbee 3.0 device does: the global link key, then the network key from
-/// the trust centre, encrypted. Requests an individual trust-centre link key
-/// so the router can authenticate other devices' joining notifications.
-/// False when none permits joining.
+/// the trust centre, encrypted, then a trust-centre link key of the unit's
+/// own (update_trust_center_link_key). False when none permits joining, or
+/// when the unit left again.
 fn join(ezsp: &mut Ezsp, ui_deadline: Option<Instant>) -> Result<bool, String> {
     const HAVE_PRECONFIGURED_KEY: u16 = 0x0100;
     const REQUIRE_ENCRYPTED_KEY: u16 = 0x0800;
-    const GET_LINK_KEY_WHEN_JOINING: u16 = 0x0400;
     const TRUST_CENTER_GLOBAL_LINK_KEY: u16 = 0x0004;
     let mut security =
-        (HAVE_PRECONFIGURED_KEY | REQUIRE_ENCRYPTED_KEY | GET_LINK_KEY_WHEN_JOINING | TRUST_CENTER_GLOBAL_LINK_KEY)
-            .to_le_bytes()
-            .to_vec();
+        (HAVE_PRECONFIGURED_KEY | REQUIRE_ENCRYPTED_KEY | TRUST_CENTER_GLOBAL_LINK_KEY).to_le_bytes().to_vec();
     security.extend(GLOBAL_LINK_KEY);
     security.extend([0; 16]); // no network key yet
     security.push(0); // its sequence number
@@ -503,7 +500,104 @@ fn join(ezsp: &mut Ezsp, ui_deadline: Option<Instant>) -> Result<bool, String> {
     params.push(network.update_id);
     params.extend(0u32.to_le_bytes()); // channels: the stack's
     ezsp.expect(id::JOIN_NETWORK, &params)?;
-    wait_for_network_until(ezsp, ui_deadline)
+    Ok(wait_for_network_until(ezsp, ui_deadline)? && update_trust_center_link_key(ezsp)?)
+}
+
+/// What a zigbeeKeyEstablishmentHandler status means for the exchange of
+/// the global link key for the unit's own (EmberKeyStatus).
+#[derive(Debug, PartialEq)]
+enum KeyExchange {
+    /// Not the end of the exchange: the trust centre sent a key, which is
+    /// still to be verified (0x03), or a status before that. Every exchange
+    /// ends with one of the others.
+    Pending,
+    /// The trust centre verified the key: the unit's own from now on.
+    Verified,
+    /// The trust centre predates Zigbee 3.0 (R21) and has no key to give:
+    /// the global key stays.
+    PreR21,
+    Failed,
+}
+
+fn key_exchange(status: u8) -> KeyExchange {
+    const TRUST_CENTER_LINK_KEY_ESTABLISHED: u8 = 0x03;
+    const TRUST_CENTER_IS_PRE_R21: u8 = 0x1E;
+    const VERIFY_LINK_KEY_SUCCESS: u8 = 0x65;
+    match status {
+        ..=TRUST_CENTER_LINK_KEY_ESTABLISHED => KeyExchange::Pending,
+        VERIFY_LINK_KEY_SUCCESS => KeyExchange::Verified,
+        TRUST_CENTER_IS_PRE_R21 => KeyExchange::PreR21,
+        _ => KeyExchange::Failed,
+    }
+}
+
+/// Exchanges the global link key for one of the unit's own, as a Zigbee 3.0
+/// device does once joined (Base Device Behavior, and Silabs' network
+/// steering): the stack reads the trust centre's stack revision from its
+/// node descriptor, and only from an R21 or later one asks for a key and
+/// verifies it. With a trust centre older than R21 the unit keeps the
+/// global key; when the exchange fails it leaves. Callbacks for others,
+/// such as the coordinator's first questions, are put back for the server
+/// when the unit stays. False when the unit left.
+fn update_trust_center_link_key(ezsp: &mut Ezsp) -> Result<bool, String> {
+    /// bdbcTCLinkKeyExchangeAttemptsMax: for each of the node descriptor,
+    /// key request and key verification.
+    const ATTEMPTS: u8 = 3;
+    /// How long the whole exchange may take: longer than the stack's
+    /// attempts at each step, which end in a final status. Leaving before
+    /// that has the stack refuse the next join's exchange as one running.
+    const EXCHANGE: Duration = Duration::from_secs(30);
+    if let Err(e) = ezsp.expect(id::UPDATE_TC_LINK_KEY, &[ATTEMPTS]) {
+        logf!("zigbee: asking the trust centre for a link key: {e}; leaving the network");
+        return leave(ezsp);
+    }
+    let deadline = Instant::now() + EXCHANGE;
+    let mut others = Vec::new();
+    let outcome = 'exchange: loop {
+        if Instant::now() >= deadline {
+            break None;
+        }
+        if !ezsp.wait(Duration::from_secs(1)) {
+            continue;
+        }
+        while let Some(callback) = ezsp.callback()? {
+            match callback.id {
+                id::ZIGBEE_KEY_ESTABLISHMENT_HANDLER => {
+                    let mut r = Reader(&callback.params);
+                    let (_partner, status) = (r.bytes(8)?, r.u8()?);
+                    match key_exchange(status) {
+                        KeyExchange::Pending => logf!("zigbee: link key exchange: status {status:#04x}"),
+                        done => break 'exchange Some((done, status)),
+                    }
+                }
+                id::STACK_STATUS_HANDLER if callback.params.first() == Some(&status::NETWORK_DOWN) => {
+                    logf!("zigbee: left the network during the link key exchange");
+                    return Ok(false);
+                }
+                _ => others.push(callback),
+            }
+        }
+    };
+    match outcome {
+        Some((KeyExchange::Verified, _)) => {
+            logf!("zigbee: the trust centre gave the unit a link key of its own");
+            ezsp.hold(others);
+            Ok(true)
+        }
+        Some((KeyExchange::PreR21, _)) => {
+            logf!("zigbee: the trust centre predates Zigbee 3.0: keeping the global link key");
+            ezsp.hold(others);
+            Ok(true)
+        }
+        Some((_, status)) => {
+            logf!("zigbee: the trust centre link key exchange failed (status {status:#04x}); leaving the network");
+            leave(ezsp)
+        }
+        None => {
+            logf!("zigbee: the trust centre did not finish the link key exchange; leaving the network");
+            leave(ezsp)
+        }
+    }
 }
 
 /// Leaves the network the radio is on, or forgets one it kept but cannot
@@ -823,6 +917,18 @@ mod pairing_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_exchange_ends_verified_or_with_a_pre_r21_trust_centre_and_fails_otherwise() {
+        assert_eq!(key_exchange(0x03), KeyExchange::Pending);
+        assert_eq!(key_exchange(0x01), KeyExchange::Pending);
+        assert_eq!(key_exchange(0x65), KeyExchange::Verified);
+        assert_eq!(key_exchange(0x1E), KeyExchange::PreR21);
+        // Timeout, verification failures, no key from the trust centre.
+        for status in [0x04, 0x64, 0x33, 0x08] {
+            assert_eq!(key_exchange(status), KeyExchange::Failed, "{status:#04x}");
+        }
+    }
 
     #[test]
     fn the_coordinators_time_sets_the_clock_when_it_is_the_answer_to_the_last_ask() {

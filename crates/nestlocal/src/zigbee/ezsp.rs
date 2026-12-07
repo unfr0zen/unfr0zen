@@ -7,6 +7,7 @@
 //! nothing comes unasked: callbacks are read with the `callback` command
 //! while nHOST_INT says some are waiting.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use super::spi::Spi;
@@ -35,6 +36,8 @@ pub mod id {
     pub const INVALID_COMMAND: u8 = 0x58;
     pub const SET_INITIAL_SECURITY_STATE: u8 = 0x68;
     pub const GET_KEY: u8 = 0x6A;
+    pub const UPDATE_TC_LINK_KEY: u8 = 0x6C;
+    pub const ZIGBEE_KEY_ESTABLISHMENT_HANDLER: u8 = 0x9B;
     pub const SET_VALUE: u8 = 0xAB;
 }
 
@@ -54,6 +57,8 @@ pub mod status {
 pub struct Ezsp {
     spi: Spi,
     sequence: u8,
+    /// Callbacks read early and put back, handed out before the radio's.
+    held: VecDeque<Callback>,
 }
 
 /// A callback the radio sent: its frame ID and parameters.
@@ -75,7 +80,7 @@ impl Ezsp {
                 crate::logf!("zigbee: selecting Zigbee: {e}");
             }
         }
-        let mut ezsp = Ezsp { spi, sequence: 0 };
+        let mut ezsp = Ezsp { spi, sequence: 0, held: VecDeque::new() };
         let answer = ezsp.command(id::VERSION, &[PROTOCOL]).map_err(|e| format!("EZSP version: {e}"))?;
         let mut r = Reader(&answer);
         let (protocol, _stack_type, stack) = (r.u8()?, r.u8()?, r.u16()?);
@@ -105,6 +110,9 @@ impl Ezsp {
 
     /// The next waiting callback, or None.
     pub fn callback(&mut self) -> Result<Option<Callback>, String> {
+        if let Some(callback) = self.held.pop_front() {
+            return Ok(Some(callback));
+        }
         if !self.spi.host_int() {
             return Ok(None);
         }
@@ -112,9 +120,15 @@ impl Ezsp {
         Ok((frame_id != id::NO_CALLBACKS).then_some(Callback { id: frame_id, params }))
     }
 
+    /// Puts back callbacks read before their handler was ready for them,
+    /// in the order they came.
+    pub fn hold(&mut self, callbacks: Vec<Callback>) {
+        self.held.extend(callbacks);
+    }
+
     /// Waits up to `timeout` for the radio to have something to say.
     pub fn wait(&mut self, timeout: Duration) -> bool {
-        self.spi.wait_host_int(timeout)
+        !self.held.is_empty() || self.spi.wait_host_int(timeout)
     }
 
     fn exchange(&mut self, frame_id: u8, params: &[u8]) -> Result<(u8, Vec<u8>), String> {
