@@ -321,13 +321,15 @@ const LOCK = 0xfc02;
 const PAIRED_SENSOR_ENDPOINT = 56;
 const PAIRED_SENSORS = 0xfc03;
 // Theme installer: bounded manufacturer-specific octet-string attributes.
-// Each exchange fits one unfragmented secured APS frame (82 bytes).
+// Each exchange fits one unfragmented secured APS frame (82 bytes). A request
+// fragment leaves 16 of them for the source route the coordinator adds to
+// reach a thermostat behind other routers (2 bytes and 2 per relay).
 const THEME_INSTALL = 0xfc04;
 const THEME_PROTOCOL = 0;
 const THEME_REQUEST = 1;
 const THEME_RESPONSE = 2;
 const OCTET_STRING = 0x41;
-const THEME_FRAGMENT = 65;
+const THEME_FRAGMENT = 49;
 const THEME_CHUNK_SIZE = 512;
 const THEME_MAX_JSON = 65535;
 const THEME_TIMEOUT = 50000;

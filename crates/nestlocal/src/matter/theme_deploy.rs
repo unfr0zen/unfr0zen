@@ -1,4 +1,9 @@
 //! Theme deployment over a vendor-specific cluster on the theme endpoint.
+//!
+//! A controller writes request frames to the cluster's Request attribute, or
+//! to the octet string of CHIP's Unit Testing cluster beside it, and reads the
+//! reply from Response. The stock Matter server writes only clusters it has a
+//! model for, and it has one for Unit Testing; it reads any cluster.
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +26,23 @@ const IDLE: Duration = Duration::from_secs(120);
 const PROTOCOL: u32 = 0;
 const REQUEST: u32 = 1;
 const RESPONSE: u32 = 2;
+
+/// CHIP's Unit Testing cluster (test-cluster.xml), with only its octet string.
+const MAILBOX_ID: u32 = 0xfff1_fc05;
+const OCTET_STRING: u32 = 0x0019;
+
+pub const MAILBOX: Cluster<'static> = Cluster {
+    id: MAILBOX_ID,
+    revision: 1,
+    feature_map: 0,
+    // Readable, always empty, as a controller expects of a writable attribute.
+    attributes: rs_matter::attributes!(Attribute::new(OCTET_STRING, Access::WO.union(Access::RV), Quality::NONE)),
+    commands: &[],
+    events: &[],
+    with_attrs: with!(all),
+    with_cmds: with!(all),
+    with_events: with!(all),
+};
 
 pub const CLUSTER: Cluster<'static> = Cluster {
     id: ID,
@@ -119,6 +141,13 @@ impl Handler for Deploy {
     fn read(&self, ctx: impl ReadContext, reply: impl ReadReply) -> Result<(), Error> {
         let asked = ctx.attr();
         let Some(out) = reply.with_dataver(self.dataver.get())? else { return Ok(()) };
+        if asked.cluster_id == MAILBOX_ID {
+            return match asked.attr_id {
+                _ if asked.is_system() => MAILBOX.read(asked, out),
+                OCTET_STRING => out.set(Octets::new(&[])),
+                _ => Err(ErrorCode::AttributeNotFound.into()),
+            };
+        }
         if asked.is_system() {
             return CLUSTER.read(asked, out);
         }
@@ -134,7 +163,8 @@ impl Handler for Deploy {
     }
 
     fn write(&self, ctx: impl WriteContext) -> Result<(), Error> {
-        if ctx.attr().attr_id != REQUEST {
+        let attr = ctx.attr();
+        if !matches!((attr.cluster_id, attr.attr_id), (ID, REQUEST) | (MAILBOX_ID, OCTET_STRING)) {
             return Err(ErrorCode::AttributeNotFound.into());
         }
         ctx.attr().check_dataver(self.dataver.get())?;
@@ -149,7 +179,7 @@ impl Handler for Deploy {
     }
 
     fn bump_dataver(&self, ctx: impl MatchContext) {
-        if matches!(ctx.cluster(), None | Some(ID)) {
+        if matches!(ctx.cluster(), None | Some(ID) | Some(MAILBOX_ID)) {
             self.dataver.changed();
         }
     }
@@ -173,6 +203,10 @@ mod tests {
         assert!(!access(REQUEST).is_ok(Access::WRITE, Privilege::VIEW));
         assert!(access(REQUEST).is_ok(Access::WRITE, Privilege::OPERATE));
         assert!(access(REQUEST).is_ok(Access::WRITE, Privilege::ADMIN));
+        let mailbox = MAILBOX.attributes.iter().find(|a| a.id == OCTET_STRING).unwrap().access;
+        assert!(mailbox.is_ok(Access::READ, Privilege::VIEW));
+        assert!(!mailbox.is_ok(Access::WRITE, Privilege::VIEW));
+        assert!(mailbox.is_ok(Access::WRITE, Privilege::OPERATE));
     }
 
     #[test]

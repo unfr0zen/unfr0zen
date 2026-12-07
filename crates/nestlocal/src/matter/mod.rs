@@ -466,10 +466,11 @@ fn note_shape<S: rs_matter::persist::KvBlobStoreAccess>(
 ) -> bool {
     let path = storage.join(SHAPE_FILE);
     let mut now = format!("{network} {shape:?} {endpoints:?}");
-    // The theme endpoint also advertises the deployment cluster. A node
-    // already serving theme selection needs controllers to inspect it again.
+    // The theme endpoint also advertises the deployment clusters (2: with the
+    // Unit Testing mailbox). Whenever they change, a node already serving
+    // theme selection needs controllers to inspect it again.
     if shape.themes {
-        now.push_str(" theme-deployment:1");
+        now.push_str(" theme-deployment:2");
     }
     if std::fs::read_to_string(&path).is_ok_and(|before| before == now) {
         return false;
@@ -1002,7 +1003,13 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
         endpoints.push(Endpoint::new(
             extras::THEME,
             devices!(DEV_TYPE_MODE_SELECT),
-            clusters!(desc::DescHandler::CLUSTER, Screen::CLUSTER, Labels::CLUSTER, theme_deploy::CLUSTER),
+            clusters!(
+                desc::DescHandler::CLUSTER,
+                Screen::CLUSTER,
+                Labels::CLUSTER,
+                theme_deploy::CLUSTER,
+                theme_deploy::MAILBOX
+            ),
         ));
     }
     for id in heat_pump.endpoints() {
@@ -1255,7 +1262,7 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag>(
                 })),
             )
             .chain(
-                |e, c| e == extras::THEME && c == theme_deploy::CLUSTER.id,
+                |e, c| e == extras::THEME && (c == theme_deploy::CLUSTER.id || c == theme_deploy::MAILBOX.id),
                 Async(theme_deploy::Deploy::new(Dataver::new_rand(&mut rand), nest.bridge.clone())),
             )
             .chain(

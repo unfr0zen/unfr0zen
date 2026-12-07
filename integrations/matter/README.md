@@ -2,8 +2,7 @@
 
 Thermostats with theme support expose the vendor-specific theme deployment
 cluster `0xFFF1FC01` on endpoint 50. Theme selection on the standard Mode Select
-cluster is independent of this extension. The deployment cluster has these
-attributes:
+cluster is independent of it. The deployment cluster has these attributes:
 
 | ID  | Name     | Type                        | Access |
 | --- | -------- | --------------------------- | ------ |
@@ -15,6 +14,12 @@ Requests and replies use the fragmented theme RPC protocol. Each write is
 followed by a fresh read of Response; do not use a subscription cache for the
 reply. Deployment exchanges require CASE authentication and are isolated by
 fabric and controller node.
+
+Endpoint 50 also serves CHIP's Unit Testing cluster `0xFFF1FC05`, with only
+its octet string attribute `0x0019` (writable, reads back empty), for
+controllers that write only clusters they have a model for. A request written
+there goes to the same mailbox as one written to Request; read the reply from
+Response.
 
 ## Python Matter Server
 
