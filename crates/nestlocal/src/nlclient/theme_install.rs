@@ -24,6 +24,9 @@ const VERSION_LIMIT: usize = 32;
 // Filesystem blocks, staging metadata and the shared Lua modules.
 const DISK_RESERVE: u64 = 4 * 1024 * 1024;
 const SESSION: &str = "session.json";
+// A transfer no client has resumed for this long lost its client (an
+// integration removed mid-install); a new job may take its place.
+const ABANDONED: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 const MANAGED: &str = ".marketplace";
 const RESERVED: &[&str] = &["stock", "common"];
 const RELEASE_KEY: &str = include_str!("../../../../utils/themes/release.pub");
@@ -158,7 +161,7 @@ fn managed(root: &Path, id: &str) -> Option<(PathBuf, Manifest)> {
 fn local(root: &Path, id: &str) -> bool {
     theme::theme_id(id)
         && !RESERVED.contains(&id)
-        && fs::symlink_metadata(root.join(id)).is_ok()
+        && root.join(id).join("theme.lua").is_file()
         && managed(root, id).is_none()
 }
 
@@ -239,7 +242,9 @@ fn signature(manifest: &str, signature: &str, public_key: &[u8]) -> Result<Manif
 fn unpack(package: &Path, dest: &Path, manifest: &Manifest) -> Result<(), String> {
     let gz = flate2::read::GzDecoder::new(File::open(package).map_err(err)?);
     // Each member has a header and at most 511 bytes of padding.
-    let mut archive = tar::Archive::new(gz.take(UNPACKED_LIMIT + (FILE_LIMIT as u64 + 4) * 1024));
+    // Each member's header and padding, the end blocks, and the zeros that
+    // pad a tar to its 10 KiB record (Python's tarfile writes them).
+    let mut archive = tar::Archive::new(gz.take(UNPACKED_LIMIT + (FILE_LIMIT as u64 + 4) * 1024 + 10 * 1024));
     let mut seen = HashSet::new();
     let mut total = 0u64;
     for entry in archive.entries().map_err(err)?.raw(true) {
@@ -368,6 +373,12 @@ impl Installer {
         sync_dir(&self.work).map_err(err)
     }
 
+    /// Whether the receiving transfer has had no chunk for ABANDONED.
+    fn abandoned(&self) -> bool {
+        let last = fs::metadata(self.package()).or_else(|_| fs::metadata(self.work.join(SESSION)));
+        last.and_then(|m| m.modified()).ok().and_then(|time| time.elapsed().ok()).is_some_and(|idle| idle >= ABANDONED)
+    }
+
     fn offset(&self) -> u64 {
         fs::metadata(self.package()).map_or(0, |m| m.len())
     }
@@ -415,7 +426,7 @@ impl Installer {
             }
             self.free_id(&manifest.id)?;
             if let Ok(s) = self.session() {
-                let s = self.reconcile(s)?;
+                let mut s = self.reconcile(s)?;
                 if s.job == job {
                     if s.manifest != manifest {
                         return Err("job already has a different package".into());
@@ -423,7 +434,12 @@ impl Installer {
                     return Ok(self.report(&self.reconcile(s)?));
                 }
                 if s.state == "receiving" {
-                    return Err("another job is receiving".into());
+                    if !self.abandoned() {
+                        return Err("another job is receiving".into());
+                    }
+                    s.state = "cancelled".into();
+                    self.save(&s)?;
+                    self.clear_transfer()?;
                 }
                 self.archive(&s)?;
             }
@@ -452,6 +468,11 @@ impl Installer {
         }
         if op == "status" {
             if let Ok(receipt) = read_json::<ManageJob>(&self.receipt(job)) {
+                // Status only reports: an unfinished command runs again only
+                // when its client repeats it.
+                if !receipt.complete {
+                    return Err(format!("{} not finished; repeat it with the same job", receipt.op));
+                }
                 return self.apply_manage(job, receipt, catalog);
             }
         }
@@ -637,6 +658,7 @@ impl Installer {
         }
         self.free_id(&m.id)?;
         self.switch(&m.id, &link)?;
+        self.prune(&m.id);
         if catalog.active_id() == m.id {
             if let Err(e) = catalog.pick_id(&m.id) {
                 crate::logf!("theme: could not reload installed revision: {e}");
@@ -644,6 +666,30 @@ impl Installer {
         }
         let _ = fs::remove_dir_all(staging);
         Ok(())
+    }
+
+    /// Keeps a managed theme's live revision and the one it rolls back to;
+    /// older revisions would only use up the managed storage limit.
+    fn prune(&self, id: &str) {
+        let Some((_, live)) = managed(&self.root, id) else {
+            return;
+        };
+        let kept = previous(&self.root, id, &live).map(|(_, m)| m.sha256);
+        let versions = self.work.join(id);
+        let Ok(entries) = fs::read_dir(&versions) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name == live.sha256 || kept.as_deref() == Some(name) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if let Err(e) = fs::remove_dir_all(entry.path()) {
+                crate::logf!("theme: cannot prune revision {id}/{name}: {e}");
+            }
+        }
+        let _ = sync_dir(&versions);
     }
 
     /// The renderer reports load/draw failure for a pinned managed revision.
@@ -812,7 +858,12 @@ impl Installer {
                     if current.as_deref() == Some(&receipt.before) {
                         fs::remove_file(self.root.join(id)).map_err(err)?;
                         sync_dir(&self.root).map_err(err)?;
-                    } else if receipt.before.is_empty() && current.is_none() && local(&self.root, id) {
+                    } else if receipt.before.is_empty()
+                        && current.is_none()
+                        && fs::symlink_metadata(self.root.join(id)).is_ok()
+                    {
+                        // Checked as a local theme when requested; a removal
+                        // cut short may have taken its theme.lua already.
                         remove_local(&self.root, id)?;
                     } else if fs::symlink_metadata(self.root.join(id)).is_ok() {
                         return Err("theme changed since removal request".into());
@@ -1240,6 +1291,59 @@ mod tests {
     }
 
     #[test]
+    fn an_abandoned_transfer_gives_way_to_a_new_job() {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = Catalog::default();
+        let service = installer(root.path());
+        let (first, _) = package("market", "1", &[("theme.lua", b"name = \"First\"")]);
+        let (second, _) = package("other", "1", &[("theme.lua", b"name = \"Other\"")]);
+        assert_eq!(service.request(&begin(JOB, &first), &catalog)["state"], "receiving");
+        assert_eq!(service.request(&begin(JOB2, &second), &catalog)["error"], "another job is receiving");
+        let stale = std::time::SystemTime::now() - ABANDONED - std::time::Duration::from_secs(60);
+        File::options().write(true).open(service.package()).unwrap().set_modified(stale).unwrap();
+        assert_eq!(service.request(&begin(JOB2, &second), &catalog)["state"], "receiving");
+        // The abandoned job's client, if it ever returns, learns it was cancelled.
+        assert_eq!(service.request(&begin(JOB, &first), &catalog)["state"], "cancelled");
+    }
+
+    #[test]
+    fn status_reports_an_unfinished_command_without_running_it() {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = Catalog::default();
+        let service = installer(root.path());
+        let receipt = ManageJob {
+            op: "activate".into(),
+            id: "stock".into(),
+            before: String::new(),
+            sha256: String::new(),
+            complete: false,
+        };
+        fs::create_dir_all(service.receipt(JOB).parent().unwrap()).unwrap();
+        atomic_json(&service.receipt(JOB), &receipt).unwrap();
+        let status = service.request(&json!({"op":"status","job":JOB}), &catalog);
+        assert_eq!(status["error"], "activate not finished; repeat it with the same job");
+        assert!(!read_json::<ManageJob>(&service.receipt(JOB)).unwrap().complete);
+    }
+
+    #[test]
+    fn updates_keep_only_the_live_and_rollback_revisions() {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = Catalog::default();
+        let service = installer(root.path());
+        let (m1, b1) = package("market", "1", &[("theme.lua", b"name = \"One\"")]);
+        let (m2, b2) = package("market", "2", &[("theme.lua", b"name = \"Two\"")]);
+        let (m3, b3) = package("market", "3", &[("theme.lua", b"name = \"Three\"")]);
+        for (job, m, b) in [(JOB, &m1, &b1), (JOB2, &m2, &b2), (JOB3, &m3, &b3)] {
+            assert_eq!(install(&service, &catalog, job, m, b)["state"], "installed");
+        }
+        let versions = service.work.join("market");
+        assert!(!versions.join(&m1.sha256).exists());
+        assert!(versions.join(&m2.sha256).exists());
+        assert!(versions.join(&m3.sha256).exists());
+        assert_eq!(previous(root.path(), "market", &m3).unwrap().1, m2);
+    }
+
+    #[test]
     fn local_themes_can_be_removed_but_stock_and_the_active_theme_cannot() {
         let root = tempfile::tempdir().unwrap();
         let catalog = Catalog::default();
@@ -1270,6 +1374,12 @@ mod tests {
         assert_eq!(remove(JOB3, "linked")["state"], "removed");
         assert!(fs::symlink_metadata(root.path().join("linked")).is_err());
         assert!(elsewhere.path().join("theme.lua").is_file());
+
+        // A shared folder that is not a theme is never removed.
+        fs::create_dir(root.path().join("fonts")).unwrap();
+        fs::write(root.path().join("fonts/shared.ttf"), b"font").unwrap();
+        assert_eq!(remove(JOB, "fonts")["state"], "error");
+        assert!(root.path().join("fonts/shared.ttf").is_file());
 
         // A broken marketplace link lists as local and is deletable too.
         std::os::unix::fs::symlink(".marketplace/broken/0/broken", root.path().join("broken")).unwrap();
