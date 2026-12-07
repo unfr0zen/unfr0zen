@@ -26,7 +26,7 @@ pub use nestlocal::radio::wakeup;
 pub use ota::busy as updating;
 mod zcl;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -36,7 +36,7 @@ use crate::thermostat::bridge::Bridge;
 use crate::{logf, system::clock};
 
 use clusters::{Nest, THERMOSTAT, THERMOSTAT_ENDPOINT, TIME};
-use ezsp::{id, status, Aps, Callback, Ezsp, Incoming, Network, Reader};
+use ezsp::{id, status, Aps, Callback, Ezsp, Incoming, Neighbor, Network, Reader, Sent};
 use zcl::Value;
 
 /// Home Automation, and where reports go: the coordinator's first endpoint.
@@ -62,6 +62,9 @@ const FULL_REPORT: Duration = Duration::from_secs(600);
 const GET_WEEKLY_SCHEDULE_RESPONSE: u8 = 0x00;
 const FIRST_REPORT: Duration = Duration::from_secs(10);
 const JOIN_RETRY: Duration = Duration::from_secs(30);
+/// How long after joining the coordinator's messages, and the delivery of
+/// the answers, are logged: its interview of the unit.
+const INTERVIEW: Duration = Duration::from_secs(5 * 60);
 /// How long a unit on no network looks for one by itself, from when Zigbee
 /// starts or the unit leaves its network: after that only a pairing request
 /// from the settings menu looks again, so a unit left unpaired neither
@@ -72,6 +75,15 @@ const JOIN_WINDOW: Duration = Duration::from_secs(15 * 60);
 const REJOIN_AFTER_LEAVE: Duration = Duration::from_secs(10);
 /// How long an answer waits for the radio to free a packet buffer.
 const ANSWER_RETRY: Duration = Duration::from_secs(2);
+/// How many report frames may await their delivery at once: a full report
+/// sent all at once stalls the link to the coordinator, both ways, until
+/// the stack gives up on it.
+const REPORTS_IN_FLIGHT: usize = 2;
+/// How long a report frame counts as awaiting its delivery without a
+/// result: longer than the stack's retries take.
+const REPORT_EXPIRY: Duration = Duration::from_secs(30);
+/// sendUnicast's tag for report frames, which messageSentHandler returns.
+const REPORT_TAG: u8 = 1;
 /// UTCTime's zero, 2000-01-01 UTC, in seconds since 1970.
 const ZIGBEE_EPOCH: u64 = 946_684_800;
 const NO_TIME: u32 = 0xFFFF_FFFF;
@@ -215,6 +227,8 @@ fn run(
         boost_step: None,
         time_asked: None,
         next_time: Instant::now() + FIRST_REPORT,
+        interview_until: None,
+        in_flight: VecDeque::new(),
     };
     let mut asked = false;
     crate::nlclient::settings_ui::status(
@@ -286,6 +300,7 @@ fn run(
             }
             attempt.deadline = None;
             crate::nlclient::settings_ui::status("zigbee", "Paired successfully");
+            server.interview_until = Some(Instant::now() + INTERVIEW);
             server.next_full = Instant::now() + FIRST_REPORT;
             server.next_time = server.next_full;
             keep(&mut ezsp, store);
@@ -316,6 +331,7 @@ fn run(
         if up && Instant::now() >= server.next_full {
             server.report(&mut ezsp, nest, true)?;
             keep(&mut ezsp, store);
+            log_links(&mut ezsp);
         }
         if up && Instant::now() >= server.next_time {
             server.ask_time(&mut ezsp)?;
@@ -351,6 +367,30 @@ fn keep(ezsp: &mut Ezsp, store: &Path) {
     });
     if let Err(e) = kept {
         logf!("zigbee: keeping the network: {e}");
+    }
+}
+
+/// Logs the unit's neighbours on one line: each one's short ID, the average
+/// LQI of what the unit hears from it, and the link costs of hearing it and
+/// of it hearing the unit (1 best, 7 worst; out cost 0: it has not said).
+fn log_links(ezsp: &mut Ezsp) {
+    let links = (|| {
+        let count = Reader(&ezsp.command(id::NEIGHBOR_COUNT, &[])?).u8()?;
+        let mut links = Vec::new();
+        for index in 0..count {
+            let answer = ezsp.command(id::GET_NEIGHBOR, &[index])?;
+            let mut r = Reader(&answer);
+            if r.u8()? == status::SUCCESS {
+                let n = Neighbor::read(&mut r)?;
+                links.push(format!("{:#06x} LQI {} cost {}/{}", n.node, n.lqi, n.in_cost, n.out_cost));
+            }
+        }
+        Ok::<_, String>(links)
+    })();
+    match links {
+        Ok(links) if links.is_empty() => logf!("zigbee: links: no neighbours"),
+        Ok(links) => logf!("zigbee: links (in/out cost): {}", links.join(", ")),
+        Err(e) => logf!("zigbee: reading the neighbours: {e}"),
     }
 }
 
@@ -432,18 +472,15 @@ fn configure(ezsp: &mut Ezsp, nest: &Nest) -> Result<(), String> {
 
 /// Joins the strongest network that permits joining, as a router, the way a
 /// Zigbee 3.0 device does: the global link key, then the network key from
-/// the trust centre, encrypted. Requests an individual trust-centre link key
-/// so the router can authenticate other devices' joining notifications.
-/// False when none permits joining.
+/// the trust centre, encrypted, then a trust-centre link key of the unit's
+/// own (update_trust_center_link_key). False when none permits joining, or
+/// when the unit left again.
 fn join(ezsp: &mut Ezsp, ui_deadline: Option<Instant>) -> Result<bool, String> {
     const HAVE_PRECONFIGURED_KEY: u16 = 0x0100;
     const REQUIRE_ENCRYPTED_KEY: u16 = 0x0800;
-    const GET_LINK_KEY_WHEN_JOINING: u16 = 0x0400;
     const TRUST_CENTER_GLOBAL_LINK_KEY: u16 = 0x0004;
     let mut security =
-        (HAVE_PRECONFIGURED_KEY | REQUIRE_ENCRYPTED_KEY | GET_LINK_KEY_WHEN_JOINING | TRUST_CENTER_GLOBAL_LINK_KEY)
-            .to_le_bytes()
-            .to_vec();
+        (HAVE_PRECONFIGURED_KEY | REQUIRE_ENCRYPTED_KEY | TRUST_CENTER_GLOBAL_LINK_KEY).to_le_bytes().to_vec();
     security.extend(GLOBAL_LINK_KEY);
     security.extend([0; 16]); // no network key yet
     security.push(0); // its sequence number
@@ -462,6 +499,9 @@ fn join(ezsp: &mut Ezsp, ui_deadline: Option<Instant>) -> Result<bool, String> {
     scan.push(3); // about 120 ms a channel
     ezsp.expect(id::START_SCAN, &scan)?;
     let mut found: Option<(Network, u8)> = None;
+    // By PAN and channel: its stack profile, the beacons heard, those
+    // permitting joins, and the strongest signal (dBm).
+    let mut heard: BTreeMap<(u16, u8), (u8, u32, u32, i8)> = BTreeMap::new();
     let deadline = ui_deadline
         .map_or(Instant::now() + Duration::from_secs(15), |end| end.min(Instant::now() + Duration::from_secs(15)));
     'scan: while Instant::now() < deadline {
@@ -474,7 +514,16 @@ fn join(ezsp: &mut Ezsp, ui_deadline: Option<Instant>) -> Result<bool, String> {
                 id::NETWORK_FOUND_HANDLER => {
                     let mut r = Reader(&callback.params);
                     let network = Network::read(&mut r)?;
-                    let lqi = r.u8()?;
+                    let (lqi, rssi) = (r.u8()?, r.u8()? as i8);
+                    let pan = heard.entry((network.pan_id, network.channel)).or_insert((
+                        network.stack_profile,
+                        0,
+                        0,
+                        i8::MIN,
+                    ));
+                    pan.1 += 1;
+                    pan.2 += u32::from(network.allowing_join);
+                    pan.3 = pan.3.max(rssi);
                     if network.allowing_join
                         && network.stack_profile == 2
                         && found.as_ref().is_none_or(|(_, best)| lqi > *best)
@@ -487,6 +536,12 @@ fn join(ezsp: &mut Ezsp, ui_deadline: Option<Instant>) -> Result<bool, String> {
                 _ => {}
             }
         }
+    }
+    for ((pan_id, channel), (profile, beacons, permitting, rssi)) in heard {
+        logf!(
+            "zigbee: found PAN {pan_id:#06x} on channel {channel} (stack profile {profile}): {beacons} beacons, \
+             {permitting} permitting joins, strongest {rssi} dBm"
+        );
     }
     let Some((network, lqi)) = found else {
         return Ok(false);
@@ -503,7 +558,104 @@ fn join(ezsp: &mut Ezsp, ui_deadline: Option<Instant>) -> Result<bool, String> {
     params.push(network.update_id);
     params.extend(0u32.to_le_bytes()); // channels: the stack's
     ezsp.expect(id::JOIN_NETWORK, &params)?;
-    wait_for_network_until(ezsp, ui_deadline)
+    Ok(wait_for_network_until(ezsp, ui_deadline)? && update_trust_center_link_key(ezsp)?)
+}
+
+/// What a zigbeeKeyEstablishmentHandler status means for the exchange of
+/// the global link key for the unit's own (EmberKeyStatus).
+#[derive(Debug, PartialEq)]
+enum KeyExchange {
+    /// Not the end of the exchange: the trust centre sent a key, which is
+    /// still to be verified (0x03), or a status before that. Every exchange
+    /// ends with one of the others.
+    Pending,
+    /// The trust centre verified the key: the unit's own from now on.
+    Verified,
+    /// The trust centre predates Zigbee 3.0 (R21) and has no key to give:
+    /// the global key stays.
+    PreR21,
+    Failed,
+}
+
+fn key_exchange(status: u8) -> KeyExchange {
+    const TRUST_CENTER_LINK_KEY_ESTABLISHED: u8 = 0x03;
+    const TRUST_CENTER_IS_PRE_R21: u8 = 0x1E;
+    const VERIFY_LINK_KEY_SUCCESS: u8 = 0x65;
+    match status {
+        ..=TRUST_CENTER_LINK_KEY_ESTABLISHED => KeyExchange::Pending,
+        VERIFY_LINK_KEY_SUCCESS => KeyExchange::Verified,
+        TRUST_CENTER_IS_PRE_R21 => KeyExchange::PreR21,
+        _ => KeyExchange::Failed,
+    }
+}
+
+/// Exchanges the global link key for one of the unit's own, as a Zigbee 3.0
+/// device does once joined (Base Device Behavior, and Silabs' network
+/// steering): the stack reads the trust centre's stack revision from its
+/// node descriptor, and only from an R21 or later one asks for a key and
+/// verifies it. With a trust centre older than R21 the unit keeps the
+/// global key; when the exchange fails it leaves. Callbacks for others,
+/// such as the coordinator's first questions, are put back for the server
+/// when the unit stays. False when the unit left.
+fn update_trust_center_link_key(ezsp: &mut Ezsp) -> Result<bool, String> {
+    /// bdbcTCLinkKeyExchangeAttemptsMax: for each of the node descriptor,
+    /// key request and key verification.
+    const ATTEMPTS: u8 = 3;
+    /// How long the whole exchange may take: longer than the stack's
+    /// attempts at each step, which end in a final status. Leaving before
+    /// that has the stack refuse the next join's exchange as one running.
+    const EXCHANGE: Duration = Duration::from_secs(30);
+    if let Err(e) = ezsp.expect(id::UPDATE_TC_LINK_KEY, &[ATTEMPTS]) {
+        logf!("zigbee: asking the trust centre for a link key: {e}; leaving the network");
+        return leave(ezsp);
+    }
+    let deadline = Instant::now() + EXCHANGE;
+    let mut others = Vec::new();
+    let outcome = 'exchange: loop {
+        if Instant::now() >= deadline {
+            break None;
+        }
+        if !ezsp.wait(Duration::from_secs(1)) {
+            continue;
+        }
+        while let Some(callback) = ezsp.callback()? {
+            match callback.id {
+                id::ZIGBEE_KEY_ESTABLISHMENT_HANDLER => {
+                    let mut r = Reader(&callback.params);
+                    let (_partner, status) = (r.bytes(8)?, r.u8()?);
+                    match key_exchange(status) {
+                        KeyExchange::Pending => logf!("zigbee: link key exchange: status {status:#04x}"),
+                        done => break 'exchange Some((done, status)),
+                    }
+                }
+                id::STACK_STATUS_HANDLER if callback.params.first() == Some(&status::NETWORK_DOWN) => {
+                    logf!("zigbee: left the network during the link key exchange");
+                    return Ok(false);
+                }
+                _ => others.push(callback),
+            }
+        }
+    };
+    match outcome {
+        Some((KeyExchange::Verified, _)) => {
+            logf!("zigbee: the trust centre gave the unit a link key of its own");
+            ezsp.hold(others);
+            Ok(true)
+        }
+        Some((KeyExchange::PreR21, _)) => {
+            logf!("zigbee: the trust centre predates Zigbee 3.0: keeping the global link key");
+            ezsp.hold(others);
+            Ok(true)
+        }
+        Some((_, status)) => {
+            logf!("zigbee: the trust centre link key exchange failed (status {status:#04x}); leaving the network");
+            leave(ezsp)
+        }
+        None => {
+            logf!("zigbee: the trust centre did not finish the link key exchange; leaving the network");
+            leave(ezsp)
+        }
+    }
 }
 
 /// Leaves the network the radio is on, or forgets one it kept but cannot
@@ -582,14 +734,55 @@ struct Server {
     /// When to ask for the time: a minute after a read that got no time,
     /// else clock::RECHECK.
     next_time: Instant,
+    /// Until when the coordinator's interview after joining is logged.
+    interview_until: Option<Instant>,
+    /// When each report frame awaiting its delivery went out, oldest first.
+    in_flight: VecDeque<Instant>,
 }
 
 impl Server {
     fn callback(&mut self, ezsp: &mut Ezsp, nest: &Nest, ota: &mut ota::Ota, callback: Callback) -> Result<(), String> {
-        if callback.id != id::INCOMING_MESSAGE_HANDLER {
-            return Ok(());
+        let interview = self.interview_until.is_some_and(|end| Instant::now() < end);
+        match callback.id {
+            id::INCOMING_MESSAGE_HANDLER => {}
+            // Every message that did not arrive (no route, or no
+            // acknowledgement from its destination), and during the
+            // interview every one that did.
+            id::MESSAGE_SENT_HANDLER => {
+                let sent = Sent::read(&callback.params)?;
+                if sent.tag == REPORT_TAG {
+                    self.in_flight.pop_front();
+                }
+                if sent.status != status::SUCCESS {
+                    logf!(
+                        "zigbee: not delivered to {:#06x}, cluster {:#06x}: status {:#04x}",
+                        sent.destination,
+                        sent.aps.cluster,
+                        sent.status
+                    );
+                } else if interview {
+                    logf!(
+                        "zigbee: interview: delivered to {:#06x}, cluster {:#06x}",
+                        sent.destination,
+                        sent.aps.cluster
+                    );
+                }
+                return Ok(());
+            }
+            _ => return Ok(()),
         }
         let message = Incoming::read(&callback.params)?;
+        if interview {
+            logf!(
+                "zigbee: interview: from {:#06x} (LQI {}, RSSI {} dBm), cluster {:#06x} to endpoint {}: {:02x?}",
+                message.sender,
+                message.lqi,
+                message.rssi,
+                message.aps.cluster,
+                message.aps.destination_endpoint,
+                message.payload
+            );
+        }
         if message.aps.cluster == TIME && message.aps.destination_endpoint == THERMOSTAT_ENDPOINT {
             self.time_answer(nest, &message.payload);
         }
@@ -637,12 +830,17 @@ impl Server {
                     .take_while(|&n| zcl::report(0, cluster, &rest[..n]).len() <= zcl::MAX_FRAME)
                     .last()
                     .unwrap_or(1);
-                self.sequence = self.sequence.wrapping_add(1);
-                let report = zcl::report(self.sequence, cluster, &rest[..fit]);
-                if !send(ezsp, (COORDINATOR, COORDINATOR_ENDPOINT), endpoint, cluster, &report)? {
+                if !self.room() {
                     self.pending = true;
                     return Ok(());
                 }
+                self.sequence = self.sequence.wrapping_add(1);
+                let report = zcl::report(self.sequence, cluster, &rest[..fit]);
+                if !send_tagged(ezsp, (COORDINATOR, COORDINATOR_ENDPOINT), endpoint, cluster, &report, REPORT_TAG)? {
+                    self.pending = true;
+                    return Ok(());
+                }
+                self.in_flight.push_back(Instant::now());
                 for (a, v) in &rest[..fit] {
                     self.reported.insert((endpoint, cluster, *a), v.clone());
                 }
@@ -652,16 +850,32 @@ impl Server {
         let week = nest.week();
         if week != self.week {
             for response in &week {
-                self.sequence = self.sequence.wrapping_add(1);
-                let frame = zcl::server_command_out(self.sequence, GET_WEEKLY_SCHEDULE_RESPONSE, response);
-                if !send(ezsp, (COORDINATOR, COORDINATOR_ENDPOINT), THERMOSTAT_ENDPOINT, THERMOSTAT, &frame)? {
+                if !self.room() {
                     self.pending = true;
                     return Ok(());
                 }
+                self.sequence = self.sequence.wrapping_add(1);
+                let frame = zcl::server_command_out(self.sequence, GET_WEEKLY_SCHEDULE_RESPONSE, response);
+                let to = (COORDINATOR, COORDINATOR_ENDPOINT);
+                if !send_tagged(ezsp, to, THERMOSTAT_ENDPOINT, THERMOSTAT, &frame, REPORT_TAG)? {
+                    self.pending = true;
+                    return Ok(());
+                }
+                self.in_flight.push_back(Instant::now());
             }
             self.week = week;
         }
         Ok(())
+    }
+
+    /// Whether another report frame may go out now (REPORTS_IN_FLIGHT); one
+    /// whose delivery result never came stops counting after REPORT_EXPIRY.
+    fn room(&mut self) -> bool {
+        let now = Instant::now();
+        while self.in_flight.front().is_some_and(|sent| now.duration_since(*sent) >= REPORT_EXPIRY) {
+            self.in_flight.pop_front();
+        }
+        self.in_flight.len() < REPORTS_IN_FLIGHT
     }
 
     /// Reads the coordinator's Time and LocalTime attributes.
@@ -742,7 +956,19 @@ fn answer(nest: &Nest, message: &Incoming) -> (u8, Vec<Vec<u8>>) {
 
 /// A ZCL frame from one of the unit's endpoints to a node's endpoint,
 /// acknowledged and routed. False when the radio has no room for it yet.
-fn send(ezsp: &mut Ezsp, (node, to): (u16, u8), from: u8, cluster: u16, frame: &[u8]) -> Result<bool, String> {
+fn send(ezsp: &mut Ezsp, to: (u16, u8), from: u8, cluster: u16, frame: &[u8]) -> Result<bool, String> {
+    send_tagged(ezsp, to, from, cluster, frame, 0)
+}
+
+/// send, with a tag that messageSentHandler returns with the result.
+fn send_tagged(
+    ezsp: &mut Ezsp,
+    (node, to): (u16, u8),
+    from: u8,
+    cluster: u16,
+    frame: &[u8],
+    tag: u8,
+) -> Result<bool, String> {
     const DIRECT: u8 = 0x00;
     const RETRY: u16 = 0x0040;
     const ENABLE_ROUTE_DISCOVERY: u16 = 0x0100;
@@ -757,7 +983,7 @@ fn send(ezsp: &mut Ezsp, (node, to): (u16, u8), from: u8, cluster: u16, frame: &
     let mut params = vec![DIRECT];
     params.extend(node.to_le_bytes());
     aps.write(&mut params);
-    params.push(0); // message tag
+    params.push(tag);
     params.push(frame.len() as u8);
     params.extend_from_slice(frame);
     match ezsp.command(id::SEND_UNICAST, &params)?.first() {
@@ -825,6 +1051,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_key_exchange_ends_verified_or_with_a_pre_r21_trust_centre_and_fails_otherwise() {
+        assert_eq!(key_exchange(0x03), KeyExchange::Pending);
+        assert_eq!(key_exchange(0x01), KeyExchange::Pending);
+        assert_eq!(key_exchange(0x65), KeyExchange::Verified);
+        assert_eq!(key_exchange(0x1E), KeyExchange::PreR21);
+        // Timeout, verification failures, no key from the trust centre.
+        for status in [0x04, 0x64, 0x33, 0x08] {
+            assert_eq!(key_exchange(status), KeyExchange::Failed, "{status:#04x}");
+        }
+    }
+
+    #[test]
+    fn report_frames_in_flight_are_capped_and_stop_counting_without_a_result() {
+        let mut server = Server {
+            sequence: 0,
+            reported: BTreeMap::new(),
+            next_full: Instant::now(),
+            pending: false,
+            week: Vec::new(),
+            boost_step: None,
+            time_asked: None,
+            next_time: Instant::now(),
+            interview_until: None,
+            in_flight: VecDeque::new(),
+        };
+        assert!(server.room());
+        server.in_flight.extend([Instant::now(); REPORTS_IN_FLIGHT]);
+        assert!(!server.room());
+        server.in_flight.pop_front(); // a delivery result
+        assert!(server.room());
+        server.in_flight.push_back(Instant::now());
+        assert!(!server.room());
+        server.in_flight = [Instant::now() - REPORT_EXPIRY; REPORTS_IN_FLIGHT].into();
+        assert!(server.room());
+        assert!(server.in_flight.is_empty());
+    }
+
+    #[test]
     fn the_coordinators_time_sets_the_clock_when_it_is_the_answer_to_the_last_ask() {
         let nest = Nest::new(crate::thermostat::bridge::tests::test_bridge());
         let mut server = Server {
@@ -836,6 +1100,8 @@ mod tests {
             boost_step: None,
             time_asked: Some((SystemTime::now(), 9)),
             next_time: Instant::now(),
+            interview_until: None,
+            in_flight: VecDeque::new(),
         };
         // Now, as the coordinator would have it: the clock is not off, and
         // the answer counts.
@@ -873,6 +1139,8 @@ mod tests {
                 destination_endpoint: 0xFF,
                 ..Aps::default()
             },
+            lqi: 0xff,
+            rssi: -40,
             sender: COORDINATOR,
             payload: payload.to_vec(),
         };

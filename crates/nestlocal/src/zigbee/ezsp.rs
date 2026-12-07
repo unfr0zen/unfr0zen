@@ -7,6 +7,7 @@
 //! nothing comes unasked: callbacks are read with the `callback` command
 //! while nHOST_INT says some are waiting.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use super::spi::Spi;
@@ -29,12 +30,17 @@ pub mod id {
     pub const GET_NODE_ID: u8 = 0x27;
     pub const GET_NETWORK_PARAMETERS: u8 = 0x28;
     pub const SEND_UNICAST: u8 = 0x34;
+    pub const MESSAGE_SENT_HANDLER: u8 = 0x3F;
     pub const INCOMING_MESSAGE_HANDLER: u8 = 0x45;
     pub const SET_CONFIGURATION_VALUE: u8 = 0x53;
     pub const SET_POLICY: u8 = 0x55;
     pub const INVALID_COMMAND: u8 = 0x58;
     pub const SET_INITIAL_SECURITY_STATE: u8 = 0x68;
     pub const GET_KEY: u8 = 0x6A;
+    pub const UPDATE_TC_LINK_KEY: u8 = 0x6C;
+    pub const GET_NEIGHBOR: u8 = 0x79;
+    pub const NEIGHBOR_COUNT: u8 = 0x7A;
+    pub const ZIGBEE_KEY_ESTABLISHMENT_HANDLER: u8 = 0x9B;
     pub const SET_VALUE: u8 = 0xAB;
 }
 
@@ -54,6 +60,8 @@ pub mod status {
 pub struct Ezsp {
     spi: Spi,
     sequence: u8,
+    /// Callbacks read early and put back, handed out before the radio's.
+    held: VecDeque<Callback>,
 }
 
 /// A callback the radio sent: its frame ID and parameters.
@@ -75,7 +83,7 @@ impl Ezsp {
                 crate::logf!("zigbee: selecting Zigbee: {e}");
             }
         }
-        let mut ezsp = Ezsp { spi, sequence: 0 };
+        let mut ezsp = Ezsp { spi, sequence: 0, held: VecDeque::new() };
         let answer = ezsp.command(id::VERSION, &[PROTOCOL]).map_err(|e| format!("EZSP version: {e}"))?;
         let mut r = Reader(&answer);
         let (protocol, _stack_type, stack) = (r.u8()?, r.u8()?, r.u16()?);
@@ -105,6 +113,9 @@ impl Ezsp {
 
     /// The next waiting callback, or None.
     pub fn callback(&mut self) -> Result<Option<Callback>, String> {
+        if let Some(callback) = self.held.pop_front() {
+            return Ok(Some(callback));
+        }
         if !self.spi.host_int() {
             return Ok(None);
         }
@@ -112,9 +123,15 @@ impl Ezsp {
         Ok((frame_id != id::NO_CALLBACKS).then_some(Callback { id: frame_id, params }))
     }
 
+    /// Puts back callbacks read before their handler was ready for them,
+    /// in the order they came.
+    pub fn hold(&mut self, callbacks: Vec<Callback>) {
+        self.held.extend(callbacks);
+    }
+
     /// Waits up to `timeout` for the radio to have something to say.
     pub fn wait(&mut self, timeout: Duration) -> bool {
-        self.spi.wait_host_int(timeout)
+        !self.held.is_empty() || self.spi.wait_host_int(timeout)
     }
 
     fn exchange(&mut self, frame_id: u8, params: &[u8]) -> Result<(u8, Vec<u8>), String> {
@@ -235,6 +252,9 @@ impl Network {
 pub struct Incoming {
     pub kind: u8,
     pub aps: Aps,
+    /// The last hop's link quality and signal strength (dBm).
+    pub lqi: u8,
+    pub rssi: i8,
     pub sender: u16,
     pub payload: Vec<u8>,
 }
@@ -244,11 +264,52 @@ impl Incoming {
         let mut r = Reader(params);
         let kind = r.u8()?;
         let aps = Aps::read(&mut r)?;
-        let (_lqi, _rssi) = (r.u8()?, r.u8()?);
+        let (lqi, rssi) = (r.u8()?, r.u8()? as i8);
         let sender = r.u16()?;
         let (_binding, _address) = (r.u8()?, r.u8()?);
         let len = r.u8()? as usize;
-        Ok(Incoming { kind, aps, sender, payload: r.bytes(len)?.to_vec() })
+        Ok(Incoming { kind, aps, lqi, rssi, sender, payload: r.bytes(len)?.to_vec() })
+    }
+}
+
+/// messageSentHandler's parameters: where a message went and whether it
+/// arrived (a unicast: acknowledged by its destination).
+#[derive(Debug, PartialEq)]
+pub struct Sent {
+    pub destination: u16,
+    pub aps: Aps,
+    /// The tag it was sent with.
+    pub tag: u8,
+    pub status: u8,
+}
+
+impl Sent {
+    pub fn read(params: &[u8]) -> Result<Sent, String> {
+        let mut r = Reader(params);
+        let _kind = r.u8()?;
+        let destination = r.u16()?;
+        let aps = Aps::read(&mut r)?;
+        let tag = r.u8()?;
+        Ok(Sent { destination, aps, tag, status: r.u8()? })
+    }
+}
+
+/// A neighbour table entry (EmberNeighborTableEntry): the average link
+/// quality of what the unit hears from it, and the link costs (1 best, 7
+/// worst) of hearing it and of it hearing the unit, 0 until it said.
+#[derive(Debug, PartialEq)]
+pub struct Neighbor {
+    pub node: u16,
+    pub lqi: u8,
+    pub in_cost: u8,
+    pub out_cost: u8,
+}
+
+impl Neighbor {
+    pub fn read(r: &mut Reader) -> Result<Neighbor, String> {
+        let (node, lqi, in_cost, out_cost) = (r.u16()?, r.u8()?, r.u8()?, r.u8()?);
+        let (_age, _eui64) = (r.u8()?, r.bytes(8)?);
+        Ok(Neighbor { node, lqi, in_cost, out_cost })
     }
 }
 
@@ -340,9 +401,35 @@ mod tests {
                 sequence: 0x2a
             }
         );
+        assert_eq!((m.lqi, m.rssi), (0xff, -48));
         assert_eq!((m.sender, m.payload), (0x0000, vec![0x00, 0x07, 0x00, 0x05, 0x00]));
         let mut out = Vec::new();
         m.aps.write(&mut out);
         assert_eq!(out, params[1..12]);
+    }
+
+    #[test]
+    fn a_message_sent_and_whether_it_arrived() {
+        let params = [
+            0x00, 0x00, 0x00, // direct, to 0x0000
+            0x04, 0x01, 0x01, 0x02, 0x01, 0x01, 0x40, 0x01, 0x00, 0x00, 0x07, // APS frame: Thermostat cluster
+            0x01, 0x66, // tag, delivery failed
+            0x02, 0x18, 0x07, // the message
+        ];
+        let sent = Sent::read(&params).unwrap();
+        assert_eq!((sent.destination, sent.aps.cluster, sent.tag, sent.status), (0x0000, 0x0201, 1, 0x66));
+        assert!(Sent::read(&params[..14]).is_err());
+    }
+
+    #[test]
+    fn a_neighbour_and_its_link_costs() {
+        // getNeighbor's answer after its status: short ID, LQI, in and out
+        // cost, age, EUI64.
+        let entry = [0x34, 0x12, 0xe6, 0x01, 0x03, 0x02, 1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(
+            Neighbor::read(&mut Reader(&entry)).unwrap(),
+            Neighbor { node: 0x1234, lqi: 0xe6, in_cost: 1, out_cost: 3 }
+        );
+        assert!(Neighbor::read(&mut Reader(&entry[..13])).is_err());
     }
 }
