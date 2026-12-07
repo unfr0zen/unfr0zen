@@ -43,7 +43,7 @@ use crate::{logf, nlclient::settings_ui, thermostat::bridge};
 
 /// Where the setup installs the themes (unfr0zen-core's common::scratch::THEMES),
 /// one directory each. A scratch volume wiped since leaves only stock.
-const INSTALLED: &str = "/media/scratch/.unfr0zen/themes";
+pub(super) const INSTALLED: &str = "/media/scratch/.unfr0zen/themes";
 
 /// The theme chosen in the THEMES settings entry, kept across restarts.
 const CHOSEN: &str = "/media/data/nestlocal.theme";
@@ -58,7 +58,7 @@ const NAME_LIMIT: usize = 64;
 const SOURCE_LIMIT: u64 = 256 << 10;
 
 /// Whether `name` can name a theme: its folder's name.
-fn theme_id(name: &str) -> bool {
+pub(super) fn theme_id(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= NAME_LIMIT
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -76,7 +76,7 @@ fn installed(root: &Path, name: &str) -> bool {
 /// The theme `name` as the THEMES settings entry shows it: the name its
 /// theme.lua gives it (a `name = "..."` line), where that is one the
 /// library takes and a line of the catalog can hold, else its folder's.
-fn label(root: &Path, name: &str) -> String {
+pub(super) fn label(root: &Path, name: &str) -> String {
     if name == STOCK {
         return "Stock".into();
     }
@@ -94,7 +94,7 @@ fn label(root: &Path, name: &str) -> String {
 
 /// The themes the THEMES settings entry offers: stock, then every theme under
 /// `root` in the order its folder lists them.
-fn themes(root: &Path) -> Vec<String> {
+pub(super) fn themes(root: &Path) -> Vec<String> {
     let mut out = vec![STOCK.to_string()];
     if let Ok(entries) = std::fs::read_dir(root) {
         out.extend(
@@ -145,6 +145,10 @@ impl Catalog {
         self.state.lock().unwrap().0.clone()
     }
 
+    pub fn active_id(&self) -> String {
+        self.state.lock().unwrap().1.clone()
+    }
+
     /// The label of the theme shown.
     pub fn shown(&self) -> String {
         let (offered, chosen) = &*self.state.lock().unwrap();
@@ -190,6 +194,10 @@ impl Catalog {
             let offered: Vec<_> = self.offered().into_iter().map(|(_, label)| label).collect();
             format!("no theme {name:?}; installed: {}", offered.join(", "))
         })?;
+        self.pick_id(&id)
+    }
+
+    pub(super) fn pick_id(&self, id: &str) -> Result<(), String> {
         self.wake.store(true, Ordering::SeqCst);
         settings_ui::publish("theme.request", id.as_bytes()).map_err(|e| e.to_string())
     }
@@ -236,6 +244,18 @@ fn select(root: &Path, name: &str) -> std::io::Result<()> {
     } else {
         settings_ui::publish("theme.native.enabled", b"1")
     }
+}
+
+/// A power loss while selecting a theme leaves the old or new complete ID.
+fn persist_choice(name: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = Path::new(CHOSEN);
+    let temp = path.with_extension("theme.tmp");
+    let mut file = std::fs::File::create(&temp)?;
+    file.write_all(name.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(temp, path)?;
+    std::fs::File::open(path.parent().unwrap())?.sync_all()
 }
 
 /// Offers the themes and serves the chosen one, from the buckets of the
@@ -312,16 +332,29 @@ pub fn start(store: Arc<Store>, serial: String, outdoor: Arc<Outdoor>) -> Arc<Ca
                 let name = name.trim();
                 // The theme shown picked again is loaded again.
                 if installed(root, name) && (name != theme || name != STOCK) {
+                    // Confirm a selection only after its durable ID and the
+                    // native settings state agree.
+                    let selected = persist_choice(name).and_then(|()| {
+                        if name != STOCK {
+                            publish(name, picked + 1, &weather)?;
+                        }
+                        select(root, name)
+                    });
+                    if let Err(e) = selected {
+                        logf!("theme: {e}");
+                        let _ = persist_choice(&theme);
+                        let _ = publish(&theme, picked, &weather);
+                        let _ = select(root, &theme);
+                        kept.wake.store(false, Ordering::SeqCst);
+                        continue;
+                    }
                     theme = name.to_string();
                     picked += 1;
-                    // The library is on only while its state names a theme:
-                    // the state first for a theme, and for stock select
-                    // alone, the state following below.
-                    let state = if theme == "stock" { Ok(()) } else { publish(&theme, picked, &weather) };
-                    if let Err(e) = std::fs::write(CHOSEN, &theme).and(state).and_then(|()| select(root, &theme)) {
+                    logf!("theme: {}", label(root, &theme));
+                    offered = listed(root);
+                    if let Err(e) = settings_ui::publish("theme.catalog", catalog(root, &offered).as_bytes()) {
                         logf!("theme: {e}");
                     }
-                    logf!("theme: {}", label(root, &theme));
                     kept.set(entries(root, &offered), &theme);
                     // A pick from MQTT lights the display now that the theme
                     // is in place: nlclient takes the request as it commits

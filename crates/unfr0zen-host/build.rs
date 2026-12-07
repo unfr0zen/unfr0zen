@@ -78,6 +78,7 @@ fn build_firmware(root: &Path) {
         root.join("crates/nestlocal"),
         root.join("crates/nestlocal-theme"),
         root.join("platform/common/theme"),
+        root.join("utils/themes/release.pub"),
         root.join("platform/common/zbwake"),
         root.join("platform/diamond3/zbwake"),
         root.join("platform/onyx/zbwake"),
