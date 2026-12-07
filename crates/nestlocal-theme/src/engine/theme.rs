@@ -495,6 +495,26 @@ impl Theme {
 
     /// Draws one frame; true while the theme is animating and wants another.
     pub fn draw(&self, painter: &mut dyn Painter, ui: &Ui) -> Result<bool, String> {
+        self.draw_inner(painter, ui, None)
+    }
+
+    /// Package validation also reports local assets that the live theme
+    /// would leave undrawn. Optional unit and service images may be absent.
+    pub fn validate_frame(&self, painter: &mut dyn Painter, ui: &Ui) -> Result<bool, String> {
+        let failure = RefCell::new(None);
+        let result = self.draw_inner(painter, ui, Some(&failure))?;
+        match failure.into_inner() {
+            Some(error) => Err(error),
+            None => Ok(result),
+        }
+    }
+
+    fn draw_inner(
+        &self,
+        painter: &mut dyn Painter,
+        ui: &Ui,
+        failure: Option<&RefCell<Option<String>>>,
+    ) -> Result<bool, String> {
         let started = Instant::now();
         let mut last = self.last.borrow_mut();
         let state = match last.as_ref() {
@@ -531,6 +551,7 @@ impl Theme {
                     saves: &saves,
                     layers: &self.layers,
                     images: &self.images,
+                    failure,
                 })?;
                 let result: LuaValue = self.draw.call((gfx, state))?;
                 Ok(matches!(result, LuaValue::Boolean(true)))
@@ -647,9 +668,19 @@ struct Gfx<'a> {
     /// The theme's layers and images (Theme's).
     layers: &'a RefCell<HashMap<String, f32>>,
     images: &'a RefCell<HashMap<String, bool>>,
+    /// Validation records failures even when Lua chooses to ignore them.
+    failure: Option<&'a RefCell<Option<String>>>,
 }
 
 impl Gfx<'_> {
+    fn asset_failure(&self, name: &str, error: &str) {
+        if !name.starts_with("unit:") && !name.starts_with("run:") {
+            if let Some(failure) = self.failure {
+                failure.borrow_mut().get_or_insert_with(|| format!("asset {name:?}: {error}"));
+            }
+        }
+    }
+
     /// The file of an image the theme names, or none for one of its own
     /// that cannot be drawn (`image_checked`, once for each, the reason
     /// logged): its place stays empty, as a unit image's another unit lacks.
@@ -657,7 +688,10 @@ impl Gfx<'_> {
         if name.len() > TEXT_LIMIT {
             return Err(mlua::Error::runtime("an image's name is too long"));
         }
-        let file = image_file(self.dir, name).map_err(mlua::Error::runtime)?;
+        let file = image_file(self.dir, name).map_err(|error| {
+            self.asset_failure(name, &error);
+            mlua::Error::runtime(error)
+        })?;
         if name.starts_with("unit:") || name.starts_with("run:") {
             return Ok(Some(file));
         }
@@ -667,11 +701,15 @@ impl Gfx<'_> {
             None => {
                 let checked = image_checked(self.dir, name);
                 if let Err(error) = &checked {
+                    self.asset_failure(name, error);
                     eprintln!("THEME Lua: {error}; not drawn");
                 }
                 *images.entry(name.to_string()).or_insert(checked.is_ok())
             }
         };
+        if !drawable {
+            self.asset_failure(name, "image could not be loaded");
+        }
         Ok(drawable.then_some(file))
     }
 }
@@ -894,8 +932,12 @@ fn dispatch(lua: &Lua, g: &mut Gfx<'_>, name: &str, args: mlua::MultiValue) -> m
     // Whether the image was drawn: one that cannot be loaded (a unit
     // image another unit lacks) leaves its place empty.
     method!("image", |_, g, (file, x, y, w, h, alpha): (String, f32, f32, f32, f32, Option<f32>)| {
-        let Some(file) = g.image(&file)? else { return Ok(false) };
-        Ok(g.painter.image(&file, x, y, w, h, alpha.unwrap_or(1.0).clamp(0.0, 1.0)).is_ok())
+        let Some(path) = g.image(&file)? else { return Ok(false) };
+        let result = g.painter.image(&path, x, y, w, h, alpha.unwrap_or(1.0).clamp(0.0, 1.0));
+        if let Err(error) = &result {
+            g.asset_failure(&file, error);
+        }
+        Ok(result.is_ok())
     });
     // A frame of a sprite sheet; returns the sheet's frame count, or
     // nothing when the image cannot be loaded (a unit image off the unit).
@@ -905,8 +947,12 @@ fn dispatch(lua: &Lua, g: &mut Gfx<'_>, name: &str, args: mlua::MultiValue) -> m
                 "a sprite sheet has a column at least, of frames a unit wide and high at least",
             ));
         }
-        let Some(file) = g.image(&file)? else { return Ok(None) };
-        Ok(g.painter.sprite(&file, frame, columns, w, h, x, y).ok())
+        let Some(path) = g.image(&file)? else { return Ok(None) };
+        let result = g.painter.sprite(&path, frame, columns, w, h, x, y);
+        if let Err(error) = &result {
+            g.asset_failure(&file, error);
+        }
+        Ok(result.ok())
     });
     // Another frame in `seconds`, the soonest asked for in a frame.
     method!("wake", |_, g, seconds: f64| {
@@ -962,7 +1008,8 @@ fn dispatch(lua: &Lua, g: &mut Gfx<'_>, name: &str, args: mlua::MultiValue) -> m
                 "a layer's name is 1 to {NAME_LIMIT} bytes, its key {TEXT_LIMIT} at most"
             )));
         }
-        let (dir, wake, design, saves, layers, images) = (g.dir, g.wake, g.design, g.saves, g.layers, g.images);
+        let (dir, wake, design, saves, layers, images, failure) =
+            (g.dir, g.wake, g.design, g.saves, g.layers, g.images, g.failure);
         let size = match (w, h) {
             (Some(w), Some(h)) if w > 0.0 && h > 0.0 && w <= 2.0 * design && h <= 2.0 * design => Some((w, h)),
             (None, None) => None,
@@ -984,7 +1031,16 @@ fn dispatch(lua: &Lua, g: &mut Gfx<'_>, name: &str, args: mlua::MultiValue) -> m
         g.painter
             .layer(&name, &key, size, &mut |painter| {
                 lua.scope(|scope| {
-                    draw.call::<()>(scope.create_userdata(Gfx { painter, dir, wake, design, saves, layers, images })?)
+                    draw.call::<()>(scope.create_userdata(Gfx {
+                        painter,
+                        dir,
+                        wake,
+                        design,
+                        saves,
+                        layers,
+                        images,
+                        failure,
+                    })?)
                 })
                 .map_err(|e| e.to_string())
             })
@@ -1363,6 +1419,7 @@ mod dispatch_tests {
                 saves: &saves,
                 layers: &layers,
                 images: &images,
+                failure: None,
             })?;
             lua.globals().set("saved", gfx)?;
             lua.load(

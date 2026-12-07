@@ -15,6 +15,7 @@
 //! failed with nestlocal's next state; one that takes nlclient down with it
 //! time after time is refused (engine::guard).
 #![allow(dead_code)]
+mod validation;
 mod engine {
     pub mod display;
     pub mod ft;
@@ -141,7 +142,7 @@ impl Motion {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct NativeState {
     target: f32,
     current: f32,
@@ -266,10 +267,30 @@ fn weather_image(weather: &Value, now: i64) -> Option<&'static str> {
 }
 
 fn view(value: &Rc<Value>, now: f64, changed: f64, design: f32) -> Ui {
+    let local = chrono::Local::now();
+    use chrono::{Datelike, Timelike};
+    view_at(
+        value,
+        now,
+        changed,
+        design,
+        Clock {
+            weekday: local.weekday().num_days_from_sunday() as u8,
+            hour: local.hour() as u8,
+            minute: local.minute() as u8,
+            second: local.second() as u8,
+            epoch: local.timestamp(),
+            utc_offset: local.offset().local_minus_utc(),
+            ..Default::default()
+        },
+    )
+}
+
+fn view_at(value: &Rc<Value>, now: f64, changed: f64, design: f32, clock: Clock) -> Ui {
     let dev = &value["dev"];
     let sh = &value["shared"];
     let weather = &value["weather"];
-    let epoch = chrono::Utc::now().timestamp();
+    let epoch = clock.epoch;
     let fahrenheit = dev["temperature_scale"] == "F";
     let shown = |v: f64| if fahrenheit { (v * 1.8 + 32.0) as f32 } else { v as f32 };
     let temperature = |key: &str| sh[key].as_f64().map(shown).unwrap_or(0.0);
@@ -308,8 +329,6 @@ fn view(value: &Rc<Value>, now: f64, changed: f64, design: f32) -> Ui {
     });
     let time_to_target =
         dev["time_to_target"].as_f64().filter(|&t| t > epoch as f64).map(|t| ((t - epoch as f64) / 60.0).ceil() as u32);
-    let local = chrono::Local::now();
-    use chrono::{Datelike, Timelike};
     Ui {
         now,
         screen: "home",
@@ -355,19 +374,19 @@ fn view(value: &Rc<Value>, now: f64, changed: f64, design: f32) -> Ui {
             ..Default::default()
         },
         fan_on: sh["hvac_fan_state"] == true,
-        clock: Clock {
-            weekday: local.weekday().num_days_from_sunday() as u8,
-            hour: local.hour() as u8,
-            minute: local.minute() as u8,
-            second: local.second() as u8,
-            epoch: local.timestamp(),
-            utc_offset: local.offset().local_minus_utc(),
-            ..Default::default()
-        },
+        clock,
         nest: Nest(value.clone()),
         ..Default::default()
     }
 }
+fn apply_target(ui: &mut Ui, target: f32) {
+    if target.is_finite() {
+        let step = if ui.thermostat.unit == "F" { 1.0 } else { 0.5 };
+        ui.thermostat.target = (target / step).round() * step;
+        ui.thermostat.nudge = target - ui.thermostat.target;
+    }
+}
+
 impl Engine {
     unsafe fn new(loader: Loader, _framebuffer: u32) -> Result<Self, String> {
         let address = |name: &str| {
@@ -570,11 +589,7 @@ impl Engine {
         } else {
             target
         };
-        if target.is_finite() {
-            let step = if ui.thermostat.unit == "F" { 1.0 } else { 0.5 };
-            ui.thermostat.target = (target / step).round() * step;
-            ui.thermostat.nudge = target - ui.thermostat.target;
-        }
+        apply_target(&mut ui, target);
         if self.motion.update(
             now,
             INPUT_REVISION.load(Ordering::Acquire),
@@ -846,21 +861,9 @@ pub unsafe extern "C" fn nestlocal_theme_draw_pixels(
     }
 }
 
-/// Load fonts and exercise the first frame before exposing a managed release.
+/// Load fonts and exercise representative states before exposing a managed release.
 fn validate_staged(dir: &Path) -> Result<(), String> {
-    let theme = Theme::load(dir)?;
-    let mut renderer = soft::Renderer::new(120, 120)?;
-    renderer.use_fonts(&theme.fonts)?;
-    let state = Rc::new(serde_json::json!({
-        "dev": {"temperature_scale": "C"},
-        "shared": {"target_temperature_type": "heat", "target_temperature": 21,
-                   "current_temperature": 19, "hvac_heater_state": true}
-    }));
-    let mut ui = view(&state, 1.0, 0.0, theme.design);
-    ui.dial_px = 120.0;
-    renderer.begin(ui.dial_px, theme.design);
-    theme.draw(&mut renderer.painter(dir), &ui)?;
-    Ok(())
+    validation::staged(dir)
 }
 
 /// Validate a staged release in nestlocal's dedicated helper process.
@@ -1069,6 +1072,13 @@ mod tests {
         assert!(theme.draw(&mut renderer.painter(&theme.dir), &view(&Rc::new(data), 1.0, 0.0, theme.design)).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    /// Exercise every catalog theme through a larger deterministic state matrix.
+    #[test]
+    #[ignore]
+    fn validate_catalog_themes() {
+        validation::catalog();
+    }
+
     /// Renders themes in a range of states into PNGs, to look at:
     /// `THEME_PREVIEWS=DIR [THEME_PREVIEW_THEMES=a,b] cargo test -p
     /// nestlocal-theme previews -- --ignored`: every theme without the list.
@@ -1133,12 +1143,19 @@ mod tests {
                 let epoch = day + ((hour - 12.0_f64) * 3600.0) as i64 - 2400;
                 // Frames a second apart: the last is kept, a moment after the scene settled.
                 for now in [1.0, 2.0, 3.0, 4.0, 4.5] {
-                    let mut ui = view(&data, now, 0.0, theme.design);
-                    ui.clock.hour = hour.floor() as u8;
-                    ui.clock.minute = ((hour.fract()) * 60.0) as u8;
-                    ui.clock.weekday = 6;
-                    ui.clock.epoch = epoch;
-                    ui.clock.utc_offset = 0;
+                    let ui = view_at(
+                        &data,
+                        now,
+                        0.0,
+                        theme.design,
+                        Clock {
+                            hour: hour.floor() as u8,
+                            minute: (hour.fract() * 60.0) as u8,
+                            weekday: 6,
+                            epoch,
+                            ..Default::default()
+                        },
+                    );
                     renderer.begin(480.0, theme.design);
                     theme
                         .draw(&mut renderer.painter(&theme.dir), &ui)
