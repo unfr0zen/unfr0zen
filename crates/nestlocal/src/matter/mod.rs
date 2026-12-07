@@ -699,11 +699,11 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag + N
             }
             let now = changes::Seen::of(&nest);
             if valued == Some(true) {
-                changes::notify(&im, &seen.changes(&now, &nest.bridge.serial));
+                changes::notify(&im, &seen.advance(now, &nest.bridge.serial));
             } else {
                 im.notify_all_changed();
+                seen = now;
             }
-            seen = now;
         }
         Ok::<(), Error>(())
     });

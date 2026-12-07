@@ -67,8 +67,12 @@ pub(crate) struct State {
     /// <base>/hot_water_times as last published; None: not since connecting.
     hot_water_times: Mutex<Option<String>>,
     /// <base>/state as last published, without `wakes`; None: not since
-    /// connecting. The same state again is not sent: it is retained.
+    /// connecting. A state that differs from it only by readings that moved
+    /// less than thermostat/report.rs's steps is not sent: it is retained.
     state_published: Mutex<Option<Fields>>,
+    /// Each bucket as last published to <base>/raw/<bucket>, by key, held
+    /// to the same steps.
+    raw_published: Mutex<BTreeMap<String, Fields>>,
     /// A bucket changed: publish_changes sends the state once the change is
     /// in, however many buckets it took.
     state_due: Notify,
@@ -99,6 +103,7 @@ impl State {
             announced: Mutex::new(None),
             hot_water_times: Mutex::new(None),
             state_published: Mutex::new(None),
+            raw_published: Mutex::new(BTreeMap::new()),
             state_due: Notify::new(),
             renaming: AtomicBool::new(false),
             time_asked: Mutex::new(None),
@@ -259,6 +264,7 @@ impl Bridge {
         *self.mqtt.announced.lock().unwrap() = None;
         *self.mqtt.hot_water_times.lock().unwrap() = None;
         *self.mqtt.state_published.lock().unwrap() = None;
+        self.mqtt.raw_published.lock().unwrap().clear();
         *self.mqtt.boiler_published.lock().unwrap() = None;
         if let Some(c) = self.mqtt.client.get() {
             c.subscribe(&format!("{}/set/#", self.mqtt.base));
@@ -473,7 +479,18 @@ impl Bridge {
         // The lock PIN's hash stays on the unit: four digits are soon guessed from it.
         let mut value = o.value.clone();
         value.remove(LOCK_PIN_HASH);
-        self.publish(&format!("{}/raw/{typ}", self.mqtt.base), true, Value::Object(value).to_string().as_bytes());
+        let mut published = self.mqtt.raw_published.lock().unwrap();
+        if published.get(&o.key).is_some_and(|last| !raw_differs(typ, last, &value)) {
+            return;
+        }
+        if self.publish(
+            &format!("{}/raw/{typ}", self.mqtt.base),
+            true,
+            Value::Object(value.clone()).to_string().as_bytes(),
+        ) {
+            published.insert(o.key.clone(), value);
+        }
+        drop(published);
         if o.key == format!("schedule.{}", self.serial) {
             let configured = self.configured_schedule();
             let o = configured.as_ref().unwrap_or(o);
@@ -502,7 +519,7 @@ impl Bridge {
         compared.remove("wakes");
         let mut last = self.mqtt.state_published.lock().unwrap();
         // Remembered once queued: one dropped goes again with the next change.
-        if last.as_ref() != Some(&compared)
+        if last.as_ref().is_none_or(|last| crate::thermostat::report::differs(last, &compared))
             && self.publish(&format!("{}/state", self.mqtt.base), true, Value::Object(shown).to_string().as_bytes())
         {
             *last = Some(compared);
@@ -617,6 +634,20 @@ impl client::Handler for Bridge {
         }
         Bridge::message(self, topic, payload);
     }
+}
+
+/// Whether a bucket moved enough to publish again: as the state, and a
+/// paired sensor's by its temperature, not the time it last sent one.
+fn raw_differs(typ: &str, last: &Fields, now: &Fields) -> bool {
+    if typ == "kryptonite" {
+        let without = |f: &Fields| {
+            let mut f = f.clone();
+            f.remove("last_updated_at");
+            f
+        };
+        return crate::thermostat::report::differs(&without(last), &without(now));
+    }
+    crate::thermostat::report::differs(last, now)
 }
 
 /// Whether the boost length shown differs from the one `seen` holds, which

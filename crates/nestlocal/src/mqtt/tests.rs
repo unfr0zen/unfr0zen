@@ -145,6 +145,44 @@ fn the_same_state_is_not_sent_again() {
     assert_eq!(states(&mut connection), 1, "not sent again on connecting");
 }
 
+#[test]
+fn readings_are_published_again_only_past_their_step() {
+    let b = test_bridge();
+    let (dev, sh) = everything();
+    b.store.merge("device.S", &dev, 0, 0, true);
+    b.store.merge("shared.S", &sh, 0, 0, true);
+    let (client, mut connection) = client::Client::connected_for_tests();
+    let _ = b.mqtt.client.set(client);
+    let watcher = b.clone();
+    b.store.watch(move |o| watcher.changed(o));
+    b.connected();
+    client::Client::queued_publishes(&mut connection);
+    let sent = |c: &mut client::Connection| {
+        let mut topics: Vec<_> = client::Client::queued_publishes(c).into_iter().map(|(t, _)| t).collect();
+        topics.sort();
+        topics
+    };
+    let device = |fields: Fields| {
+        b.store.merge("device.S", &fields, 0, 0, true);
+        b.publish_state();
+    };
+    device(fields! {"backplate_temperature" => 22.0, "current_humidity" => 41, "battery_level" => 3.9});
+    assert_eq!(sent(&mut connection), ["nestlocal/S/raw/device", "nestlocal/S/state"]);
+    device(fields! {"backplate_temperature" => 22.06, "current_humidity" => 41.4, "battery_level" => 3.901});
+    assert!(sent(&mut connection).is_empty(), "readings that moved less than their step");
+    device(fields! {"backplate_temperature" => 22.1});
+    assert_eq!(sent(&mut connection), ["nestlocal/S/raw/device", "nestlocal/S/state"], "0.1 from what was published");
+
+    // A paired sensor: its temperature, not the time it last sent one.
+    let sensor = |fields: Fields| b.store.merge("kryptonite.A", &fields, 0, 0, true);
+    sensor(fields! {"current_temperature" => 21.0, "last_updated_at" => 1});
+    assert_eq!(sent(&mut connection), ["nestlocal/S/raw/kryptonite"]);
+    sensor(fields! {"current_temperature" => 21.04, "last_updated_at" => 2});
+    assert!(sent(&mut connection).is_empty());
+    sensor(fields! {"current_temperature" => 21.1, "last_updated_at" => 3});
+    assert_eq!(sent(&mut connection), ["nestlocal/S/raw/kryptonite"]);
+}
+
 #[tokio::test]
 async fn a_change_to_several_buckets_sends_one_state() {
     let b = test_bridge();

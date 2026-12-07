@@ -3,8 +3,9 @@
 //! temperatures) and each would otherwise mark every attribute of every
 //! cluster changed, so every subscription would carry the whole node over
 //! Wi-Fi. A change to those alone marks only the clusters that read them,
-//! and a change to nothing Matter reads marks nothing. Anything else marks
-//! everything, as before.
+//! once it reaches thermostat/report.rs's step from the value last
+//! reported, and a change to nothing Matter reads marks nothing. Anything
+//! else marks everything, as before.
 //!
 //! A cluster outside these tables reads none of the fields in them: Humidity
 //! reads device.current_humidity, Backplate device.backplate_temperature
@@ -26,6 +27,7 @@ use super::extras::{Backplate, Battery, ExternalTemperature, Humidity, BACKPLATE
 use super::thermostat::Thermostat;
 use super::{Nest, THERMOSTAT};
 use crate::cloud::json::Fields;
+use crate::thermostat::report::{held, moved};
 
 /// What changed, as rs-matter takes it: an attribute, or a whole cluster.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -86,8 +88,27 @@ impl Seen {
         }
     }
 
+    /// Takes `now` as what Matter reads, its readings that moved less than
+    /// their step held at what was last reported, and says what changed.
+    pub fn advance(&mut self, mut now: Seen, serial: &str) -> Changed {
+        for key in [format!("device.{serial}"), format!("shared.{serial}")] {
+            if let (Some(before), Some(after)) = (self.objects.get(&key), now.objects.get(&key)) {
+                let after = held(before, after);
+                now.objects.insert(key, after);
+            }
+        }
+        now.state = held(&self.state, &now.state);
+        let as_number = |v: Option<f64>| v.map(serde_json::Value::from);
+        if !moved("external_temperature", as_number(self.external).as_ref(), as_number(now.external).as_ref()) {
+            now.external = self.external;
+        }
+        let changed = self.changes(&now, serial);
+        *self = now;
+        changed
+    }
+
     /// What changed from `self` to `now`, on the unit `serial`.
-    pub fn changes(&self, now: &Seen, serial: &str) -> Changed {
+    fn changes(&self, now: &Seen, serial: &str) -> Changed {
         let mut paths = Vec::new();
         if self.source != now.source {
             return Changed::All;
@@ -218,6 +239,30 @@ mod tests {
         );
         now.source = Some("external");
         assert_eq!(base().changes(&now, "S"), Changed::All);
+    }
+
+    #[test]
+    fn readings_reach_their_cluster_once_past_their_step_from_the_last_report() {
+        let mut seen = base();
+        let step = |seen: &mut Seen, t: f64, volts: f64| {
+            let mut now = seen.clone();
+            now.objects.get_mut("device.S").unwrap().insert("backplate_temperature".into(), t.into());
+            now.objects.get_mut("device.S").unwrap().insert("battery_level".into(), volts.into());
+            seen.advance(now, "S")
+        };
+        assert_eq!(step(&mut seen, 22.15, 3.901), Changed::Paths(vec![]));
+        assert_eq!(step(&mut seen, 22.18, 3.902), Changed::Paths(vec![]), "a drift counts from 22.1");
+        assert_eq!(step(&mut seen, 22.2, 3.903), Changed::Paths(vec![Path::Cluster(BACKPLATE, Backplate::CLUSTER.id)]));
+        assert_eq!(seen.objects["device.S"]["backplate_temperature"], serde_json::json!(22.2));
+        assert_eq!(seen.objects["device.S"]["battery_level"], serde_json::json!(3.9), "held as reported");
+        let mut now = seen.clone();
+        now.external = Some(20.0);
+        assert_eq!(
+            seen.advance(now.clone(), "S"),
+            Changed::Paths(vec![Path::Cluster(EXTERNAL_TEMPERATURE, ExternalTemperature::CLUSTER.id)])
+        );
+        now.external = Some(20.04);
+        assert_eq!(seen.advance(now, "S"), Changed::Paths(vec![]));
     }
 
     #[test]

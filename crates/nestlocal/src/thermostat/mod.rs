@@ -8,5 +8,6 @@ pub(crate) mod motion;
 pub(crate) mod naming;
 pub(crate) mod occupancy;
 pub(crate) mod opentherm;
+pub(crate) mod report;
 pub(crate) mod schedule;
 pub(crate) mod schedule_control;
