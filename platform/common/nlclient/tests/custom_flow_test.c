@@ -1,5 +1,6 @@
 #include <assert.h>
-#include "../src/custom_flow.h"
+#include <string.h>
+#include "../src/custom_locale.h"
 static int last = -1, fail = 0;
 static int request(int action, void *context) {
     (void)context;
@@ -66,7 +67,7 @@ static void matter_refresh_test(void) {
 }
 static void schedule_test(void) {
     struct custom_flow f = {.page = CUSTOM_SCHEDULE_HOME, .root = CUSTOM_SCHEDULE_HOME, .hold_minutes = 120};
-    unsigned int fields[4];
+    unsigned int fields[CUSTOM_SCHEDULE_FIELDS];
     const char *error;
     assert(custom_schedule_status("1 0 1800000000 120\n", fields, &error));
     assert(fields[0] == 1 && fields[1] == 0 && fields[2] == 1800000000 && fields[3] == 120 && !*error);
@@ -186,7 +187,85 @@ static void menu_insertion_test(void) {
     assert(!custom_menu_vector_valid(16, 18, 32));
     assert(!custom_menu_vector_valid(16, 32, 8192));
 }
+static void locale_test(void) {
+    assert(custom_locale_code("en_US") == CUSTOM_EN && custom_locale_code("en_GB") == CUSTOM_EN);
+    assert(custom_locale_code("de_DE") == CUSTOM_DE);
+    assert(custom_locale_code("es_ES") == CUSTOM_ES && custom_locale_code("es_US") == CUSTOM_ES_US);
+    assert(custom_locale_code("es_MX") == CUSTOM_ES);
+    assert(custom_locale_code("fr_FR") == CUSTOM_FR && custom_locale_code("fr_CA") == CUSTOM_FR_CA);
+    assert(custom_locale_code("es") == CUSTOM_ES && custom_locale_code("fr_CAX") == CUSTOM_FR);
+    assert(custom_locale_code("it_IT") == CUSTOM_IT && custom_locale_code("nl_NL") == CUSTOM_NL);
+    assert(custom_locale_code("fr-FR") == CUSTOM_FR);
+    assert(custom_locale_code("zh_CN") == CUSTOM_EN && custom_locale_code("french") == CUSTOM_EN);
+    assert(custom_locale_code("") == CUSTOM_EN && custom_locale_code("f") == CUSTOM_EN);
+
+    assert(custom_locale_code(0) == CUSTOM_EN);
+}
+
+static void translation_test(void) {
+    /* Every locale has the same message IDs in the same order. */
+#define TEXT(id, text) #id "\n"
+    const char *ids[] = {
+#include "../src/locales/en.inc"
+        ,
+#include "../src/locales/de.inc"
+        ,
+#include "../src/locales/es.inc"
+        ,
+#include "../src/locales/es_us.inc"
+        ,
+#include "../src/locales/fr.inc"
+        ,
+#include "../src/locales/fr_ca.inc"
+        ,
+#include "../src/locales/it.inc"
+        ,
+#include "../src/locales/nl.inc"
+    };
+#undef TEXT
+    for (enum custom_locale locale = CUSTOM_EN; locale < CUSTOM_LOCALE_COUNT; locale++) {
+        assert(custom_same(ids[0], ids[locale]));
+        const char *english = custom_catalog(CUSTOM_EN), *translated = custom_catalog(locale);
+        /* All entries fit the combined status buffer, even with a pairing code. */
+        while (*english && *translated) {
+            assert(strlen(translated) < 192);
+            assert(custom_same(custom_tr(locale, english), translated));
+            assert((strstr(english, "%u") != 0) == (strstr(translated, "%u") != 0));
+            english = custom_next_text(english);
+            translated = custom_next_text(translated);
+        }
+        assert(!*english && !*translated);
+    }
+    assert(custom_same(custom_tr(CUSTOM_FR, "Paired. Enable pairing to replace the controller."),
+                       "Associé. Activez l'association pour remplacer le contrôleur."));
+    assert(custom_same(custom_tr(CUSTOM_FR, "Enable pairing"), "Activer l'association"));
+    assert(custom_same(custom_tr(CUSTOM_FR, "BACK"), "RETOUR"));
+    assert(custom_same(custom_tr(CUSTOM_FR_CA, "BACK"), "PRÉCÉDENT"));
+    assert(custom_same(custom_tr(CUSTOM_ES_US, "DONE"), "OK"));
+    assert(custom_same(custom_tr(CUSTOM_FR, "\nSCHEDULE MODE"), "\nPROGRAMME"));
+    const char *code = "1234-567-8910";
+    assert(custom_tr(CUSTOM_DE, code) == code);
+    char text[96];
+    custom_number_text(CUSTOM_NL, "Save %u min", 1440, text, sizeof(text));
+    assert(custom_same(text, "1440\u00a0min opslaan"));
+    custom_number_text(CUSTOM_FR, "%u min remaining", 1, text, sizeof(text));
+    assert(custom_same(text, "Encore 1\u00a0min"));
+    custom_number_text(CUSTOM_EN, "Start / renew: %u min", 120, text, sizeof(text));
+    assert(custom_same(text, "Start / renew: 120 min"));
+    const char *countdown = "Pairing... 29s remaining";
+    assert(custom_same(custom_status_text(CUSTOM_FR, countdown, text, sizeof(text)), "Association… encore 29\u00a0s"));
+    assert(custom_same(custom_status_text(CUSTOM_EN, countdown, text, sizeof(text)), countdown));
+    assert(custom_same(custom_status_text(CUSTOM_FR, "Pairing... 0s remaining", text, sizeof(text)),
+                       "Association… encore 0\u00a0s"));
+    assert(
+        custom_same(custom_status_text(CUSTOM_FR, "Paired successfully", text, sizeof(text)), "Association réussie"));
+    const char *unknown = "unknown status";
+    assert(custom_status_text(CUSTOM_FR, unknown, text, sizeof(text)) == unknown);
+}
+
 int main(void) {
+    locale_test();
+    translation_test();
     menu_insertion_test();
     duration_wheel_test();
     schedule_test();

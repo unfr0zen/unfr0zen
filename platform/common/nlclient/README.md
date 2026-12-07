@@ -38,7 +38,17 @@ always present and the others only when that feature was installed
 tile shows its own 80px glyph (`G_unfr0zen_<section>_80px.png`; UNFR0ZEN's is
 `G_unfr0zen_glyph_80px.png`) above its name. The Thermostat E uses opaque white
 52 px glyphs from `assets/gen-e/`. An entry opens its page
-directly, and Back on that page returns to the menu. The UNFR0ZEN page has the
+directly, and Back on that page returns to the menu. The tiles and pages follow
+the stock display language (`nlBundle::GetCurrentLocale`): English,
+German, Spanish, French, Italian and Dutch. Spain's and the US's Spanish,
+and France's and Canada's French, have catalogs of their own, as in stock;
+other regional variants share their language's. Unknown or missing locales
+use English. Each catalog (`src/locales/*.inc`) uses the same message IDs
+in the same order as English and stock's own words for what stock also
+shows (BACK, DONE, the schedule, the ring); numeric labels use a `%u`
+placeholder. Pairing
+codes, theme names and service commands retain their original values.
+The UNFR0ZEN page has the
 **192×192 unfr0zen icon**, the line “unfr0zen” with the version of the app
 that set up the unit (`/etc/unfr0zen/version`), and DONE only. A separate
 **SCHEDULE MODE** tile shows the

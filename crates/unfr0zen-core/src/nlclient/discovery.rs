@@ -9,11 +9,13 @@ use crate::{device, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 mod legacy;
-const IMPORTS: [(&str, &str); 11] = [
+const IMPORTS: [(&str, &str); 13] = [
     ("native_new", "_Znwj"),
     ("native_string_ctor", "_ZN8nlStringC1Ev"),
     ("native_string_copy", "_ZN8nlString4CopyEPKc"),
     ("native_string_destroy", "_ZN8nlStringD1Ev"),
+    ("native_current_locale", "_ZN8nlBundle16GetCurrentLocaleEv"),
+    ("native_string_utf8", "_ZNK8nlString13GetAsUTFArrayEv"),
     ("native_event_type", "_ZNK7nlEvent7GetTypeEv"),
     ("native_fopen", "fopen"),
     ("native_fread", "fread"),
