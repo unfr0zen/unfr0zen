@@ -149,6 +149,28 @@ fn managed(root: &Path, id: &str) -> Option<(PathBuf, Manifest)> {
     Some((target, manifest))
 }
 
+/// A theme entry that is not a managed link (a folder or a link installed by
+/// hand or by older firmware), which only `remove` may delete: never Stock or
+/// the shared modules.
+fn local(root: &Path, id: &str) -> bool {
+    theme::theme_id(id)
+        && !RESERVED.contains(&id)
+        && fs::symlink_metadata(root.join(id)).is_ok()
+        && managed(root, id).is_none()
+}
+
+/// Deletes a local theme entry: a folder with its files, or a link alone,
+/// never what it points to.
+fn remove_local(root: &Path, id: &str) -> Result<(), String> {
+    let path = root.join(id);
+    if fs::symlink_metadata(&path).map_err(err)?.is_dir() {
+        fs::remove_dir_all(&path).map_err(err)?;
+    } else {
+        fs::remove_file(&path).map_err(err)?;
+    }
+    sync_dir(root).map_err(err)
+}
+
 fn previous(root: &Path, id: &str, current: &Manifest) -> Option<(PathBuf, Manifest)> {
     let target: PathBuf = read_json(&root.join(MANAGED).join(id).join(&current.sha256).join("previous.json")).ok()?;
     let parts: Vec<_> = target.iter().collect();
@@ -705,6 +727,8 @@ impl Installer {
             }
             let manifest = managed(&self.root, id).map(|(_, m)| m);
             (manifest.as_ref().map_or(String::new(), |m| m.sha256.clone()), manifest)
+        } else if op == "remove" && local(&self.root, id) {
+            (String::new(), None)
         } else {
             let (_, manifest) = managed(&self.root, id).ok_or("not a managed theme")?;
             (manifest.sha256.clone(), Some(manifest))
@@ -785,6 +809,8 @@ impl Installer {
                     if current.as_deref() == Some(&receipt.before) {
                         fs::remove_file(self.root.join(id)).map_err(err)?;
                         sync_dir(&self.root).map_err(err)?;
+                    } else if receipt.before.is_empty() && current.is_none() && local(&self.root, id) {
+                        remove_local(&self.root, id)?;
                     } else if fs::symlink_metadata(self.root.join(id)).is_ok() {
                         return Err("theme changed since removal request".into());
                     }
@@ -1146,6 +1172,46 @@ mod tests {
     }
 
     #[test]
+    fn local_themes_can_be_removed_but_stock_and_the_active_theme_cannot() {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = Catalog::default();
+        let service = installer(root.path());
+        for id in ["custom", "analog", "common"] {
+            fs::create_dir(root.path().join(id)).unwrap();
+            fs::write(root.path().join(id).join("theme.lua"), b"local").unwrap();
+        }
+        theme::tests::set(
+            &catalog,
+            vec![("stock".into(), "Stock".into()), ("analog".into(), "Analog".into())],
+            "analog",
+        );
+        let remove = |job: &str, id: &str| service.request(&json!({"op":"remove","job":job,"id":id}), &catalog);
+        assert_eq!(remove(JOB, "stock")["state"], "error");
+        assert_eq!(remove(JOB, "common")["state"], "error");
+        assert_eq!(remove(JOB, "analog")["state"], "error");
+        assert!(root.path().join("analog/theme.lua").is_file());
+        assert!(root.path().join("common/theme.lua").is_file());
+        assert_eq!(remove(JOB2, "custom")["state"], "removed");
+        assert!(!root.path().join("custom").exists());
+        assert_eq!(remove(JOB2, "custom")["state"], "removed");
+
+        // A linked theme loses its link; the folder it points to stays.
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::write(elsewhere.path().join("theme.lua"), b"linked").unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.path().join("linked")).unwrap();
+        assert_eq!(remove(JOB3, "linked")["state"], "removed");
+        assert!(fs::symlink_metadata(root.path().join("linked")).is_err());
+        assert!(elsewhere.path().join("theme.lua").is_file());
+
+        // A broken marketplace link lists as local and is deletable too.
+        std::os::unix::fs::symlink(".marketplace/broken/0/broken", root.path().join("broken")).unwrap();
+        fs::create_dir_all(root.path().join(".marketplace/broken/0/broken")).unwrap();
+        fs::write(root.path().join(".marketplace/broken/0/broken/theme.lua"), b"x").unwrap();
+        assert_eq!(remove(JOB4, "broken")["state"], "removed");
+        assert!(fs::symlink_metadata(root.path().join("broken")).is_err());
+    }
+
+    #[test]
     fn preserves_local_and_reserved_ids_and_rejects_unsafe_members() {
         let root = tempfile::tempdir().unwrap();
         let catalog = Catalog::default();
@@ -1158,7 +1224,6 @@ mod tests {
             let (m, _) = package(id, "1", &[("theme.lua", b"valid")]);
             assert_eq!(service.request(&begin(JOB, &m), &catalog)["state"], "error");
         }
-        assert_eq!(service.request(&json!({"op":"remove","job":JOB,"id":"custom"}), &catalog)["state"], "error");
         assert_eq!(fs::read(root.path().join("custom/theme.lua")).unwrap(), b"local");
         assert_eq!(fs::read(root.path().join("analog/theme.lua")).unwrap(), b"legacy modified");
         let inventory = inventory(root.path(), &catalog);
