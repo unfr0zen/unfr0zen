@@ -22,7 +22,7 @@ const VERSION_LIMIT: usize = 32;
 const DISK_RESERVE: u64 = 4 * 1024 * 1024;
 const SESSION: &str = "session.json";
 const MANAGED: &str = ".marketplace";
-const BUNDLED: &[&str] = &["stock", "common", "analog", "hyperdrive", "lcd", "nest-gen4", "pixel", "weather"];
+const RESERVED: &[&str] = &["stock", "common"];
 const RELEASE_KEY: &str = include_str!("../../../../utils/themes/release.pub");
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42,7 +42,7 @@ impl Manifest {
         if self.schema != 1
             || self.api != 1
             || !theme::theme_id(&self.id)
-            || BUNDLED.contains(&self.id.as_str())
+            || RESERVED.contains(&self.id.as_str())
             || self.version.is_empty()
             || self.version.len() > 64
             || !self.version.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
@@ -132,7 +132,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
 /// modified through managed operations. The path is checked lexically
 /// against the exact expected immutable data layout.
 fn managed(root: &Path, id: &str) -> Option<(PathBuf, Manifest)> {
-    if !theme::theme_id(id) || BUNDLED.contains(&id) {
+    if !theme::theme_id(id) || RESERVED.contains(&id) {
         return None;
     }
     let target = fs::read_link(root.join(id)).ok()?;
@@ -177,7 +177,7 @@ pub fn inventory(root: &Path, catalog: &Catalog) -> Value {
                 json!({"id":id,"label":label,"source":"managed","version":manifest.version,"sha256":manifest.sha256,
             "can_rollback": previous(root,id,&manifest).is_some()})
             } else {
-                json!({"id":id,"label":label,"source":if BUNDLED.contains(&id.as_str()) {"bundled"} else {"local"}})
+                json!({"id":id,"label":label,"source":if id == "stock" {"bundled"} else {"local"}})
             }
         })
         .collect();
@@ -356,7 +356,7 @@ impl Installer {
 
     fn free_id(&self, id: &str) -> Result<(), String> {
         match fs::symlink_metadata(self.root.join(id)) {
-            Ok(_) if managed(&self.root, id).is_none() => Err("theme ID belongs to a local or bundled theme".into()),
+            Ok(_) if managed(&self.root, id).is_none() => Err("theme ID belongs to a local theme".into()),
             Ok(_) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(err(e)),
@@ -1038,12 +1038,21 @@ mod tests {
         let service = installer(root.path());
         fs::create_dir(root.path().join("custom")).unwrap();
         fs::write(root.path().join("custom/theme.lua"), b"local").unwrap();
+        fs::create_dir(root.path().join("analog")).unwrap();
+        fs::write(root.path().join("analog/theme.lua"), b"legacy modified").unwrap();
         for id in ["custom", "stock", "common", "analog"] {
             let (m, _) = package(id, "1", &[("theme.lua", b"valid")]);
             assert_eq!(service.request(&begin(JOB, &m), &catalog)["state"], "error");
         }
         assert_eq!(service.request(&json!({"op":"remove","job":JOB,"id":"custom"}), &catalog)["state"], "error");
         assert_eq!(fs::read(root.path().join("custom/theme.lua")).unwrap(), b"local");
+        assert_eq!(fs::read(root.path().join("analog/theme.lua")).unwrap(), b"legacy modified");
+        let inventory = inventory(root.path(), &catalog);
+        assert_eq!(
+            inventory["themes"].as_array().unwrap().iter().find(|t| t["id"] == "analog").unwrap()["source"],
+            "local"
+        );
+
         let (m, bytes) = package("market", "1", &[("theme.lua", b"valid"), (".hidden", b"not allowed")]);
         assert_eq!(install(&service, &catalog, JOB, &m, &bytes)["state"], "error");
         assert!(!root.path().join("market").exists());
@@ -1100,5 +1109,14 @@ mod tests {
         drop(service);
         let service = installer(root.path());
         assert_eq!(service.request(&json!({"op":"status","job":JOB}), &catalog)["state"], "installed");
+    }
+    #[test]
+    fn former_bundled_ids_can_be_installed_on_new_devices() {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = Catalog::default();
+        let service = installer(root.path());
+        let (m, bytes) = package("analog", "1", &[("theme.lua", b"valid")]);
+        assert_eq!(install(&service, &catalog, JOB, &m, &bytes)["state"], "installed");
+        assert_eq!(managed(root.path(), "analog").unwrap().1.sha256, m.sha256);
     }
 }

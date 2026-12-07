@@ -492,8 +492,8 @@ fn run(
         if dry_run { " (dry run: nothing written)" } else { ", verified on flash" }
     );
     if !dry_run {
-        // The themes are installed anew and the restart that follows is no
-        // crash: the guard counts their starts from none.
+        // A firmware update replaces the renderer, not the user's themes.
+        // The restart that follows is no crash: reset the renderer's guard.
         match fs::remove_file(root.join(scratch::THEME_GUARD)) {
             Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
             _ => {}

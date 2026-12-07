@@ -1,6 +1,5 @@
 //! Customizable home screen themes, drawn: nestlocal's Lua themes
-//! (crates/nestlocal/themes, which the setup installs under
-//! /media/scratch/.unfr0zen/themes). The theme preload (platform/common/theme)
+//! from /media/scratch/.unfr0zen/themes. The theme preload (platform/common/theme)
 //! loads this library into nlclient and asks it for each frame of the dial:
 //! in nlclient's own GLES2 context (nestlocal_theme_draw), or, where nlclient
 //! draws on the CPU, into the pixels of its page or of the image it draws in
@@ -992,40 +991,37 @@ mod tests {
         assert!(!theme_id(""));
     }
     #[test]
-    fn existing_lua_themes_load() {
-        let themes = Path::new(env!("UNFR0ZEN_ROOT")).join("crates/nestlocal/themes");
-        let mut names: Vec<String> = std::fs::read_dir(&themes)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.join("theme.lua").is_file())
-            .map(|p| p.file_name().unwrap().to_str().unwrap().to_string())
-            .collect();
-        names.sort();
-        assert!(names.len() >= 5, "{names:?}");
-        for name in names {
-            let path = themes.join(&name);
-            let theme = Theme::load(&path).unwrap();
-            assert_eq!(theme.design, 480.0);
-            assert!(!theme.fonts.is_empty());
-            let mut renderer = engine::soft::Renderer::new(240, 240).unwrap();
-            renderer.use_fonts(&theme.fonts).unwrap();
-            for (mode, scale) in ["heat", "cool", "range", "off"].into_iter().flat_map(|m| [(m, "C"), (m, "F")]) {
-                let state = serde_json::json!({"dev":{"temperature_scale":scale,"current_humidity":40},"shared":{"target_temperature_type":mode,"target_temperature":21,"target_temperature_low":19,"target_temperature_high":24,"current_temperature":19,"hvac_heater_state":true,"can_heat":true,"can_cool":true},
-                    "weather":{"temp_c":-3.5,"condition":"rainy","forecast":{"hourly":[{"hour":1,"time":4_000_000_000_i64,"temp_c":-2}]}}});
-                for now in [1.0, 1.1] {
-                    renderer.begin(240.0, theme.design);
-                    theme
-                        .draw(&mut renderer.painter(&theme.dir), &view(&Rc::new(state.clone()), now, 0.0, theme.design))
-                        .unwrap_or_else(|e| panic!("{name} in {mode} ({scale}): {e}"));
-                    assert!(
-                        renderer.pixmap.pixels().iter().filter(|p| p.red().max(p.green()).max(p.blue()) > 200).count()
-                            > 50,
-                        "{name} in {mode} ({scale}) must draw its readout"
-                    );
-                }
-            }
+    fn installed_helpers_draw_a_local_theme() {
+        let root = std::env::temp_dir().join(format!("theme-helpers-{}", std::process::id()));
+        let source = Path::new(env!("UNFR0ZEN_ROOT")).join("crates/nestlocal/themes/common");
+        let common = root.join("common");
+        let dial = root.join("mine");
+        std::fs::create_dir_all(&common).unwrap();
+        std::fs::create_dir_all(&dial).unwrap();
+        for entry in std::fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), common.join(entry.file_name())).unwrap();
         }
+        std::fs::write(
+            dial.join("theme.lua"),
+            r##"
+            local color = require("common:color")
+            local geom = require("common:geom")
+            local thermostat = require("common:thermostat")
+            return { name="Local", api=1, draw=function(gfx, ui)
+                assert(thermostat.text(21.5, "C") == "21.5")
+                local x, y = geom.polar(120, 20, 0)
+                assert(x == 120 and y == 100)
+                gfx:clear(color.mix("#000000", "#ffffff", 1))
+                return false
+            end }"##,
+        )
+        .unwrap();
+        let result = validate_staged(&dial);
+        std::fs::remove_dir_all(root).unwrap();
+        result.unwrap();
     }
+
     #[test]
     fn view_reads_the_equipment_and_the_weather() {
         let now = chrono::Utc::now().timestamp();
@@ -1081,7 +1077,9 @@ mod tests {
     fn previews() {
         let out = std::path::PathBuf::from(std::env::var("THEME_PREVIEWS").expect("THEME_PREVIEWS=DIR"));
         std::fs::create_dir_all(&out).unwrap();
-        let themes = Path::new(env!("UNFR0ZEN_ROOT")).join("crates/nestlocal/themes");
+        let themes = std::env::var_os("THEME_PREVIEW_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("UNFR0ZEN_ROOT")).join("crates/nestlocal/themes"));
         let names = std::env::var("THEME_PREVIEW_THEMES").unwrap_or_else(|_| {
             let mut all: Vec<String> = std::fs::read_dir(&themes)
                 .unwrap()
@@ -1092,6 +1090,7 @@ mod tests {
             all.sort();
             all.join(",")
         });
+        assert!(!names.is_empty(), "set THEME_PREVIEW_ROOT to a directory containing theme folders");
         let day = 1_794_660_000_i64; // 2026-11-14 12:40 UTC
         let weather = |condition: &str, temp: f64| {
             serde_json::json!({"temp_c": temp, "humidity": 70, "condition": condition,

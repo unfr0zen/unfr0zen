@@ -1,5 +1,5 @@
-//! Customizable home screen themes (-themes): the themes (themes/, which the
-//! setup installs in THEMES on the scratch volume) draw the home screen's dial
+//! Customizable home screen themes (-themes): Lua themes installed on the
+//! scratch volume draw the home screen's dial
 //! inside nlclient, on the GPU or the CPU as nlclient draws, through the theme preload (platform/common/theme) and the theme
 //! library (crates/nestlocal-theme). This side
 //! offers them in the settings menu's THEMES entry, keeps the choice, and
@@ -397,31 +397,27 @@ pub mod tests {
 
     #[test]
     fn stock_comes_first_then_every_theme_folder_as_listed() {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("themes");
-        let listed: Vec<String> = std::fs::read_dir(&source)
+        let root = std::env::temp_dir().join(format!("theme-picker-{}", std::process::id()));
+        for id in ["first", "second", "common"] {
+            std::fs::create_dir_all(root.join(id)).unwrap();
+            if id != "common" {
+                std::fs::write(root.join(id).join("theme.lua"), "").unwrap();
+            }
+        }
+        let listed: Vec<_> = std::fs::read_dir(&root)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .filter(|name| source.join(name).join("theme.lua").is_file())
+            .filter(|name| name != "common")
             .collect();
-        let offered = themes(&source);
+        let offered = themes(&root);
         assert_eq!(offered[0], "stock");
-        assert_eq!(offered[1..], listed[..]);
-        assert!(!offered.iter().any(|t| t == "common"));
-        assert_eq!(label(&source, "stock"), "Stock");
-        assert_eq!(label(&source, "missing"), "missing");
-        assert_eq!(themes(Path::new("/nonexistent/unfr0zen-themes")), ["stock"]);
-    }
-
-    #[test]
-    fn only_installed_themes_are_offered() {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("themes");
-        let shipped = &themes(&source)[1];
-        assert!(installed(&source, shipped) && installed(&source, "stock"));
-        let wiped = Path::new("/nonexistent/unfr0zen-themes");
-        assert!(installed(wiped, "stock"));
-        assert!(!installed(wiped, shipped));
-        assert!(!installed(&source, "common"), "a theme has a theme.lua");
-        assert!(!installed(&source, &format!("../themes/{shipped}")), "a theme is a folder's name");
+        assert_eq!(offered[1..], listed);
+        assert_eq!(label(&root, "stock"), "Stock");
+        assert_eq!(label(&root, "missing"), "missing");
+        assert!(!installed(&root, "common"));
+        assert!(!installed(&root, "../first"));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(themes(&root), ["stock"]);
     }
 
     #[test]

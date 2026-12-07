@@ -67,12 +67,12 @@ pub fn doom() -> Overlay {
     }
 }
 
-/// The Lua themes (crates/nestlocal/themes), by their names there.
+/// Shared Lua helpers, with paths relative to the theme installation directory.
 const THEMES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/themes.rs"));
 
 /// Customizable home screen themes: the library preloaded into
 /// nlclient, nestlocal's theme library it draws the themes with, and the
-/// themes, which go on the scratch volume with the library.
+/// shared helpers, which go on the scratch volume with the library.
 pub fn theme() -> Overlay {
     let mut files = vec![
         (

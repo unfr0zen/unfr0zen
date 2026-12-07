@@ -116,8 +116,8 @@ mod tests {
         let theme = options.theme.unwrap();
         let (libraries, themes): (Vec<_>, Vec<_>) = theme.files.iter().partition(|(name, _, _)| name.ends_with(".so"));
         assert!(libraries.len() == 2 && libraries.iter().all(|(_, _, data)| data.starts_with(b"\x7fELF")));
-        assert!(themes.iter().all(|(name, _, _)| name.starts_with("media/scratch/.unfr0zen/themes/")));
-        assert!(themes.iter().any(|(name, _, _)| name.ends_with("/theme.lua")));
+        assert!(themes.iter().all(|(name, _, _)| name.starts_with("media/scratch/.unfr0zen/themes/common/")));
+        assert!(themes.iter().any(|(name, _, _)| name.ends_with("/common/thermostat.lua")));
         let onyx = assemble(Device::Onyx, "1.0.0").unwrap();
         assert_eq!(onyx.manifest.device, "onyx");
         assert_eq!(onyx.files, bundle.files);
@@ -151,7 +151,8 @@ mod tests {
         assert_eq!(options.external_temperature_screen, assets::J49_RCS_SCREEN);
         let theme = options.theme.unwrap();
         assert!(theme.files.iter().any(|(name, _, data)| name.ends_with(".so") && data.starts_with(b"\x7fELF")));
-        assert!(theme.files.iter().any(|(name, _, _)| name.ends_with("/theme.lua")));
+        assert!(theme.files.iter().any(|(name, _, _)| name.ends_with("/common/thermostat.lua")));
+        assert!(!theme.files.iter().any(|(name, _, _)| name.ends_with("/theme.lua")));
         assert!(options.ssh_server.unwrap().files.iter().any(|(name, _, _)| name == "usr/sbin/dropbearmulti"));
         let thread = options.thread.unwrap();
         let (_, _, image) =

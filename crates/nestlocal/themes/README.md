@@ -19,20 +19,12 @@ state. A theme that stops the display (nlclient restarting) 3 times in a row
 before it has run for 2 minutes is not started again until it is picked
 again.
 
-## The themes here
+## Themes and shared modules
 
-| Folder       | Look                                                                                                               |
-| ------------ | ------------------------------------------------------------------------------------------------------------------ |
-| `hyperdrive` | A heads-up display in a dark editor palette, set in JetBrains Mono.                                                |
-| `nest-gen4`  | Black, with a glow in the colour of what the system is doing.                                                      |
-| `analog`     | A classic round dial thermostat: a domed cover printed with the scale turns under a lens, a needle shows the room. |
-| `lcd`        | A round backlit LCD: seven-segment figures and a bar graph round the rim.                                          |
-| `weather`    | The weather outside, animated: sky, sun and moon, clouds, rain, snow, fog, lightning.                              |
-| `pixel`      | 8-bit pixel art in the PICO-8 palette, moving a step at a time like an arcade.                                     |
-| `common`     | Not a theme: helper modules every theme can use.                                                                   |
-
-Read `hyperdrive` first (one file of drawing, ~300 lines), then `lcd` for
-static layout and `weather` for animation.
+Install and contribute dials in the [community theme catalog](https://github.com/unfr0zen/themes).
+Hyperdrive illustrates drawing in one module, LCD shows static layout, and Weather
+shows animation. The firmware supplies Stock and the Lua helpers in `common/`.
+A firmware update preserves installed theme folders and the selected dial.
 
 ## A theme's files
 
@@ -329,21 +321,21 @@ The common modules help:
 
 ## Trying a theme
 
-Render a theme on a computer, without a thermostat, in every mode, in both
-units and in a range of weather and times of day:
+The [catalog contribution guide](https://github.com/unfr0zen/themes#contribute)
+explains how to render the thermostat and weather scenes on a computer and submit a theme.
+
+To preview a local theme directly with the software renderer, arrange its folder
+and any sibling modules it uses (such as `common/`) under one directory:
 
 ```sh
-THEME_PREVIEWS=/tmp/previews THEME_PREVIEW_THEMES=mytheme \
+THEME_PREVIEW_ROOT=/path/to/themes THEME_PREVIEWS=/tmp/previews THEME_PREVIEW_THEMES=mytheme \
   cargo test -p nestlocal-theme previews -- --ignored
 ```
 
-It writes one PNG for each scene (`mytheme-heating.png`, `mytheme-rain-f.png`,
-...) through the engine's software renderer: the same Lua and API as on the
-unit. Check the unit itself for speed and for anything that moves.
+The renderer writes a PNG per scene and unit, such as `mytheme-heating.png` and
+`mytheme-rain-f.png`. Check the unit itself for animation speed.
 
-To ship a theme with unfr0zen, add its folder here; on a unit, add it under
-`/media/scratch/.unfr0zen/themes`. Settings → Themes lists
-Stock, then every theme folder in the order the directory lists them, by
-the `name` in its `theme.lua` (keep it on one line: `name = "My Theme",`);
-`cargo test -p nestlocal-theme` loads and draws every theme folder in every
-mode and both units.
+On the thermostat, a local theme lives under `/media/scratch/.unfr0zen/themes`.
+Settings → Themes lists Stock followed by each installed folder in directory order.
+The picker uses the `name` from its `theme.lua`. Keep the field on one line
+(`name = "My Theme",`).

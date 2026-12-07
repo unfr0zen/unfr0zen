@@ -15,11 +15,17 @@
 
 /// The directory, as a name on the root volume.
 pub const DIR: &str = "media/scratch/.unfr0zen";
-/// The files of DIR, each with its SHA-256, written by every setup:
+/// Firmware files of DIR, each with its SHA-256, written by every setup:
 /// `sha256  name` lines, names relative to DIR.
 pub const MANIFEST: &str = "media/scratch/.unfr0zen/manifest";
-/// The Lua themes, one directory each (nestlocal's themes/).
+/// The user-owned Lua themes and shared modules, one directory each.
 pub const THEMES: &str = "media/scratch/.unfr0zen/themes";
+
+/// Whether a path holds user-editable theme data rather than firmware.
+pub fn theme_data(name: &str) -> bool {
+    name.strip_prefix(THEMES).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// The theme library's crash-loop guard: the starts in a row of a theme
 /// nlclient did not survive (nestlocal-theme's engine::guard).
 pub const THEME_GUARD: &str = "media/scratch/.unfr0zen/theme.guard";
@@ -78,11 +84,12 @@ pub fn directories<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> 
     out.into_iter().collect()
 }
 
-/// MANIFEST's contents for `files` (name, SHA-256), those on scratch.
+/// MANIFEST's contents for `files` (name, SHA-256), firmware on scratch;
+/// theme directories contain user data and are not integrity-managed here.
 pub fn manifest<'a>(files: impl IntoIterator<Item = (&'a str, String)>) -> Vec<u8> {
     let lines: std::collections::BTreeMap<&str, String> = files
         .into_iter()
-        .filter(|(name, _)| holds(name) && *name != MANIFEST)
+        .filter(|(name, _)| holds(name) && *name != MANIFEST && !theme_data(name))
         .map(|(name, sha)| (&name[DIR.len() + 1..], sha))
         .collect();
     lines.iter().map(|(name, sha)| format!("{sha}  {name}\n")).collect::<String>().into_bytes()
@@ -131,6 +138,8 @@ mod tests {
             ("etc/hosts", sha(b"x")),
             ("media/scratch/.unfr0zen/backup/nlclient.original", sha(b"ELF")),
             (MANIFEST, sha(b"old")),
+            ("media/scratch/.unfr0zen/themes/common/color.lua", sha(b"custom")),
+            ("media/scratch/.unfr0zen/themes/local/theme.lua", sha(b"user")),
         ];
         let text = String::from_utf8(manifest(files)).unwrap();
         assert_eq!(

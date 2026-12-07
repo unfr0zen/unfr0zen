@@ -1,6 +1,6 @@
 //! Where the round theme sits on the framebuffer, for each display the UI runs on.
 //!
-//! Themes draw an upright theme in their own design units (the bundled themes use
+//! Themes draw an upright theme in their own design units (the catalog themes use
 //! 480). The engine maps those onto the panel: scaled to the theme's real size,
 //! moved to its place in the framebuffer and turned to the panel's mounting.
 

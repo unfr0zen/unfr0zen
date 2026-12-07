@@ -24,8 +24,26 @@ const READ_CHUNK: usize = 256 * 1024;
 /// asked for another line of output behind it.
 const NUDGE_AFTER: Duration = Duration::from_secs(1);
 
+/// An existing filesystem entry, distinguished without following links.
+#[derive(PartialEq, Eq)]
+pub enum EntryKind {
+    Directory,
+    Other,
+}
+
 /// The mounted slot, as the setup sees it.
 pub trait Volume {
+    /// Presence and kind of a seed-data path, including dangling links.
+    fn entry_kind(&mut self, name: &str) -> Result<Option<EntryKind>> {
+        if self.inspect(name)?.is_some() {
+            Ok(Some(EntryKind::Other))
+        } else if self.directory(name)?.is_some() {
+            Ok(Some(EntryKind::Directory))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Owner, mode and contents of a regular file; None if it is absent.
     fn read(&mut self, name: &str) -> Result<Option<File<Vec<u8>>>>;
     /// Owner, mode and SHA-256 of a regular file, without moving its contents.
@@ -60,6 +78,16 @@ pub trait Volume {
     fn shell_binary(&mut self) -> Result<String>;
     /// Replaces or creates a file by a rename.
     fn write(&mut self, name: &str, data: &[u8], owner: &str, mode: u32) -> Result<()>;
+    /// Creates user seed data without replacing an existing entry.
+    /// False means another entry already owns this path.
+    fn write_seed(&mut self, name: &str, data: &[u8], owner: &str, mode: u32) -> Result<bool> {
+        if self.entry_kind(name)?.is_some() {
+            return Ok(false);
+        }
+        self.write(name, data, owner, mode)?;
+        Ok(true)
+    }
+
     /// Replace a verified binary via an atomic staged copy. Implementations
     /// can transfer just the patch bytes rather than the entire executable.
     fn patch_nlclient(&mut self, patch: &crate::nlclient::Patch) -> Result<()> {
@@ -69,6 +97,15 @@ pub trait Volume {
         self.write(crate::nlclient::BINARY, &data, &owner, mode)
     }
     fn make_directory(&mut self, name: &str, mode: u32) -> Result<()>;
+    /// Creates a user data directory without changing an existing entry.
+    fn make_seed_directory(&mut self, name: &str, mode: u32) -> Result<bool> {
+        if self.entry_kind(name)?.is_some() {
+            return Ok(false);
+        }
+        self.make_directory(name, mode)?;
+        Ok(true)
+    }
+
     fn remove(&mut self, name: &str) -> Result<()>;
     fn remount(&mut self, writable: bool) -> Result<()>;
     /// SHA-256 and "uid:gid mode" of each file, read back from flash.

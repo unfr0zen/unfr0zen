@@ -2,7 +2,7 @@
 
 With `--themes` (the app's **Customizable home screen themes**), **Settings →
 Themes** on the thermostat picks how the home screen's dial is drawn: Stock
-(nlclient's own) or one of nestlocal's Lua themes (`crates/nestlocal/themes`).
+(nlclient's own) or a Lua theme installed locally or from the [catalog](https://github.com/unfr0zen/themes).
 A theme draws in nlclient's own GLES2 context, on the GPU, at the panel's rate
 while it moves, or on the CPU where nlclient draws there. nlclient keeps the
 ring, the button, the menus and the setpoints.
@@ -79,8 +79,7 @@ the dial to the library's diagnostic (the target, the theme and its error);
 the library itself failing draws stock until nestlocal publishes a new
 `theme.native.json`, when it is tried again. A theme nlclient does not survive
 3 starts in a row is refused until it is picked again
-(`/media/scratch/.unfr0zen/theme.guard`), or until a setup or update, which
-installs the themes anew, forgets the count. A start that ended with no frame
+(`/media/scratch/.unfr0zen/theme.guard`). A start that ended with no frame
 drawing, earlier in the same boot (`/var/run/unfr0zen/theme.frame`), was
 nlclient stopped from outside, and does not count.
 

@@ -7,7 +7,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::shell::{sha256_hex_of, Digests, File, Volume};
+use crate::shell::{sha256_hex_of, Digests, EntryKind, File, Volume};
 use crate::{device, Error, Result};
 
 const DROP_CACHES: &str = "/proc/sys/vm/drop_caches";
@@ -89,6 +89,15 @@ fn sync() {
 }
 
 impl Volume for LocalVolume {
+    fn entry_kind(&mut self, name: &str) -> Result<Option<EntryKind>> {
+        match fs::symlink_metadata(self.path(name)) {
+            Ok(metadata) if metadata.is_dir() => Ok(Some(EntryKind::Directory)),
+            Ok(_) => Ok(Some(EntryKind::Other)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn read(&mut self, name: &str) -> Result<Option<File<Vec<u8>>>> {
         let Some((owner, mode, path)) = self.header(name)? else {
             return Ok(None);
@@ -160,6 +169,48 @@ impl Volume for LocalVolume {
             fs::File::open(parent)?.sync_all()?;
         }
         Ok(())
+    }
+
+    fn write_seed(&mut self, name: &str, data: &[u8], owner: &str, mode: u32) -> Result<bool> {
+        let (uid, gid) = owner_ids(owner)?;
+        let path = self.path(name);
+        let parent = path.parent().unwrap();
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).map_err(|e| Error::Io(e.to_string()))?;
+        let staged = parent.join(format!(".theme-seed-{:016x}", u64::from_ne_bytes(random)));
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&staged)?;
+        let result = (|| -> std::io::Result<bool> {
+            file.write_all(data)?;
+            std::os::unix::fs::chown(&staged, Some(uid), Some(gid))?;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+            file.sync_all()?;
+            // Unlike rename, link cannot replace a path another writer
+            // created while this seed was being staged.
+            match fs::hard_link(&staged, &path) {
+                Ok(()) => Ok(true),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
+                Err(error) => Err(error),
+            }
+        })();
+        let cleanup = fs::remove_file(&staged);
+        let created = result?;
+        cleanup?;
+        fs::File::open(parent)?.sync_all()?;
+        Ok(created)
+    }
+
+    fn make_seed_directory(&mut self, name: &str, mode: u32) -> Result<bool> {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = self.path(name);
+        match fs::DirBuilder::new().mode(mode).create(&path) {
+            Ok(()) => {
+                std::os::unix::fs::chown(&path, Some(0), Some(0))?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn make_directory(&mut self, name: &str, mode: u32) -> Result<()> {
@@ -244,6 +295,19 @@ mod tests {
         volume.remove("etc/nestlocal/options").unwrap();
         volume.remove("etc/nestlocal/options").unwrap();
         assert_eq!(volume.read("etc/nestlocal/options").unwrap(), None);
+    }
+
+    #[test]
+    fn seed_writes_never_replace_existing_user_data_or_fixed_staging_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut volume = LocalVolume::new(dir.path());
+        let owner = owner();
+        fs::write(dir.path().join("theme.lua.unfr0zen"), b"user staging name").unwrap();
+        assert!(volume.write_seed("theme.lua", b"seed", &owner, 0o644).unwrap());
+        assert_eq!(fs::read(dir.path().join("theme.lua.unfr0zen")).unwrap(), b"user staging name");
+        assert!(!volume.write_seed("theme.lua", b"other", &owner, 0o644).unwrap());
+        assert_eq!(fs::read(dir.path().join("theme.lua")).unwrap(), b"seed");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

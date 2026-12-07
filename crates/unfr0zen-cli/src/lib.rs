@@ -102,7 +102,7 @@ struct Args {
     /// run a Heat Link model (Display-3.x, Display-5.x) as heating a Works With Nest boiler through W1; without it firmware 6.4-8 can stop on H71 with no wireless Heat Link (needs --zigbee or --matter-thread)
     #[arg(long, help_heading = "Root filesystem options")]
     wwn_boiler: bool,
-    /// Customizable home screen themes: a few built in, picked from the THEMES settings entry and drawn in place of the dial; needs a firmware the themes support
+    /// Enable local and catalog home screen themes in Settings → Themes (requires compatible firmware)
     #[arg(long, help_heading = "Root filesystem options")]
     themes: bool,
     /// install Doom (shareware episode), launched from the DOOM settings entry; hold the button 3 s to quit
