@@ -29,6 +29,9 @@ const SESSION: &str = "session.json";
 const ABANDONED: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 const MANAGED: &str = ".marketplace";
 const RESERVED: &[&str] = &["stock", "common"];
+/// Beside the themes folder: the shared modules as the firmware ships them
+/// (unfr0zen-core's scratch::THEME_COMMON).
+const FIRMWARE_COMMON: &str = "theme-common";
 const RELEASE_KEY: &str = include_str!("../../../../utils/themes/release.pub");
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -616,14 +619,25 @@ impl Installer {
         let dest = staging.join(&m.id);
         fs::create_dir_all(&dest).map_err(err)?;
         unpack(&self.package(), &dest, m)?;
-        // Core shared modules are present in the actual runtime root.
-        let common = self.root.join("common");
+        // A revision keeps the shared modules it was validated with: the
+        // firmware's own copy, which setup replaces on every update, or the
+        // user's common folder on a unit set up before there was one.
+        let firmware = self.root.parent().map(|dir| dir.join(FIRMWARE_COMMON)).filter(|dir| dir.is_dir());
+        let common = firmware.unwrap_or_else(|| self.root.join("common"));
         if common.is_dir() {
             fs::create_dir(staging.join("common")).map_err(err)?;
-            for name in ["anim.lua", "color.lua", "geom.lua", "thermostat.lua"] {
-                let source = common.join(name);
-                if fs::symlink_metadata(&source).is_ok_and(|m| m.is_file() && m.len() <= 256 * 1024) {
-                    fs::copy(source, staging.join("common").join(name)).map_err(err)?;
+            let mut modules = 0;
+            for entry in fs::read_dir(&common).map_err(err)? {
+                let entry = entry.map_err(err)?;
+                let name = entry.file_name();
+                let is_module =
+                    name.to_str().is_some_and(|n| n.ends_with(".lua") && theme::theme_id(&n[..n.len() - 4]));
+                if is_module && fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_file() && m.len() <= 256 * 1024) {
+                    modules += 1;
+                    if modules > 64 {
+                        return Err("too many shared theme modules".into());
+                    }
+                    fs::copy(entry.path(), staging.join("common").join(&name)).map_err(err)?;
                 }
             }
         }
@@ -1288,6 +1302,28 @@ mod tests {
         assert!(!root.path().join("market").exists());
         drop(service);
         assert_eq!(installer(root.path()).request(&remove, &catalog)["state"], "removed");
+    }
+
+    #[test]
+    fn revisions_take_the_firmware_shared_modules_over_the_users() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("themes");
+        fs::create_dir_all(root.join("common")).unwrap();
+        fs::write(root.join("common/color.lua"), b"user's edit").unwrap();
+        fs::create_dir(dir.path().join(FIRMWARE_COMMON)).unwrap();
+        for (name, body) in [("color.lua", "firmware color"), ("newer.lua", "a module added later")] {
+            fs::write(dir.path().join(FIRMWARE_COMMON).join(name), body).unwrap();
+        }
+        fs::write(dir.path().join(FIRMWARE_COMMON).join("notes.txt"), b"not a module").unwrap();
+        let catalog = Catalog::default();
+        let service = installer(&root);
+        let (m, bytes) = package("market", "1", &[("theme.lua", b"name = \"Market\"")]);
+        assert_eq!(install(&service, &catalog, JOB, &m, &bytes)["state"], "installed");
+        let common = service.work.join("market").join(&m.sha256).join("common");
+        assert_eq!(fs::read(common.join("color.lua")).unwrap(), b"firmware color");
+        assert_eq!(fs::read(common.join("newer.lua")).unwrap(), b"a module added later");
+        assert!(!common.join("notes.txt").exists());
+        assert_eq!(fs::read(root.join("common/color.lua")).unwrap(), b"user's edit");
     }
 
     #[test]

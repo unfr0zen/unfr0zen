@@ -21,6 +21,11 @@ pub const MANIFEST: &str = "media/scratch/.unfr0zen/manifest";
 /// The user-owned Lua themes and shared modules, one directory each.
 pub const THEMES: &str = "media/scratch/.unfr0zen/themes";
 
+/// The shared theme modules as this firmware ships them, replaced by every
+/// setup: what marketplace themes are installed against, and the record of
+/// what setup last seeded into the user's THEMES/common.
+pub const THEME_COMMON: &str = "media/scratch/.unfr0zen/theme-common";
+
 /// Whether a path holds user-editable theme data rather than firmware.
 pub fn theme_data(name: &str) -> bool {
     name.strip_prefix(THEMES).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))

@@ -24,7 +24,9 @@ again.
 Install and contribute dials in the [community theme catalog](https://github.com/unfr0zen/themes).
 Hyperdrive illustrates drawing in one module, LCD shows static layout, and Weather
 shows animation. The firmware supplies Stock and the Lua helpers in `common/`.
-A firmware update preserves installed theme folders and the selected dial.
+A firmware update preserves installed theme folders and the selected dial. It
+updates a helper in `common/` you left unchanged and keeps one you edited;
+catalog themes always run with the firmware's own copy of the helpers.
 
 ## A theme's files
 

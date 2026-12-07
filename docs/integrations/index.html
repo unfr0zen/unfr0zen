@@ -366,7 +366,7 @@ data:
                     </tbody>
                 </table>
             </div>
-            <p>Theme support is discovered from the firmware's native dial and controls at install. Firmware without compatible bindings is refused. A fresh installation starts with <b>Stock</b>. Choose an installed dial in <b>Settings → Themes</b>. Firmware updates preserve the selected dial and its installed files, including hand-edited themes and the fonts or modules they share.</p>
+            <p>Theme support is discovered from the firmware's native dial and controls at install. Firmware without compatible bindings is refused. A fresh installation starts with <b>Stock</b>. Choose an installed dial in <b>Settings → Themes</b>. Firmware updates preserve the selected dial and its installed files, including hand-edited themes and the fonts or modules they share. They update a shared helper in <code>themes/common</code> left unchanged since setup put it there and keep an edited one; themes from the catalog run with the firmware's own copy of the helpers, kept beside the themes folder in <code>theme-common</code>.</p>
             <ul>
                 <li>The ring, the button and the menus work as stock: the theme only draws the dial. It is drawn on the GPU at up to 60 frames a second while it moves, or on the processor at up to 30 where the firmware draws there.</li>
                 <li>A theme that fails shows the target and its error on the dial; pick another from <b>Settings → Themes</b>. A theme that keeps restarting the display is not started again until you pick it again.</li>

@@ -912,6 +912,49 @@ fn seed_theme_path(volume: &mut impl Volume, name: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// A shared theme module still as an earlier setup seeded it, which this
+/// setup may update: its owner, mode and digest. A module the user changed,
+/// and every other theme file, stays theirs.
+fn unmodified_seed(
+    volume: &mut impl Volume,
+    name: &str,
+    legacy: &mut Option<String>,
+) -> Result<Option<(String, u32, String)>> {
+    let Some(module) = name.strip_prefix(scratch::THEMES).and_then(|rest| rest.strip_prefix("/common/")) else {
+        return Ok(None);
+    };
+    // Only under real directories, as seeding made it.
+    let mut at = name;
+    while at != scratch::THEMES {
+        at = at.rsplit_once('/').unwrap().0;
+        if volume.entry_kind(at)? != Some(EntryKind::Directory) {
+            return Ok(None);
+        }
+    }
+    let Some(current) = volume.inspect(name)? else {
+        return Ok(None);
+    };
+    // What was seeded: the firmware's own copy from the last setup or, from
+    // a setup that kept none, its integrity manifest's line.
+    let seeded = match volume.inspect(&format!("{}/{module}", scratch::THEME_COMMON))? {
+        Some((_, _, sha)) => Some(sha),
+        None => {
+            if legacy.is_none() {
+                let manifest = volume.read(scratch::MANIFEST)?.map(|(_, _, data)| data).unwrap_or_default();
+                *legacy = Some(String::from_utf8_lossy(&manifest).into_owned());
+            }
+            let suffix = format!("  themes/common/{module}");
+            legacy
+                .as_deref()
+                .unwrap_or_default()
+                .lines()
+                .find_map(|line| line.strip_suffix(&suffix))
+                .map(str::to_string)
+        }
+    };
+    Ok((seeded.as_deref() == Some(current.2.as_str())).then_some(current))
+}
+
 /// Runs setup with a screen prepared from the same unit and settings.
 #[allow(clippy::too_many_arguments)]
 pub fn set_up_with_screen<V: Volume>(
@@ -953,6 +996,8 @@ pub fn set_up_with_screen<V: Volume>(
         return device("the mounted volume has no root-owned mode-755 bin/busybox or bin/toybox");
     }
     let (mut tree, mut originals) = (Tree::new(), Originals::new());
+    // Shared theme modules updated in place, as the user left them unchanged.
+    let mut updated_seeds = BTreeSet::new();
     fetch(volume, &mut tree, &mut originals, rootfs.files, true, true)?;
     let optional = (rootfs.optional_files)(&options);
     fetch(volume, &mut tree, &mut originals, &optional.iter().map(String::as_str).collect::<Vec<_>>(), false, false)?;
@@ -1050,6 +1095,15 @@ pub fn set_up_with_screen<V: Volume>(
             let (_, _, line) = overlay.files.iter_mut().find(|(name, _, _)| name == nestlocal::OPTIONS).unwrap();
             line.pop();
             line.extend_from_slice(b" -themes\n");
+            let firmware: Vec<_> = theme
+                .files
+                .iter()
+                .filter_map(|(name, mode, data)| {
+                    let module = name.strip_prefix(scratch::THEMES)?.strip_prefix("/common/")?;
+                    Some((format!("{}/{module}", scratch::THEME_COMMON), *mode, data.clone()))
+                })
+                .collect();
+            overlay.files.extend(firmware);
             overlay.files.append(&mut theme.files);
             overlay.directories.append(&mut theme.directories);
         }
@@ -1088,12 +1142,17 @@ pub fn set_up_with_screen<V: Volume>(
         let names: Vec<&str> =
             overlay.files.iter().map(|(name, _, _)| name.as_str()).filter(|name| !scratch::theme_data(name)).collect();
         fetch(volume, &mut tree, &mut originals, &names, false, false)?;
+        let mut legacy = None;
         for (name, mode, data) in overlay.files.drain(..) {
             if scratch::theme_data(&name) {
-                if !seed_theme_path(volume, &name)? {
+                if seed_theme_path(volume, &name)? {
+                    originals.insert(name.clone(), None);
+                } else if let Some(current) = unmodified_seed(volume, &name, &mut legacy)? {
+                    originals.insert(name.clone(), Some(current));
+                    updated_seeds.insert(name.clone());
+                } else {
                     continue;
                 }
-                originals.insert(name.clone(), None);
             }
             tree.insert(name, (data, mode));
         }
@@ -1332,7 +1391,9 @@ pub fn set_up_with_screen<V: Volume>(
     for write in writes.iter_mut().filter(|write| !WRITTEN_LAST.contains(&write.name.as_str())) {
         let Write { name, data, sha, owner, mode, .. } = write;
         check_staging_space(volume, name, data.len() as u64)?;
-        if scratch::theme_data(name) {
+        if scratch::theme_data(name) && updated_seeds.contains(name.as_str()) {
+            volume.write(name, data, owner, *mode)?;
+        } else if scratch::theme_data(name) {
             if !seed_theme_path(volume, name)? || !volume.write_seed(name, data, owner, *mode)? {
                 skipped.insert(name.clone());
                 *data = Vec::new();
@@ -2266,6 +2327,63 @@ esac
         for path in [&analog, &weather, &local_asset, &color, &chosen.to_string()] {
             assert_eq!(upgraded.files[path], preserved[path], "{path}");
         }
+    }
+
+    #[test]
+    fn setup_updates_shared_theme_modules_the_user_left_unchanged() {
+        let pki = nestlocal::generate_pki().unwrap();
+        let common = format!("{}/common", scratch::THEMES);
+        let (color, geom, anim) =
+            (format!("{common}/color.lua"), format!("{common}/geom.lua"), format!("{common}/anim.lua"));
+        let firmware = |module: &str| format!("{}/{module}", scratch::THEME_COMMON);
+        let setup = |volume: &mut FakeVolume, version: &str| {
+            let files = ["color.lua", "geom.lua", "anim.lua"]
+                .iter()
+                .map(|module| (format!("{common}/{module}"), 0o644, format!("{module} {version}").into_bytes()))
+                .collect();
+            set_up_with_screen(
+                volume,
+                Device::Diamond3,
+                Options { theme: Some(Overlay { files, directories: Vec::new() }), ..options() },
+                b"ARMV7".to_vec(),
+                &mut no_pki,
+                false,
+                |_, _| Ok(PreparedScreen { tree: Tree::new(), originals: Originals::new(), screen: None, patch: None }),
+            )
+            .unwrap()
+        };
+        // A unit set up before the firmware kept its own copy: its manifest
+        // records what was seeded. color.lua is as seeded, geom.lua was edited.
+        let mut unit = nestlocal_unit(Some(&pki));
+        for path in [scratch::THEMES, common.as_str()] {
+            unit.directories.insert(path.into(), "0:0 755".into());
+        }
+        unit.files.insert(color.clone(), ("0:0".into(), 0o644, b"color.lua 1".to_vec()));
+        unit.files.insert(geom.clone(), ("0:0".into(), 0o644, b"my geometry".to_vec()));
+        let manifest = format!(
+            "{}  themes/common/color.lua\n{}  themes/common/geom.lua\n",
+            sha256_hex(b"color.lua 1"),
+            sha256_hex(b"geom.lua 1")
+        );
+        unit.files.insert(scratch::MANIFEST.into(), ("0:0".into(), 0o644, manifest.into_bytes()));
+        let changes = setup(&mut unit, "2");
+        assert_eq!(unit.text(&color), "color.lua 2");
+        assert!(names(&changes).contains(color.as_str()));
+        assert_eq!(unit.text(&geom), "my geometry");
+        assert!(!names(&changes).contains(geom.as_str()));
+        assert_eq!(unit.text(&anim), "anim.lua 2");
+        // The firmware's own copy is complete and integrity-managed.
+        for module in ["color.lua", "geom.lua", "anim.lua"] {
+            assert_eq!(unit.text(&firmware(module)), format!("{module} 2"));
+        }
+        assert!(unit.text(scratch::MANIFEST).contains("theme-common/geom.lua"));
+        // The next update compares with that copy.
+        unit.files.insert(anim.clone(), ("0:0".into(), 0o644, b"my animation".to_vec()));
+        setup(&mut unit, "3");
+        assert_eq!(unit.text(&color), "color.lua 3");
+        assert_eq!(unit.text(&geom), "my geometry");
+        assert_eq!(unit.text(&anim), "my animation");
+        assert_eq!(unit.text(&firmware("anim.lua")), "anim.lua 3");
     }
 
     #[cfg(unix)]
