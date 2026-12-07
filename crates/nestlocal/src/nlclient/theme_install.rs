@@ -1,6 +1,9 @@
-//! Signed theme packages transferred over MQTT. Live managed IDs are links to
+//! Signed theme packages transferred over local integrations. Live managed IDs are links to
 //! immutable versions; switching the link is the commit point. The hidden
 //! marketplace directory is never offered by the normal themes catalog.
+mod wire;
+pub(crate) use wire::ThemeWire;
+
 use super::theme::{self, Catalog};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
@@ -986,6 +989,71 @@ mod tests {
             assert_eq!(installer.request(&chunk(job, i * CHUNK, bytes), catalog)["state"], "receiving");
         }
         installer.request(&json!({"op":"finish","job":job}), catalog)
+    }
+
+    #[test]
+    fn radio_frames_carry_signed_install_and_reject_corruption_without_replacing_local_themes() {
+        for (request_size, reply_size) in [(73, 72), (768, 768)] {
+            let root = tempfile::tempdir().unwrap();
+            let catalog = Catalog::default();
+            let service = installer(root.path());
+            let local = root.path().join("local");
+            fs::create_dir(&local).unwrap();
+            fs::write(local.join("theme.lua"), b"name = \"Local\"").unwrap();
+            let wire = ThemeWire::default();
+            let mut token = 0u32;
+            let mut rpc = |request: Value| -> Value {
+                token += 1;
+                let bytes = serde_json::to_vec(&request).unwrap();
+                let mut offset = 0usize;
+                for fragment in bytes.chunks(request_size - 8) {
+                    let mut packet = vec![1];
+                    packet.extend_from_slice(&token.to_le_bytes());
+                    packet.extend_from_slice(&(offset as u16).to_le_bytes());
+                    offset += fragment.len();
+                    packet.push(u8::from(offset == bytes.len()));
+                    packet.extend_from_slice(fragment);
+                    let reply = wire.exchange_with(&packet, reply_size, |request| {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        tx.send(service.request(&request, &catalog)).unwrap();
+                        Ok(rx)
+                    });
+                    assert_eq!(reply[0], 1);
+                    assert_eq!(u16::from_le_bytes([reply[5], reply[6]]) as usize, offset);
+                    // Lost ACK: retransmitting the last fragment must not run the operation twice.
+                    assert_eq!(wire.exchange_with(&packet, reply_size, |_| panic!("duplicate RPC")), reply);
+                }
+                let mut response = Vec::new();
+                loop {
+                    let mut poll = vec![2];
+                    poll.extend_from_slice(&token.to_le_bytes());
+                    poll.extend_from_slice(&(response.len() as u16).to_le_bytes());
+                    let page = wire.exchange_with(&poll, reply_size, |_| unreachable!());
+                    assert_eq!(page[0], 2);
+                    assert_eq!(page[5], 1);
+                    assert!(page.len() <= reply_size);
+                    assert_eq!(wire.exchange_with(&poll, reply_size, |_| unreachable!()), page);
+                    response.extend_from_slice(&page[10..]);
+                    if response.len() == u16::from_le_bytes([page[6], page[7]]) as usize {
+                        break;
+                    }
+                }
+                serde_json::from_slice(&response).unwrap()
+            };
+            let (manifest, bytes) = package("market", "1", &[("theme.lua", b"name = \"Market\"")]);
+            assert_eq!(rpc(begin(JOB, &manifest))["state"], "receiving");
+            let mut corrupt = bytes.clone();
+            corrupt[0] ^= 1;
+            assert_eq!(rpc(chunk(JOB, 0, &corrupt))["offset"], bytes.len());
+            assert_eq!(rpc(json!({"op":"finish","job":JOB}))["state"], "error");
+            assert!(!root.path().join("market").exists());
+            assert_eq!(rpc(begin(JOB, &manifest))["offset"], 0);
+            assert_eq!(rpc(chunk(JOB, 0, &bytes))["offset"], bytes.len());
+            assert_eq!(rpc(json!({"op":"finish","job":JOB}))["state"], "installed");
+            let (conflict, _) = package("local", "1", &[("theme.lua", b"name = \"Replacement\"")]);
+            assert_eq!(rpc(begin(JOB2, &conflict))["state"], "error");
+            assert_eq!(fs::read(local.join("theme.lua")).unwrap(), b"name = \"Local\"");
+        }
     }
 
     #[test]

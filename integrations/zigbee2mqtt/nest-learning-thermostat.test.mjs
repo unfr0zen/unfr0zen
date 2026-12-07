@@ -13,6 +13,8 @@ const [definition] = runInNewContext(source, {
   tz: {},
   logger: { debug() {} },
   isDummyDevice: () => true,
+  Buffer,
+  setTimeout,
 });
 const writer = (key) => definition.toZigbee.find((c) => c?.key.includes(key));
 function endpoint(mode) {
@@ -354,4 +356,172 @@ test("paired sensor reports combine split lists and track selection by serial", 
   assert.equal(entity.writes[0][0], 0xfc03);
   assert.equal(entity.writes[0][1][0].value, b);
   assert.equal(entity.writes[0][1][0].type, 0x42);
+});
+
+// A fake endpoint uses the same bounded binary envelope as ThemeWire. Lost
+// reads trigger repeated writes; the request bytes and final job are unique.
+function themeEndpoint(response, options = {}) {
+  let bytes = Buffer.alloc(0);
+  let reply;
+  let currentToken;
+  let writes = 0;
+  let polls = 0;
+  let submissions = 0;
+  let lost = false;
+  let stale = false;
+  let previousReply;
+  let request;
+  const responseBytes = Buffer.from(JSON.stringify(response), "utf8");
+  const endpoint = {
+    supportsInputCluster: (cluster) => cluster === 0xfc04,
+    write: async (cluster, attributes, opts) => {
+      assert.equal(cluster, 0xfc04);
+      assert.equal(opts.manufacturerCode, 0x10d6);
+      assert.equal(attributes[1].type, 0x41);
+      const packet = attributes[1].value;
+      assert.ok(Buffer.isBuffer(packet));
+      assert.ok(packet.length + 9 <= 82);
+      const token = packet.readUInt32LE(1);
+      const offset = packet.readUInt16LE(5);
+      currentToken ??= token;
+      assert.equal(currentToken, token);
+      assert.notEqual(token, 0);
+      writes++;
+      if (options.wireError || (options.busyOnce && writes === 1)) {
+        reply = Buffer.alloc(6);
+        reply[0] = 0x7f;
+        reply.writeUInt32LE(token, 1);
+        reply[5] = options.wireError ?? 2;
+        return;
+      }
+      if (packet[0] === 1) {
+        const fragment = packet.subarray(8);
+        if (offset < bytes.length) {
+          assert.deepEqual(fragment, bytes.subarray(offset, offset + fragment.length));
+        } else {
+          assert.equal(offset, bytes.length);
+          bytes = Buffer.concat([bytes, fragment]);
+        }
+        if (packet[7] && !request) {
+          request = JSON.parse(bytes.toString("utf8"));
+          submissions++;
+        }
+        reply = Buffer.alloc(7);
+        reply[0] = 1;
+        reply.writeUInt32LE(token, 1);
+        reply.writeUInt16LE(bytes.length, 5);
+      } else {
+        assert.equal(packet[0], 2);
+        assert.ok(request);
+        const pending = polls++ === 0;
+        const fragment = pending ? Buffer.alloc(0) : responseBytes.subarray(offset, offset + 62);
+        reply = Buffer.alloc(10 + fragment.length);
+        reply[0] = 2;
+        reply.writeUInt32LE(token, 1);
+        reply[5] = Number(!pending);
+        reply.writeUInt16LE(pending ? 0 : responseBytes.length, 6);
+        reply.writeUInt16LE(offset, 8);
+        fragment.copy(reply, 10);
+      }
+    },
+    read: async (cluster, attrs, opts) => {
+      assert.equal(cluster, 0xfc04);
+      assert.equal(attrs[0], 2);
+      assert.equal(opts.manufacturerCode, 0x10d6);
+      if (options.dropFirstRead && !lost) {
+        lost = true;
+        throw new Error("lost response");
+      }
+      assert.ok(reply.length + 10 <= 82);
+      if (options.staleRead && !stale && previousReply && !previousReply.equals(reply)) {
+        stale = true;
+        return { 2: previousReply };
+      }
+      previousReply = reply;
+      return { 2: reply };
+    },
+    inspect: () => ({ request, submissions, writes, polls }),
+  };
+  return endpoint;
+}
+const sendTheme = async (endpoint, request, get = false) => {
+  let state;
+  const meta = {
+    device: {
+      getEndpoint: (id) => {
+        assert.equal(id, 1);
+        return endpoint;
+      },
+    },
+    // Zigbee2MQTT publishes this authoritative device response, including
+    // when its optimistic mode is disabled.
+    publish: async (payload) => {
+      state = payload;
+    },
+    options: { optimistic: false },
+  };
+  const converter = writer("theme_install");
+  if (get) await converter.convertGet(null, "theme_install_inventory", meta);
+  else await converter.convertSet(null, "theme_install", request, meta);
+  return { state };
+};
+
+test("theme writes fragment UTF-8, retry identical lost acknowledgements, and poll a paged response", async () => {
+  const request = {
+    op: "chunk",
+    job: "job",
+    request_id: "send-1",
+    offset: 512,
+    data: "a".repeat(684),
+    note: "°",
+  };
+  const response = {
+    job: "job",
+    state: "receiving",
+    offset: 1024,
+    note: "é".repeat(60),
+  };
+  const endpoint = themeEndpoint(response, { dropFirstRead: true, staleRead: true, busyOnce: true });
+  const result = await sendTheme(endpoint, request);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.state.theme_install_status)), {
+    ...response,
+    request_id: "send-1",
+  });
+  const seen = endpoint.inspect();
+  assert.deepEqual(seen.request, request);
+  assert.equal(seen.submissions, 1);
+  assert.ok(seen.writes > 12);
+  assert.ok(seen.polls > 2);
+});
+
+test("theme inventory is nested and advertises Zigbee-sized chunks", async () => {
+  const inventory = {
+    protocol: 1,
+    chunk_size: 16384,
+    active: "stock",
+    themes: [{ id: "stock", label: "Stock" }],
+  };
+  const endpoint = themeEndpoint(inventory);
+  const result = await sendTheme(endpoint, { op: "inventory" }, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.state.theme_install_inventory)), { ...inventory, chunk_size: 512 });
+  assert.equal(result.state.theme_install_protocol, 1);
+  assert.deepEqual(endpoint.inspect().request, { op: "inventory" });
+});
+
+test("theme transport errors are correlated, unsupported devices do not write, and busy calls cannot interleave", async () => {
+  const endpoint = themeEndpoint({}, { wireError: 4 });
+  const result = await sendTheme(endpoint, { op: "finish", job: "job", request_id: "send-2" });
+  assert.equal(result.state.theme_install_status.job, "job");
+  assert.equal(result.state.theme_install_status.request_id, "send-2");
+  assert.equal(result.state.theme_install_status.state, "error");
+  assert.match(result.state.theme_install_status.error, /offset conflict/);
+  await assert.rejects(sendTheme({ supportsInputCluster: () => false }, { op: "inventory" }), /unavailable/);
+
+  const active = themeEndpoint({ job: "one", state: "installed" });
+  const first = sendTheme(active, { op: "finish", job: "one" });
+  const second = await sendTheme(active, { op: "finish", job: "two", request_id: "send-3" });
+  assert.equal(second.state.theme_install_status.job, "two");
+  assert.equal(second.state.theme_install_status.request_id, "send-3");
+  assert.match(second.state.theme_install_status.error, /busy/);
+  assert.equal((await first).state.theme_install_status.state, "installed");
 });

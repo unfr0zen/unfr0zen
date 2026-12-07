@@ -9,9 +9,8 @@
 //!       Control (with a fan), Thermostat User Interface Configuration
 //!       (°C or °F; its keypad lockout is the temperature lock, see LOCK),
 //!       Relative Humidity, and the manufacturer-specific clusters Weather
-//!       (see WEATHER): what the unit used to get from Google, written by
-//!       the coordinator, and Lock (see LOCK). Its Time client asks the
-//!       coordinator for the time (mod.rs).
+//!       (see WEATHER), Lock (see LOCK), and Theme Install when enabled.
+//!       Its Time client asks the coordinator for the time (mod.rs).
 //!   2   the backplate's temperature: Temperature Measurement
 //!   3   the fan timer's duration, minutes (with a fan): Analog Output
 //!   4   the target humidity, % (with a humidifier or dehumidifier): Analog
@@ -121,6 +120,13 @@ pub const HOT_WATER: u16 = 0xFC01;
 pub const LOCK: u16 = 0xFC02;
 const PAIRED_SENSOR_ENDPOINT: u8 = 56;
 const PAIRED_SENSOR: u16 = 0xFC03;
+/// Theme installer transport, endpoint 1: protocol version, request and response.
+pub const THEME_INSTALL: u16 = 0xFC04;
+const THEME_PROTOCOL: u16 = 0;
+const THEME_REQUEST: u16 = 1;
+const THEME_RESPONSE: u16 = 2;
+const THEME_REQUEST_MAX: usize = super::zcl::MAX_FRAME - 9;
+const THEME_RESPONSE_MAX: usize = super::zcl::MAX_FRAME - 10;
 const SENSOR_ATTRIBUTES: &[u16] = &[0, 1, 2, 3, 4, 5, 6, 7, 8];
 const LOCK_PIN: u16 = 0x0000;
 const HOT_WATER_ATTRIBUTES: &[u16] = &[0x0000, 0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0006];
@@ -297,6 +303,8 @@ pub struct Nest {
     pub endpoints: Vec<Endpoint>,
     /// The Weather cluster's attributes written so far.
     weather: Mutex<BTreeMap<u16, Value>>,
+    theme_wire: crate::nlclient::theme_install::ThemeWire,
+    theme_response: Mutex<Vec<u8>>,
 }
 
 /// The buckets and the computed state, as of now.
@@ -343,6 +351,9 @@ impl Nest {
         let has_fan = has("has_fan");
         let humidity_control = has("has_humidifier") || has("has_dehumidifier");
         let mut thermostat = vec![BASIC, POWER, IDENTIFY, THERMOSTAT, DISPLAY, HUMIDITY, WEATHER, LOCK];
+        if bridge.themes().is_some() {
+            thermostat.push(THEME_INSTALL);
+        }
         if has_fan {
             thermostat.push(FAN);
         }
@@ -444,7 +455,13 @@ impl Nest {
                 clusters: vec![BINARY_INPUT],
             });
         }
-        Nest { bridge, endpoints, weather: Mutex::new(BTreeMap::new()) }
+        Nest {
+            bridge,
+            endpoints,
+            weather: Mutex::new(BTreeMap::new()),
+            theme_wire: Default::default(),
+            theme_response: Mutex::new(Vec::new()),
+        }
     }
 
     /// Add endpoints as they become available. Keep served endpoints until restart.
@@ -1185,6 +1202,7 @@ impl Clusters for Nest {
             WEATHER => WEATHER_ATTRIBUTES.as_slice(),
             HOT_WATER => HOT_WATER_ATTRIBUTES,
             PAIRED_SENSOR => SENSOR_ATTRIBUTES,
+            THEME_INSTALL => &[THEME_PROTOCOL, THEME_REQUEST, THEME_RESPONSE],
             LOCK => &[LOCK_PIN],
             _ => return None,
         })
@@ -1234,6 +1252,9 @@ impl Clusters for Nest {
                 Some(Value::Enum8(u8::from(truthy(self.view().dev.get(crate::thermostat::commands::LOCK_ON)))))
             }
             (LOCK, LOCK_PIN) => Some(Value::Str(String::new())),
+            (THEME_INSTALL, THEME_PROTOCOL) => Some(Value::U8(1)),
+            (THEME_INSTALL, THEME_REQUEST) => Some(Value::Octets(Vec::new())),
+            (THEME_INSTALL, THEME_RESPONSE) => Some(Value::Octets(self.theme_response.lock().unwrap().clone())),
             (HUMIDITY, 0x0000) => {
                 let humidity = number(self.view().dev.get("current_humidity"));
                 Some(Value::U16(humidity.map_or(0xFFFF, |h| (h * 100.0).round() as u16)))
@@ -1303,6 +1324,12 @@ impl Clusters for Nest {
             },
             (PAIRED_SENSOR, 0, Value::Str(id)) => self.apply("paired_sensor", &id),
             (LOCK, LOCK_PIN, Value::Str(pin)) => self.apply("temperature_lock_pin", &pin),
+            (THEME_INSTALL, THEME_REQUEST, Value::Octets(request)) if request.len() <= THEME_REQUEST_MAX => {
+                let reply = self.theme_wire.exchange(&self.bridge, &request, THEME_RESPONSE_MAX);
+                *self.theme_response.lock().unwrap() = reply;
+                status::SUCCESS
+            }
+            (THEME_INSTALL, THEME_REQUEST, _) => status::INVALID_VALUE,
             (ANALOG_OUTPUT, a, v) => self.write_analog_output(endpoint, a, v),
             (ANALOG_INPUT, 0x0055, Value::F32(hours)) if endpoint == FILTER_RUNTIME_ENDPOINT => {
                 if hours == 0.0 {
@@ -1356,6 +1383,29 @@ mod tests {
         bridge.store.merge(&format!("device.{}", bridge.serial), &dev, 0, 0, true);
         bridge.store.merge(&format!("shared.{}", bridge.serial), &sh, 0, 0, true);
         Nest::new(bridge)
+    }
+
+    #[test]
+    fn maximum_theme_response_is_one_aps_frame() {
+        let mut n = nest(fields! {}, fields! {});
+        assert!(n.attributes(THERMOSTAT_ENDPOINT, THEME_INSTALL).is_none());
+        n.endpoints[0].clusters.push(THEME_INSTALL);
+        assert!(!n.reported().iter().any(|(_, cluster, _)| *cluster == THEME_INSTALL));
+        *n.theme_response.lock().unwrap() = vec![0xff; THEME_RESPONSE_MAX];
+        let read = [0x04, 0xd6, 0x10, 6, 0, 2, 0];
+        let reply = serve(&n, THERMOSTAT_ENDPOINT, THEME_INSTALL, &read).unwrap();
+        assert_eq!(reply.len(), super::super::zcl::MAX_FRAME);
+        assert_eq!(&reply[5..10], &[2, 0, 0, 0x41, THEME_RESPONSE_MAX as u8]);
+        assert_eq!(&reply[10..], &[0xff; THEME_RESPONSE_MAX]);
+        assert_eq!(
+            n.write(THERMOSTAT_ENDPOINT, THEME_INSTALL, THEME_REQUEST, Value::Octets(vec![0; THEME_REQUEST_MAX + 1])),
+            status::INVALID_VALUE
+        );
+        assert_eq!(n.write(THERMOSTAT_ENDPOINT, THEME_INSTALL, THEME_PROTOCOL, Value::U8(2)), status::READ_ONLY);
+        assert_eq!(
+            n.write(THERMOSTAT_ENDPOINT, THEME_INSTALL, THEME_RESPONSE, Value::Octets(vec![])),
+            status::READ_ONLY
+        );
     }
 
     #[test]

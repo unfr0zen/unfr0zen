@@ -24,6 +24,7 @@ mod ota;
 mod pairing;
 mod schedules;
 mod srp;
+mod theme_deploy;
 mod thermostat;
 mod thread;
 pub mod timer;
@@ -464,7 +465,12 @@ fn note_shape<S: rs_matter::persist::KvBlobStoreAccess>(
     endpoints: &[u16],
 ) -> bool {
     let path = storage.join(SHAPE_FILE);
-    let now = format!("{network} {shape:?} {endpoints:?}");
+    let mut now = format!("{network} {shape:?} {endpoints:?}");
+    // The theme endpoint also advertises the deployment cluster. A node
+    // already serving theme selection needs controllers to inspect it again.
+    if shape.themes {
+        now.push_str(" theme-deployment:1");
+    }
     if std::fs::read_to_string(&path).is_ok_and(|before| before == now) {
         return false;
     }
@@ -985,11 +991,18 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
         clusters!(desc::DescHandler::CLUSTER, HoldDuration::CLUSTER, Labels::CLUSTER),
     ));
     let screen = [extras::SCREEN_TIMEOUT, extras::SCREEN_BRIGHTNESS];
-    for id in screen.into_iter().chain(themes.then_some(extras::THEME)) {
+    for id in screen {
         endpoints.push(Endpoint::new(
             id,
             devices!(DEV_TYPE_MODE_SELECT),
             clusters!(desc::DescHandler::CLUSTER, Screen::CLUSTER, Labels::CLUSTER),
+        ));
+    }
+    if *themes {
+        endpoints.push(Endpoint::new(
+            extras::THEME,
+            devices!(DEV_TYPE_MODE_SELECT),
+            clusters!(desc::DescHandler::CLUSTER, Screen::CLUSTER, Labels::CLUSTER, theme_deploy::CLUSTER),
         ));
     }
     for id in heat_pump.endpoints() {
@@ -1240,6 +1253,10 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag>(
                     dataver: Dataver::new_rand(&mut rand),
                     nest: nest.clone(),
                 })),
+            )
+            .chain(
+                |e, c| e == extras::THEME && c == theme_deploy::CLUSTER.id,
+                Async(theme_deploy::Deploy::new(Dataver::new_rand(&mut rand), nest.bridge.clone())),
             )
             .chain(
                 |e, c| {
@@ -1723,6 +1740,21 @@ mod tests {
             ),
             [0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 56, 57]
         );
+    }
+
+    #[test]
+    fn theme_deployment_is_advertised_only_on_the_theme_endpoint() {
+        let mut shape = Shape::of(&nest(crate::fields! {}, crate::fields! {}));
+        for themes in [false, true] {
+            shape.themes = themes;
+            let endpoints = endpoints_for(&shape, false, false);
+            let deployment_endpoints: Vec<_> = endpoints
+                .iter()
+                .filter(|e| e.clusters.iter().any(|c| c.id == theme_deploy::CLUSTER.id))
+                .map(|e| e.id)
+                .collect();
+            assert_eq!(deployment_endpoints, if themes { vec![extras::THEME] } else { vec![] });
+        }
     }
 
     #[test]

@@ -759,7 +759,23 @@ fn retained_theme_deployment_commands_are_not_replayed() {
     client::Handler::message(&*b, topic, payload, true);
     assert!(rx.try_recv().is_err());
     client::Handler::message(&*b, topic, payload, false);
-    assert_eq!(rx.try_recv().unwrap()["op"], "status");
+    assert_eq!(rx.try_recv().unwrap().request["op"], "status");
+}
+
+#[test]
+fn non_mqtt_theme_requests_use_the_same_bounded_worker() {
+    let b = test_bridge();
+    let (tx, worker) = std::sync::mpsc::sync_channel(1);
+    b.mqtt.theme_install.set(tx).unwrap();
+    let request = serde_json::json!({"op":"inventory"});
+    let reply = b.submit_theme_request(request.clone()).unwrap();
+    assert!(b.submit_theme_request(request.clone()).is_err());
+    let job = worker.recv().unwrap();
+    assert_eq!(job.request, request);
+    let inventory = serde_json::json!({"protocol":1,"active":"stock"});
+    job.reply.unwrap().send(inventory.clone()).unwrap();
+    assert_eq!(reply.recv().unwrap(), inventory);
+    assert!(b.submit_theme_request(request).is_ok());
 }
 
 #[test]

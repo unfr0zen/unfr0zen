@@ -320,6 +320,128 @@ const HOT_WATER_NAME = String(HOT_WATER); // the cluster's name in Zigbee2MQTT's
 const LOCK = 0xfc02;
 const PAIRED_SENSOR_ENDPOINT = 56;
 const PAIRED_SENSORS = 0xfc03;
+// Theme installer: bounded manufacturer-specific octet-string attributes.
+// Each exchange fits one unfragmented secured APS frame (82 bytes).
+const THEME_INSTALL = 0xfc04;
+const THEME_PROTOCOL = 0;
+const THEME_REQUEST = 1;
+const THEME_RESPONSE = 2;
+const OCTET_STRING = 0x41;
+const THEME_FRAGMENT = 65;
+const THEME_CHUNK_SIZE = 512;
+const THEME_MAX_JSON = 65535;
+const THEME_TIMEOUT = 50000;
+const themeBusy = new WeakSet();
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function themeExchange(endpoint, request, token, deadline, valid) {
+  let lastError;
+  let failures = 0;
+  const options = () => ({ manufacturerCode: NEST_LABS, timeout: Math.max(1, Math.min(deadline - Date.now(), 5000)) });
+  while (Date.now() < deadline && failures < 3) {
+    try {
+      await endpoint.write(THEME_INSTALL, { [THEME_REQUEST]: { type: OCTET_STRING, value: request } }, options());
+      if (Date.now() >= deadline) break;
+      const attributes = await endpoint.read(THEME_INSTALL, [THEME_RESPONSE], options());
+      const reply = attributes[THEME_RESPONSE];
+      if (!Buffer.isBuffer(reply) || reply.length < 6 || reply.length > 72 || reply.readUInt32LE(1) !== token) {
+        throw new Error("invalid theme wire reply");
+      }
+      if (reply[0] === 0x7f) {
+        if (reply.length !== 6) throw new Error("invalid theme wire error");
+        if (reply[5] === 2) {
+          lastError = new Error("theme wire: busy");
+          await delay(250);
+          continue;
+        }
+        return reply;
+      }
+      // A previous acknowledgement can survive a lost write of this packet.
+      // Validate its operation and offset before moving forward.
+      if (!valid(reply)) throw new Error("stale or invalid theme wire reply");
+      return reply;
+    } catch (error) {
+      lastError = error;
+      failures++;
+    }
+  }
+  throw lastError ?? new Error("theme wire timed out");
+}
+
+async function themeRpc(endpoint, value) {
+  if (themeBusy.has(endpoint)) throw new Error("theme installer busy");
+  if (!value || typeof value !== "object" || Array.isArray(value) || typeof value.op !== "string") {
+    throw new Error("theme_install: expected a request object");
+  }
+  const request = Buffer.from(JSON.stringify(value), "utf8");
+  if (request.length === 0 || request.length > 2048) throw new Error("theme request too large");
+  const token = Math.floor(Math.random() * 0xffffffff) + 1;
+  const deadline = Date.now() + THEME_TIMEOUT;
+  themeBusy.add(endpoint);
+  try {
+    const exchange = async (packet, valid) => {
+      const reply = await themeExchange(endpoint, packet, token, deadline, valid);
+      if (reply[0] === 0x7f) {
+        throw new Error(
+          `theme wire: ${["", "malformed request", "busy", "unknown token", "offset conflict", "too large"][reply[5]] ?? "unknown error"}`,
+        );
+      }
+      return reply;
+    };
+    for (let offset = 0; offset < request.length;) {
+      const fragment = request.subarray(offset, offset + THEME_FRAGMENT);
+      const next = offset + fragment.length;
+      const packet = Buffer.alloc(8 + fragment.length);
+      packet[0] = 1;
+      packet.writeUInt32LE(token, 1);
+      packet.writeUInt16LE(offset, 5);
+      packet[7] = Number(next === request.length);
+      fragment.copy(packet, 8);
+      await exchange(packet, (reply) => reply.length === 7 && reply[0] === 1 && reply.readUInt16LE(5) === next);
+      offset = next;
+    }
+    const fragments = [];
+    let offset = 0;
+    let total;
+    while (Date.now() < deadline) {
+      const packet = Buffer.alloc(7);
+      packet[0] = 2;
+      packet.writeUInt32LE(token, 1);
+      packet.writeUInt16LE(offset, 5);
+      const reply = await exchange(packet, (reply) => {
+        if (reply.length < 10 || reply[0] !== 2 || reply.readUInt16LE(8) !== offset) return false;
+        const length = reply.readUInt16LE(6);
+        if (reply[5] === 0) return length === 0 && reply.length === 10 && offset === 0;
+        return (
+          reply[5] === 1 &&
+          length > 0 &&
+          length <= THEME_MAX_JSON &&
+          (total === undefined || total === length) &&
+          reply.length > 10 &&
+          offset + reply.length - 10 <= length
+        );
+      });
+      if (reply[5] === 0) {
+        await delay(200);
+        continue;
+      }
+      total = reply.readUInt16LE(6);
+      const fragment = reply.subarray(10);
+      fragments.push(fragment);
+      offset += fragment.length;
+      if (offset === total) {
+        const response = JSON.parse(Buffer.concat(fragments, total).toString("utf8"));
+        if (!response || typeof response !== "object" || Array.isArray(response))
+          throw new Error("invalid theme response");
+        return response;
+      }
+    }
+    throw new Error("theme wire timed out");
+  } finally {
+    themeBusy.delete(endpoint);
+  }
+}
+
 const temperatureSources = ["backplate", "external", "sensor"];
 const sensorMenus = new WeakMap();
 
@@ -446,6 +568,11 @@ function updatedWeek(cache, endpoint, mode, changes) {
 }
 
 const nest = {
+  theme_install_protocol: {
+    cluster: String(THEME_INSTALL),
+    type: ["readResponse", "attributeReport"],
+    convert: (model, msg) => (msg.data[THEME_PROTOCOL] === 1 ? { theme_install_protocol: 1 } : undefined),
+  },
   paired_sensor: {
     cluster: String(PAIRED_SENSORS),
     type: ["attributeReport", "readResponse"],
@@ -1084,6 +1211,46 @@ const set = {
       return { state: { filter_runtime: 0 } };
     },
   },
+  theme_install: {
+    key: ["theme_install", "theme_install_inventory"],
+    convertSet: async (entity, key, value, meta) => {
+      if (key !== "theme_install") throw new Error("theme_install_inventory is read-only");
+      const endpoint = meta.device.getEndpoint(THERMOSTAT);
+      if (!endpoint?.supportsInputCluster(THEME_INSTALL)) throw new Error("theme installer unavailable");
+      let state;
+      // Zigbee2MQTT merges state updates with its cached state. Correlate
+      // status with this individual MQTT request as well as the persisted job.
+      const correlation = typeof value?.request_id === "string" ? { request_id: value.request_id } : {};
+      try {
+        const response = await themeRpc(endpoint, value);
+        if (value.op === "inventory") {
+          if (response.protocol !== 1) throw new Error("unsupported theme installer protocol");
+          state = { theme_install_protocol: 1, theme_install_inventory: { ...response, chunk_size: THEME_CHUNK_SIZE } };
+        } else {
+          if (response.job !== value.job || typeof response.state !== "string")
+            throw new Error("mismatched theme response");
+          state = { theme_install_status: { ...response, ...correlation } };
+        }
+      } catch (error) {
+        if (value?.op === "inventory" || typeof value?.job !== "string") throw error;
+        state = {
+          theme_install_status: {
+            job: value.job,
+            state: "error",
+            error: String(error.message ?? error),
+            ...correlation,
+          },
+        };
+      }
+      // These are actual device responses, not optimistic predictions. Give
+      // them to Zigbee2MQTT's publisher even when optimistic state is off.
+      await meta.publish(state);
+    },
+    convertGet: async (entity, key, meta) => {
+      if (key !== "theme_install_inventory") throw new Error("get theme_install_inventory instead");
+      await set.theme_install.convertSet(entity, "theme_install", { op: "inventory" }, meta);
+    },
+  },
   weather: {
     key: ["outdoor_temperature", "outdoor_humidity", "weather"],
     // Zigbee2MQTT calls a converter once a message, for the first of its
@@ -1194,6 +1361,7 @@ const definition = {
     nest.schedule_mode,
     nest.heating_times,
     nest.hot_water_times,
+    nest.theme_install_protocol,
     nest.running,
     nest.backplate,
     nest.paired_sensor,
@@ -1236,6 +1404,7 @@ const definition = {
     set.switches,
     set.hot_water_boost,
     set.weather,
+    set.theme_install,
     set.external_temperature,
     set.motion,
   ],
@@ -1617,6 +1786,15 @@ const definition = {
         );
       }
     }
+    if (has(device, THERMOSTAT, THEME_INSTALL)) {
+      result.push(
+        e
+          .numeric("theme_install_protocol", ea.STATE)
+          .withLabel("Theme installer protocol")
+          .withCategory("diagnostic")
+          .withDescription("Version of the signed theme installation protocol"),
+      );
+    }
     return result;
   },
   meta: {
@@ -1672,6 +1850,12 @@ const definition = {
   onEvent: async (event) => {
     const start = ["start", "deviceAnnounce"].includes(event.type);
     const interviewed = event.type === "deviceInterview" && event.data.status === "successful";
+    const thermostat = event.data.device?.getEndpoint?.(THERMOSTAT);
+    if ((start || interviewed) && thermostat?.supportsInputCluster(THEME_INSTALL)) {
+      await thermostat
+        .read(THEME_INSTALL, [THEME_PROTOCOL], { manufacturerCode: NEST_LABS })
+        .catch((error) => logger.debug(`Theme protocol read: ${error}`, "zhc:nest"));
+    }
     const selector = event.data.device?.getEndpoint?.(PAIRED_SENSOR_ENDPOINT);
     if ((start || interviewed) && selector) {
       await readSensorMenu(selector).catch((error) => logger.debug(`Paired sensor read: ${error}`, "zhc:nest"));

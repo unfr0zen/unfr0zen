@@ -69,6 +69,7 @@ pub enum Value {
     Enum16(u16),
     F32(f32),
     Str(String),
+    Octets(Vec<u8>),
     /// UTCTime: seconds since 2000-01-01 UTC; 0xFFFFFFFF is none.
     Utc(u32),
 }
@@ -87,6 +88,7 @@ impl Value {
             Value::Enum8(_) => 0x30,
             Value::Enum16(_) => 0x31,
             Value::F32(_) => 0x39,
+            Value::Octets(_) => 0x41,
             Value::Str(_) => 0x42,
             Value::Utc(_) => 0xE2,
         }
@@ -101,6 +103,11 @@ impl Value {
             Value::U32(v) | Value::Utc(v) => out.extend(v.to_le_bytes()),
             Value::I8(v) => out.push(*v as u8),
             Value::I16(v) => out.extend(v.to_le_bytes()),
+            Value::Octets(bytes) => {
+                let bytes = &bytes[..bytes.len().min(254)];
+                out.push(bytes.len() as u8);
+                out.extend_from_slice(bytes);
+            }
             Value::Str(s) => {
                 let bytes = &s.as_bytes()[..s.len().min(254)];
                 out.push(bytes.len() as u8);
@@ -128,6 +135,13 @@ impl Value {
             0x30 => Value::Enum8(take(data, 1)?[0]),
             0x31 => Value::Enum16(u16::from_le_bytes(take(data, 2)?.try_into().ok()?)),
             0x39 => Value::F32(f32::from_le_bytes(take(data, 4)?.try_into().ok()?)),
+            0x41 => {
+                let len = take(data, 1)?[0] as usize;
+                if len == 255 {
+                    return None;
+                }
+                Value::Octets(take(data, len)?)
+            }
             0x42 => {
                 let len = take(data, 1)?[0] as usize;
                 Value::Str(String::from_utf8_lossy(&take(data, len)?).into_owned())
@@ -392,6 +406,11 @@ pub fn server_command(frame: &[u8]) -> Option<(u8, &[u8])> {
     };
     (control & (CLUSTER_SPECIFIC | TO_CLIENT | MANUFACTURER_SPECIFIC) == CLUSTER_SPECIFIC | TO_CLIENT)
         .then_some((*cmd, payload))
+}
+
+/// Whether a frame carries a manufacturer-specific header.
+pub fn is_manufacturer_specific(frame: &[u8]) -> bool {
+    frame.first().is_some_and(|control| control & MANUFACTURER_SPECIFIC != 0)
 }
 
 /// The manufacturer code a cluster's frames carry: the manufacturer's own
