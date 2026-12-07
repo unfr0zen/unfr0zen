@@ -339,7 +339,7 @@ fn full_scenes() -> Vec<Scene> {
                         1 => 35.0,
                         _ => 12.0,
                     },
-                    (index + mode as usize) % 2 == 0,
+                    (index + mode as usize).is_multiple_of(2),
                 );
                 scenes.push(scene);
             }
