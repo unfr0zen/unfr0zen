@@ -228,7 +228,7 @@ const LEVEL_CONTROLLABLE_OUTPUT: u16 = 0x0003;
 const ON_OFF_OUTPUT: u16 = 0x0002;
 const SIMPLE_SENSOR: u16 = 0x000C;
 
-const BASIC_ATTRIBUTES: &[u16] = &[0x0000, 0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0007, 0x4000];
+const BASIC_ATTRIBUTES: &[u16] = &[0x0000, 0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0007, 0x000D, 0x4000];
 const THERMOSTAT_ATTRIBUTES: &[u16] = &[
     0x0000,
     0x0001,
@@ -1225,6 +1225,9 @@ impl Clusters for Nest {
             (BASIC, 0x0007) => {
                 Some(Value::Enum8(if self.bridge.power.external() == Some(false) { 0x03 } else { 0x01 }))
             }
+            // The serial MQTT and Matter report, so a controller can tell the
+            // same unit over each.
+            (BASIC, 0x000D) => Some(Value::Str(self.bridge.serial.clone())),
             (BASIC, 0x4000) => Some(Value::Str(sprint(self.view().dev.get("current_version")))),
             // Volts, in 100 mV.
             (POWER, 0x0020) => {
@@ -1522,6 +1525,13 @@ mod tests {
         let reported = n.reported();
         assert!(reported.contains(&(1, BASIC, &[0x0007][..])));
         assert!(reported.contains(&(1, POWER, &[0x0020, 0x0021][..])));
+    }
+
+    #[test]
+    fn the_basic_cluster_gives_the_serial() {
+        let n = nest(fields! {}, fields! {});
+        assert_eq!(n.read(1, BASIC, 0x000D), Some(Value::Str(n.bridge.serial.clone())));
+        assert!(n.attributes(1, BASIC).unwrap().contains(&0x000D));
     }
 
     #[test]
