@@ -36,7 +36,7 @@ use crate::thermostat::bridge::Bridge;
 use crate::{logf, system::clock};
 
 use clusters::{Nest, THERMOSTAT, THERMOSTAT_ENDPOINT, TIME};
-use ezsp::{id, status, Aps, Callback, Ezsp, Incoming, Network, Reader};
+use ezsp::{id, status, Aps, Callback, Ezsp, Incoming, Neighbor, Network, Reader, Sent};
 use zcl::Value;
 
 /// Home Automation, and where reports go: the coordinator's first endpoint.
@@ -62,6 +62,9 @@ const FULL_REPORT: Duration = Duration::from_secs(600);
 const GET_WEEKLY_SCHEDULE_RESPONSE: u8 = 0x00;
 const FIRST_REPORT: Duration = Duration::from_secs(10);
 const JOIN_RETRY: Duration = Duration::from_secs(30);
+/// How long after joining the coordinator's messages, and the delivery of
+/// the answers, are logged: its interview of the unit.
+const INTERVIEW: Duration = Duration::from_secs(5 * 60);
 /// How long a unit on no network looks for one by itself, from when Zigbee
 /// starts or the unit leaves its network: after that only a pairing request
 /// from the settings menu looks again, so a unit left unpaired neither
@@ -215,6 +218,7 @@ fn run(
         boost_step: None,
         time_asked: None,
         next_time: Instant::now() + FIRST_REPORT,
+        interview_until: None,
     };
     let mut asked = false;
     crate::nlclient::settings_ui::status(
@@ -286,6 +290,7 @@ fn run(
             }
             attempt.deadline = None;
             crate::nlclient::settings_ui::status("zigbee", "Paired successfully");
+            server.interview_until = Some(Instant::now() + INTERVIEW);
             server.next_full = Instant::now() + FIRST_REPORT;
             server.next_time = server.next_full;
             keep(&mut ezsp, store);
@@ -316,6 +321,7 @@ fn run(
         if up && Instant::now() >= server.next_full {
             server.report(&mut ezsp, nest, true)?;
             keep(&mut ezsp, store);
+            log_links(&mut ezsp);
         }
         if up && Instant::now() >= server.next_time {
             server.ask_time(&mut ezsp)?;
@@ -351,6 +357,30 @@ fn keep(ezsp: &mut Ezsp, store: &Path) {
     });
     if let Err(e) = kept {
         logf!("zigbee: keeping the network: {e}");
+    }
+}
+
+/// Logs the unit's neighbours on one line: each one's short ID, the average
+/// LQI of what the unit hears from it, and the link costs of hearing it and
+/// of it hearing the unit (1 best, 7 worst; out cost 0: it has not said).
+fn log_links(ezsp: &mut Ezsp) {
+    let links = (|| {
+        let count = Reader(&ezsp.command(id::NEIGHBOR_COUNT, &[])?).u8()?;
+        let mut links = Vec::new();
+        for index in 0..count {
+            let answer = ezsp.command(id::GET_NEIGHBOR, &[index])?;
+            let mut r = Reader(&answer);
+            if r.u8()? == status::SUCCESS {
+                let n = Neighbor::read(&mut r)?;
+                links.push(format!("{:#06x} LQI {} cost {}/{}", n.node, n.lqi, n.in_cost, n.out_cost));
+            }
+        }
+        Ok::<_, String>(links)
+    })();
+    match links {
+        Ok(links) if links.is_empty() => logf!("zigbee: links: no neighbours"),
+        Ok(links) => logf!("zigbee: links (in/out cost): {}", links.join(", ")),
+        Err(e) => logf!("zigbee: reading the neighbours: {e}"),
     }
 }
 
@@ -459,6 +489,9 @@ fn join(ezsp: &mut Ezsp, ui_deadline: Option<Instant>) -> Result<bool, String> {
     scan.push(3); // about 120 ms a channel
     ezsp.expect(id::START_SCAN, &scan)?;
     let mut found: Option<(Network, u8)> = None;
+    // By PAN and channel: its stack profile, the beacons heard, those
+    // permitting joins, and the strongest signal (dBm).
+    let mut heard: BTreeMap<(u16, u8), (u8, u32, u32, i8)> = BTreeMap::new();
     let deadline = ui_deadline
         .map_or(Instant::now() + Duration::from_secs(15), |end| end.min(Instant::now() + Duration::from_secs(15)));
     'scan: while Instant::now() < deadline {
@@ -471,7 +504,16 @@ fn join(ezsp: &mut Ezsp, ui_deadline: Option<Instant>) -> Result<bool, String> {
                 id::NETWORK_FOUND_HANDLER => {
                     let mut r = Reader(&callback.params);
                     let network = Network::read(&mut r)?;
-                    let lqi = r.u8()?;
+                    let (lqi, rssi) = (r.u8()?, r.u8()? as i8);
+                    let pan = heard.entry((network.pan_id, network.channel)).or_insert((
+                        network.stack_profile,
+                        0,
+                        0,
+                        i8::MIN,
+                    ));
+                    pan.1 += 1;
+                    pan.2 += u32::from(network.allowing_join);
+                    pan.3 = pan.3.max(rssi);
                     if network.allowing_join
                         && network.stack_profile == 2
                         && found.as_ref().is_none_or(|(_, best)| lqi > *best)
@@ -484,6 +526,12 @@ fn join(ezsp: &mut Ezsp, ui_deadline: Option<Instant>) -> Result<bool, String> {
                 _ => {}
             }
         }
+    }
+    for ((pan_id, channel), (profile, beacons, permitting, rssi)) in heard {
+        logf!(
+            "zigbee: found PAN {pan_id:#06x} on channel {channel} (stack profile {profile}): {beacons} beacons, \
+             {permitting} permitting joins, strongest {rssi} dBm"
+        );
     }
     let Some((network, lqi)) = found else {
         return Ok(false);
@@ -676,14 +724,50 @@ struct Server {
     /// When to ask for the time: a minute after a read that got no time,
     /// else clock::RECHECK.
     next_time: Instant,
+    /// Until when the coordinator's interview after joining is logged.
+    interview_until: Option<Instant>,
 }
 
 impl Server {
     fn callback(&mut self, ezsp: &mut Ezsp, nest: &Nest, ota: &mut ota::Ota, callback: Callback) -> Result<(), String> {
-        if callback.id != id::INCOMING_MESSAGE_HANDLER {
-            return Ok(());
+        let interview = self.interview_until.is_some_and(|end| Instant::now() < end);
+        match callback.id {
+            id::INCOMING_MESSAGE_HANDLER => {}
+            // Every message that did not arrive (no route, or no
+            // acknowledgement from its destination), and during the
+            // interview every one that did.
+            id::MESSAGE_SENT_HANDLER => {
+                let sent = Sent::read(&callback.params)?;
+                if sent.status != status::SUCCESS {
+                    logf!(
+                        "zigbee: not delivered to {:#06x}, cluster {:#06x}: status {:#04x}",
+                        sent.destination,
+                        sent.aps.cluster,
+                        sent.status
+                    );
+                } else if interview {
+                    logf!(
+                        "zigbee: interview: delivered to {:#06x}, cluster {:#06x}",
+                        sent.destination,
+                        sent.aps.cluster
+                    );
+                }
+                return Ok(());
+            }
+            _ => return Ok(()),
         }
         let message = Incoming::read(&callback.params)?;
+        if interview {
+            logf!(
+                "zigbee: interview: from {:#06x} (LQI {}, RSSI {} dBm), cluster {:#06x} to endpoint {}: {:02x?}",
+                message.sender,
+                message.lqi,
+                message.rssi,
+                message.aps.cluster,
+                message.aps.destination_endpoint,
+                message.payload
+            );
+        }
         if message.aps.cluster == TIME && message.aps.destination_endpoint == THERMOSTAT_ENDPOINT {
             self.time_answer(nest, &message.payload);
         }
@@ -942,6 +1026,7 @@ mod tests {
             boost_step: None,
             time_asked: Some((SystemTime::now(), 9)),
             next_time: Instant::now(),
+            interview_until: None,
         };
         // Now, as the coordinator would have it: the clock is not off, and
         // the answer counts.
@@ -979,6 +1064,8 @@ mod tests {
                 destination_endpoint: 0xFF,
                 ..Aps::default()
             },
+            lqi: 0xff,
+            rssi: -40,
             sender: COORDINATOR,
             payload: payload.to_vec(),
         };
