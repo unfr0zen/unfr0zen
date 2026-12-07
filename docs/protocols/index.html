@@ -354,6 +354,7 @@ done</code></pre>
                         <tr><td data-label="Network">Basic: ManufacturerName</td><td data-label="Value"><code>Google Nest</code></td></tr>
                         <tr><td data-label="Network">Basic: ModelIdentifier</td><td data-label="Value">2nd generation: <code>Nest Learning Thermostat (gen2)</code>; 3rd generation: <code>Nest Learning Thermostat</code></td></tr>
                         <tr><td data-label="Network">Basic: HWVersion</td><td data-label="Value"><code>2</code> or <code>3</code>, matching the thermostat generation</td></tr>
+                        <tr><td data-label="Network">Basic: SerialNumber (<code>0x000D</code>)</td><td data-label="Value">The thermostat's serial, as MQTT and Matter report it</td></tr>
                         <tr><td data-label="Network">Basic: SWBuildID (<code>0x4000</code>)</td><td data-label="Value">Nest firmware version</td></tr>
                         <tr><td data-label="Network">Basic: PowerSource</td><td data-label="Value"><code>0x01</code> (mains) with outside power, from the backplate or USB; <code>0x03</code> (battery) on the battery alone. Reported when it changes</td></tr>
                     </tbody>

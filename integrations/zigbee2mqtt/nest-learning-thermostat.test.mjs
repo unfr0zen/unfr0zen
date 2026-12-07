@@ -190,6 +190,44 @@ test("the power source says whether the unit has outside power", () => {
   assert.equal(power.convert({}, { data: { modelId: "Nest" } }), undefined);
 });
 
+test("the serial comes from Basic's SerialNumber, by name or by id", () => {
+  const serial = definition.fromZigbee.find((c) => c?.cluster === "genBasic" && c.convert({}, { data: { 13: "x" } }));
+  assert.equal(serial.convert({}, { data: { serialNumber: "09AA01AC25160NMZ" } }).serial_number, "09AA01AC25160NMZ");
+  assert.equal(serial.convert({}, { data: { 13: "09AA01AC25160NMZ" } }).serial_number, "09AA01AC25160NMZ");
+  assert.equal(serial.convert({}, { data: { powerSource: 1 } }), undefined);
+  assert.equal(serial.convert({}, { data: { serialNumber: "" } }), undefined);
+});
+
+test("configure reads the serial, and firmware without one is no failure", async () => {
+  const reads = [];
+  const endpoint = {
+    supportsInputCluster: () => true,
+    bind: async () => {},
+    unbind: async () => {},
+    configureReporting: async () => {},
+    read: async (cluster, attributes) => {
+      reads.push(`${cluster} ${attributes.join()}`);
+      if (cluster === "genBasic" && attributes.includes(13)) throw new Error("UNSUPPORTED_ATTRIBUTE");
+    },
+  };
+  await definition.configure({ getEndpoint: () => endpoint }, {});
+  assert.ok(reads.includes("genBasic 13"));
+  assert.ok(reads.includes("msTemperatureMeasurement measuredValue"), "reads after it still run");
+});
+
+test("a start reads the serial again", async () => {
+  const reads = [];
+  const thermostat = {
+    supportsInputCluster: () => false,
+    read: async (cluster, attributes) => reads.push(`${cluster} ${attributes.join()}`),
+  };
+  await definition.onEvent({
+    type: "start",
+    data: { device: { getEndpoint: (id) => (id === 1 ? thermostat : undefined) } },
+  });
+  assert.ok(reads.includes("genBasic 13"));
+});
+
 test("configure reports the battery's charge and reads the power source again", async () => {
   const done = [];
   const endpoint = {
