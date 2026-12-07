@@ -44,6 +44,13 @@ jobs:
           name: Zigbee2MQTT schedule controls
           command: node --test integrations/zigbee2mqtt/nest-learning-thermostat.test.mjs
       - run:
+          name: Matter theme deployment descriptors
+          command: |
+            python3 -m pip install --quiet --target .work/matter-sdk 'python-matter-server[server]==8.1.2'
+            export PYTHONPATH="$PWD/.work/matter-sdk"
+            python3 -m unittest discover -s integrations/matter -v
+            python3 integrations/matter/start.py --help >/dev/null
+      - run:
           name: radio
           command: python3 -m pytest platform/common/radio/tests --junitxml=.work/test-results/radio/junit.xml
       # The built image's ARM code under Unicorn: source matching and the PHY's

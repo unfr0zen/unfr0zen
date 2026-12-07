@@ -139,6 +139,7 @@ MODULES = {
             "platform/common/localcloud",
             "platform/common/theme",
             "utils/bundle",
+            "utils/themes/release.pub",
             "Cargo.toml",
             "Cargo.lock",
             ".cargo",
@@ -156,6 +157,7 @@ CHECK = {
         "platform",
         "assets",
         "utils/bundle",
+        "utils/themes/release.pub",
         "Cargo.toml",
         "Cargo.lock",
         ".cargo",
@@ -165,7 +167,7 @@ CHECK = {
     "needs": list(MODULES),
 }
 CHECKS = dict.fromkeys(["test", "clippy"] + ["app-" + platform for platform in PLATFORMS], CHECK)
-CHECKS["test"] = {**CHECK, "paths": [*CHECK["paths"], "integrations/zigbee2mqtt"]}
+CHECKS["test"] = {**CHECK, "paths": [*CHECK["paths"], "integrations/zigbee2mqtt", "integrations/matter"]}
 
 # The jobs the app workflow lists, the ones the setup job looks for in the cache.
 APP_JOBS = list(MODULES) + ["test", "clippy", "app-linux-x86_64", "app-windows-x86_64", "app-macos"]

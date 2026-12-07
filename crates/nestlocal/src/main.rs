@@ -92,6 +92,10 @@ fn exit_on_panic() {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--validate-theme") {
+        let valid = args.len() == 2 && nlclient::theme_install::validate_child(std::path::Path::new(&args[1])).is_ok();
+        std::process::exit(if valid { 0 } else { 1 });
+    }
     let mut config = match flags::parse(&args) {
         Ok(c) => c,
         Err(None) => {
@@ -368,7 +372,7 @@ async fn run(config: flags::Config) {
         };
         let (broker, tls) =
             mqtt::tls::broker(&config.mqtt, config.mqtt_tls, &config.mqtt_ca).unwrap_or_else(|e| fatal!("{e}"));
-        bridge.run(&broker, &config.mqtt_user, &password, tls);
+        bridge.run(&broker, &config.mqtt_user, &password, tls, config.themes);
         broker_port = Some(broker.port);
     }
     if config.zigbee {
@@ -409,7 +413,7 @@ async fn run(config: flags::Config) {
     }
     if config.themes {
         let themes = theme::start(store.clone(), config.serial.clone(), outdoor.clone());
-        if let Some(bridge) = &integration {
+        if let Some(bridge) = &bridge {
             bridge.attach_themes(themes);
         }
     }

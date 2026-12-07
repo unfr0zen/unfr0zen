@@ -259,6 +259,18 @@ trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 impl Connection {
+    #[cfg(test)]
+    pub fn queued_publish(&mut self, name: &str) -> Option<(Vec<u8>, u8, bool)> {
+        while let Ok(request) = self.rx.try_recv() {
+            if let Request::Publish { topic, payload, qos, retain } = request {
+                if topic == name {
+                    return Some((payload, qos, retain));
+                }
+            }
+        }
+        None
+    }
+
     /// Keeps a connection to the broker, for good.
     pub async fn run(mut self, handler: Arc<impl Handler>) {
         let mut last_error = String::new();

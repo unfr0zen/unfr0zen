@@ -949,6 +949,14 @@ fn answer(nest: &Nest, message: &Incoming) -> (u8, Vec<Vec<u8>>) {
     if message.aps.profile != PROFILE_HA || !nest.endpoints.iter().any(|e| e.id == endpoint) {
         return (endpoint, Vec::new());
     }
+    if message.aps.cluster == clusters::THEME_INSTALL
+        && (message.kind > UNICAST_REPLY
+            || message.sender != COORDINATOR
+            || message.aps.destination_endpoint != THERMOSTAT_ENDPOINT
+            || !zcl::is_manufacturer_specific(&message.payload))
+    {
+        return (endpoint, Vec::new());
+    }
     let mut answers = zcl::serve_all(nest, endpoint, message.aps.cluster, &message.payload);
     answers.retain(|answer| message.kind <= UNICAST_REPLY || !zcl::is_default_response(answer));
     (endpoint, answers)
@@ -1125,6 +1133,62 @@ mod tests {
         // One that waited too long is not trusted.
         server.time_asked = Some((SystemTime::now() - clock::ANSWER - Duration::from_secs(1), 13));
         assert!(!server.time_answer(&nest, &answer(13, (now - ZIGBEE_EPOCH) as u32)));
+    }
+
+    #[test]
+    fn theme_transport_is_bounded_and_only_accepts_coordinator_manufacturer_unicast() {
+        let mut nest = Nest::new(crate::thermostat::bridge::tests::test_bridge());
+        // No themes enabled: the descriptor and capability read are absent.
+        assert!(!nest.endpoints[0].clusters.contains(&clusters::THEME_INSTALL));
+        let mut message = Incoming {
+            kind: 0,
+            aps: Aps {
+                profile: PROFILE_HA,
+                cluster: clusters::THEME_INSTALL,
+                source_endpoint: COORDINATOR_ENDPOINT,
+                destination_endpoint: THERMOSTAT_ENDPOINT,
+                ..Aps::default()
+            },
+            lqi: 0xff,
+            rssi: -40,
+            sender: COORDINATOR,
+            payload: vec![0x04, 0xd6, 0x10, 1, 0x00, 0, 0],
+        };
+        assert_eq!(answer(&nest, &message).1[0], [0x1c, 0xd6, 0x10, 1, 0x0b, 0, 0xc3]);
+
+        // Exercise the wire and ZCL envelope without starting the on-device
+        // installer (the common wire tests cover the worker).
+        nest.endpoints[0].clusters.push(clusters::THEME_INSTALL);
+        assert_eq!(answer(&nest, &message).1[0], [0x1c, 0xd6, 0x10, 1, 1, 0, 0, 0, 0x20, 1]);
+
+        // Largest legal non-final PUSH: 8 protocol header + 65 data bytes.
+        let mut request = vec![1, 7, 0, 0, 0, 0, 0, 0];
+        request.extend_from_slice(&[0xab; 65]);
+        let mut frame = vec![0x04, 0xd6, 0x10, 2, 0x02, 1, 0, 0x41, request.len() as u8];
+        frame.extend_from_slice(&request);
+        assert_eq!(frame.len(), zcl::MAX_FRAME);
+        message.payload = frame;
+        assert_eq!(answer(&nest, &message).1[0], [0x1c, 0xd6, 0x10, 2, 4, 0]);
+        // A retransmitted write has the same acknowledgement.
+        assert_eq!(answer(&nest, &message).1[0], [0x1c, 0xd6, 0x10, 2, 4, 0]);
+        message.payload = vec![0x04, 0xd6, 0x10, 3, 0, 2, 0];
+        let response = answer(&nest, &message).1.remove(0);
+        assert_eq!(response, [0x1c, 0xd6, 0x10, 3, 1, 2, 0, 0, 0x41, 7, 1, 7, 0, 0, 0, 65, 0]);
+        assert!(response.len() <= zcl::MAX_FRAME);
+
+        message.sender = 0x1234;
+        assert!(answer(&nest, &message).1.is_empty());
+        message.sender = COORDINATOR;
+        message.kind = 2;
+        assert!(answer(&nest, &message).1.is_empty());
+        message.kind = 0;
+        message.aps.destination_endpoint = 0xff;
+        assert!(answer(&nest, &message).1.is_empty());
+        message.aps.destination_endpoint = THERMOSTAT_ENDPOINT;
+        message.payload = vec![0x00, 3, 0, 0, 0];
+        assert!(answer(&nest, &message).1.is_empty());
+        message.payload = vec![0x04, 0xcd, 0xab, 3, 0, 0, 0];
+        assert_eq!(answer(&nest, &message).1[0].last(), Some(&zcl::status::UNSUP_MANUF_GENERAL_COMMAND));
     }
 
     #[test]

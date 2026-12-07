@@ -78,6 +78,7 @@ fn build_firmware(root: &Path) {
         root.join("crates/nestlocal"),
         root.join("crates/nestlocal-theme"),
         root.join("platform/common/theme"),
+        root.join("utils/themes/release.pub"),
         root.join("platform/common/zbwake"),
         root.join("platform/diamond3/zbwake"),
         root.join("platform/onyx/zbwake"),
@@ -454,11 +455,12 @@ fn preloads(root: &Path, out: &Path) {
 
 /// What draws customizable themes on the gen 3 (platform/common/theme): the
 /// library preloaded into nlclient and nestlocal's theme library it loads;
-/// and the Lua themes (crates/nestlocal/themes), listed in themes.rs.
+/// and the shared Lua helpers listed in themes.rs.
 fn theme(root: &Path, out: &Path) {
     let themes = root.join("crates/nestlocal/themes");
-    println!("cargo:rerun-if-changed={}", themes.display());
-    let (mut files, mut dirs) = (Vec::new(), vec![themes.clone()]);
+    let common = themes.join("common");
+    println!("cargo:rerun-if-changed={}", common.display());
+    let (mut files, mut dirs) = (Vec::new(), vec![common]);
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
             let path = entry.unwrap().path();

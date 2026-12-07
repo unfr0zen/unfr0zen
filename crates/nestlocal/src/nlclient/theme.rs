@@ -1,5 +1,5 @@
-//! Customizable home screen themes (-themes): the themes (themes/, which the
-//! setup installs in THEMES on the scratch volume) draw the home screen's dial
+//! Customizable home screen themes (-themes): Lua themes installed on the
+//! scratch volume draw the home screen's dial
 //! inside nlclient, on the GPU or the CPU as nlclient draws, through the theme preload (platform/common/theme) and the theme
 //! library (crates/nestlocal-theme). This side
 //! offers them in the settings menu's THEMES entry, keeps the choice, and
@@ -43,7 +43,7 @@ use crate::{logf, nlclient::settings_ui, thermostat::bridge};
 
 /// Where the setup installs the themes (unfr0zen-core's common::scratch::THEMES),
 /// one directory each. A scratch volume wiped since leaves only stock.
-const INSTALLED: &str = "/media/scratch/.unfr0zen/themes";
+pub(super) const INSTALLED: &str = "/media/scratch/.unfr0zen/themes";
 
 /// The theme chosen in the THEMES settings entry, kept across restarts.
 const CHOSEN: &str = "/media/data/nestlocal.theme";
@@ -58,7 +58,7 @@ const NAME_LIMIT: usize = 64;
 const SOURCE_LIMIT: u64 = 256 << 10;
 
 /// Whether `name` can name a theme: its folder's name.
-fn theme_id(name: &str) -> bool {
+pub(super) fn theme_id(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= NAME_LIMIT
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -76,7 +76,7 @@ fn installed(root: &Path, name: &str) -> bool {
 /// The theme `name` as the THEMES settings entry shows it: the name its
 /// theme.lua gives it (a `name = "..."` line), where that is one the
 /// library takes and a line of the catalog can hold, else its folder's.
-fn label(root: &Path, name: &str) -> String {
+pub(super) fn label(root: &Path, name: &str) -> String {
     if name == STOCK {
         return "Stock".into();
     }
@@ -94,7 +94,7 @@ fn label(root: &Path, name: &str) -> String {
 
 /// The themes the THEMES settings entry offers: stock, then every theme under
 /// `root` in the order its folder lists them.
-fn themes(root: &Path) -> Vec<String> {
+pub(super) fn themes(root: &Path) -> Vec<String> {
     let mut out = vec![STOCK.to_string()];
     if let Ok(entries) = std::fs::read_dir(root) {
         out.extend(
@@ -145,6 +145,10 @@ impl Catalog {
         self.state.lock().unwrap().0.clone()
     }
 
+    pub fn active_id(&self) -> String {
+        self.state.lock().unwrap().1.clone()
+    }
+
     /// The label of the theme shown.
     pub fn shown(&self) -> String {
         let (offered, chosen) = &*self.state.lock().unwrap();
@@ -190,6 +194,10 @@ impl Catalog {
             let offered: Vec<_> = self.offered().into_iter().map(|(_, label)| label).collect();
             format!("no theme {name:?}; installed: {}", offered.join(", "))
         })?;
+        self.pick_id(&id)
+    }
+
+    pub(super) fn pick_id(&self, id: &str) -> Result<(), String> {
         self.wake.store(true, Ordering::SeqCst);
         settings_ui::publish("theme.request", id.as_bytes()).map_err(|e| e.to_string())
     }
@@ -236,6 +244,18 @@ fn select(root: &Path, name: &str) -> std::io::Result<()> {
     } else {
         settings_ui::publish("theme.native.enabled", b"1")
     }
+}
+
+/// A power loss while selecting a theme leaves the old or new complete ID.
+fn persist_choice(name: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = Path::new(CHOSEN);
+    let temp = path.with_extension("theme.tmp");
+    let mut file = std::fs::File::create(&temp)?;
+    file.write_all(name.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(temp, path)?;
+    std::fs::File::open(path.parent().unwrap())?.sync_all()
 }
 
 /// Offers the themes and serves the chosen one, from the buckets of the
@@ -312,16 +332,29 @@ pub fn start(store: Arc<Store>, serial: String, outdoor: Arc<Outdoor>) -> Arc<Ca
                 let name = name.trim();
                 // The theme shown picked again is loaded again.
                 if installed(root, name) && (name != theme || name != STOCK) {
+                    // Confirm a selection only after its durable ID and the
+                    // native settings state agree.
+                    let selected = persist_choice(name).and_then(|()| {
+                        if name != STOCK {
+                            publish(name, picked + 1, &weather)?;
+                        }
+                        select(root, name)
+                    });
+                    if let Err(e) = selected {
+                        logf!("theme: {e}");
+                        let _ = persist_choice(&theme);
+                        let _ = publish(&theme, picked, &weather);
+                        let _ = select(root, &theme);
+                        kept.wake.store(false, Ordering::SeqCst);
+                        continue;
+                    }
                     theme = name.to_string();
                     picked += 1;
-                    // The library is on only while its state names a theme:
-                    // the state first for a theme, and for stock select
-                    // alone, the state following below.
-                    let state = if theme == "stock" { Ok(()) } else { publish(&theme, picked, &weather) };
-                    if let Err(e) = std::fs::write(CHOSEN, &theme).and(state).and_then(|()| select(root, &theme)) {
+                    logf!("theme: {}", label(root, &theme));
+                    offered = listed(root);
+                    if let Err(e) = settings_ui::publish("theme.catalog", catalog(root, &offered).as_bytes()) {
                         logf!("theme: {e}");
                     }
-                    logf!("theme: {}", label(root, &theme));
                     kept.set(entries(root, &offered), &theme);
                     // A pick from MQTT lights the display now that the theme
                     // is in place: nlclient takes the request as it commits
@@ -364,31 +397,27 @@ pub mod tests {
 
     #[test]
     fn stock_comes_first_then_every_theme_folder_as_listed() {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("themes");
-        let listed: Vec<String> = std::fs::read_dir(&source)
+        let root = std::env::temp_dir().join(format!("theme-picker-{}", std::process::id()));
+        for id in ["first", "second", "common"] {
+            std::fs::create_dir_all(root.join(id)).unwrap();
+            if id != "common" {
+                std::fs::write(root.join(id).join("theme.lua"), "").unwrap();
+            }
+        }
+        let listed: Vec<_> = std::fs::read_dir(&root)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .filter(|name| source.join(name).join("theme.lua").is_file())
+            .filter(|name| name != "common")
             .collect();
-        let offered = themes(&source);
+        let offered = themes(&root);
         assert_eq!(offered[0], "stock");
-        assert_eq!(offered[1..], listed[..]);
-        assert!(!offered.iter().any(|t| t == "common"));
-        assert_eq!(label(&source, "stock"), "Stock");
-        assert_eq!(label(&source, "missing"), "missing");
-        assert_eq!(themes(Path::new("/nonexistent/unfr0zen-themes")), ["stock"]);
-    }
-
-    #[test]
-    fn only_installed_themes_are_offered() {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("themes");
-        let shipped = &themes(&source)[1];
-        assert!(installed(&source, shipped) && installed(&source, "stock"));
-        let wiped = Path::new("/nonexistent/unfr0zen-themes");
-        assert!(installed(wiped, "stock"));
-        assert!(!installed(wiped, shipped));
-        assert!(!installed(&source, "common"), "a theme has a theme.lua");
-        assert!(!installed(&source, &format!("../themes/{shipped}")), "a theme is a folder's name");
+        assert_eq!(offered[1..], listed);
+        assert_eq!(label(&root, "stock"), "Stock");
+        assert_eq!(label(&root, "missing"), "missing");
+        assert!(!installed(&root, "common"));
+        assert!(!installed(&root, "../first"));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(themes(&root), ["stock"]);
     }
 
     #[test]

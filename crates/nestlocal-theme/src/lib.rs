@@ -1,6 +1,5 @@
 //! Customizable home screen themes, drawn: nestlocal's Lua themes
-//! (crates/nestlocal/themes, which the setup installs under
-//! /media/scratch/.unfr0zen/themes). The theme preload (platform/common/theme)
+//! from /media/scratch/.unfr0zen/themes. The theme preload (platform/common/theme)
 //! loads this library into nlclient and asks it for each frame of the dial:
 //! in nlclient's own GLES2 context (nestlocal_theme_draw), or, where nlclient
 //! draws on the CPU, into the pixels of its page or of the image it draws in
@@ -16,6 +15,7 @@
 //! failed with nestlocal's next state; one that takes nlclient down with it
 //! time after time is refused (engine::guard).
 #![allow(dead_code)]
+mod validation;
 mod engine {
     pub mod display;
     pub mod ft;
@@ -37,7 +37,7 @@ use engine::{
 use serde_json::Value;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -50,6 +50,7 @@ const THEMES: &str = "/media/scratch/.unfr0zen/themes";
 const GUARD: &str = "/media/scratch/.unfr0zen/theme.guard";
 /// Whether a frame is being drawn, for the guard's next start in this boot.
 const FRAME: &str = "/var/run/unfr0zen/theme.frame";
+const FAILURE: &str = "/var/run/unfr0zen/theme.failure";
 const GUARD_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// While this file is there when the library starts, the CPU painter times
@@ -68,6 +69,19 @@ struct Broken {
 
 pub fn theme_id(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Keep every lazy asset read on the release that supplied the running Lua.
+fn managed_revision<'a>(name: &str, target: &'a Path) -> Option<&'a str> {
+    let mut parts = target.strip_prefix(".marketplace").ok()?.iter();
+    if parts.next()? != name {
+        return None;
+    }
+    let digest = parts.next()?.to_str()?;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    (parts.next()? == name && parts.next().is_none()).then_some(digest)
 }
 
 static INPUT_REVISION: AtomicU64 = AtomicU64::new(0);
@@ -128,7 +142,7 @@ impl Motion {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct NativeState {
     target: f32,
     current: f32,
@@ -214,6 +228,7 @@ struct Engine {
     painting: Painting,
     theme: Option<Theme>,
     name: String,
+    managed_digest: Option<String>,
     picked: u64,
     broken: Option<Broken>,
     started: Instant,
@@ -252,10 +267,30 @@ fn weather_image(weather: &Value, now: i64) -> Option<&'static str> {
 }
 
 fn view(value: &Rc<Value>, now: f64, changed: f64, design: f32) -> Ui {
+    let local = chrono::Local::now();
+    use chrono::{Datelike, Timelike};
+    view_at(
+        value,
+        now,
+        changed,
+        design,
+        Clock {
+            weekday: local.weekday().num_days_from_sunday() as u8,
+            hour: local.hour() as u8,
+            minute: local.minute() as u8,
+            second: local.second() as u8,
+            epoch: local.timestamp(),
+            utc_offset: local.offset().local_minus_utc(),
+            ..Default::default()
+        },
+    )
+}
+
+fn view_at(value: &Rc<Value>, now: f64, changed: f64, design: f32, clock: Clock) -> Ui {
     let dev = &value["dev"];
     let sh = &value["shared"];
     let weather = &value["weather"];
-    let epoch = chrono::Utc::now().timestamp();
+    let epoch = clock.epoch;
     let fahrenheit = dev["temperature_scale"] == "F";
     let shown = |v: f64| if fahrenheit { (v * 1.8 + 32.0) as f32 } else { v as f32 };
     let temperature = |key: &str| sh[key].as_f64().map(shown).unwrap_or(0.0);
@@ -294,8 +329,6 @@ fn view(value: &Rc<Value>, now: f64, changed: f64, design: f32) -> Ui {
     });
     let time_to_target =
         dev["time_to_target"].as_f64().filter(|&t| t > epoch as f64).map(|t| ((t - epoch as f64) / 60.0).ceil() as u32);
-    let local = chrono::Local::now();
-    use chrono::{Datelike, Timelike};
     Ui {
         now,
         screen: "home",
@@ -341,19 +374,19 @@ fn view(value: &Rc<Value>, now: f64, changed: f64, design: f32) -> Ui {
             ..Default::default()
         },
         fan_on: sh["hvac_fan_state"] == true,
-        clock: Clock {
-            weekday: local.weekday().num_days_from_sunday() as u8,
-            hour: local.hour() as u8,
-            minute: local.minute() as u8,
-            second: local.second() as u8,
-            epoch: local.timestamp(),
-            utc_offset: local.offset().local_minus_utc(),
-            ..Default::default()
-        },
+        clock,
         nest: Nest(value.clone()),
         ..Default::default()
     }
 }
+fn apply_target(ui: &mut Ui, target: f32) {
+    if target.is_finite() {
+        let step = if ui.thermostat.unit == "F" { 1.0 } else { 0.5 };
+        ui.thermostat.target = (target / step).round() * step;
+        ui.thermostat.nudge = target - ui.thermostat.target;
+    }
+}
+
 impl Engine {
     unsafe fn new(loader: Loader, _framebuffer: u32) -> Result<Self, String> {
         let address = |name: &str| {
@@ -389,6 +422,7 @@ impl Engine {
             painting,
             theme: None,
             name: String::new(),
+            managed_digest: None,
             picked: 0,
             broken: None,
             started: Instant::now(),
@@ -421,9 +455,19 @@ impl Engine {
     }
     /// Loads the theme `name` and its fonts, counted by the crash-loop guard
     /// until it has run for GUARD_WINDOW (guard::watch) or failed here.
-    fn load(&mut self, name: &str) -> Result<Theme, String> {
-        guard::enter(Path::new(GUARD), Path::new(FRAME), name)?;
-        let loaded = Theme::load(&Path::new(THEMES).join(name)).and_then(|theme| {
+    fn load(&mut self, name: &str, target: &Path) -> Result<Theme, String> {
+        let root = Path::new(THEMES);
+        let mut dir = root.join(name);
+        self.managed_digest = managed_revision(name, target).map(str::to_owned);
+        let guard_id = match &self.managed_digest {
+            Some(sha) => {
+                dir = root.join(target);
+                format!("{name}/{sha}")
+            }
+            None => name.to_owned(),
+        };
+        guard::enter(Path::new(GUARD), Path::new(FRAME), &guard_id)?;
+        let loaded = Theme::load(&dir).and_then(|theme| {
             self.painting.use_fonts(&theme.fonts)?;
             Ok(theme)
         });
@@ -432,6 +476,19 @@ impl Engine {
             Err(_) => guard::leave(Path::new(GUARD)),
         }
         loaded
+    }
+
+    fn report_failure(&self, error: &str) {
+        let Some(digest) = &self.managed_digest else { return };
+        let failure = serde_json::json!({
+            "id": self.name,
+            "sha256": digest,
+            "error": error.chars().take(256).collect::<String>(),
+        });
+        let temp = PathBuf::from(format!("{FAILURE}.{}", std::process::id()));
+        if let Err(e) = std::fs::write(&temp, failure.to_string()).and_then(|()| std::fs::rename(&temp, FAILURE)) {
+            eprintln!("THEME cannot report failed release: {e}");
+        }
     }
 
     /// Paints the frame begun: the theme's, or the diagnostic's while the
@@ -470,7 +527,8 @@ impl Engine {
         let start = Instant::now();
         let path = "/var/run/unfr0zen/theme.native.json";
         let revision = std::fs::metadata(path).and_then(|m| m.modified()).map_err(|e| e.to_string())?;
-        if self.revision != Some(revision) {
+        let state_changed = self.revision != Some(revision);
+        if state_changed {
             self.data = Rc::new(
                 serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?,
             );
@@ -487,7 +545,12 @@ impl Engine {
             return Err("unknown theme".into());
         }
         let picked = value["picked"].as_u64().unwrap_or(0);
-        let theme_changed = name != self.name || picked != self.picked;
+        // An installer may commit and restart before asking for a reload.
+        // Resolve the selected package when nestlocal publishes state.
+        let link = state_changed.then(|| std::fs::read_link(Path::new(THEMES).join(name)).unwrap_or_default());
+        let theme_changed = name != self.name
+            || picked != self.picked
+            || link.as_deref().is_some_and(|path| managed_revision(name, path) != self.managed_digest.as_deref());
         if theme_changed {
             // Picked while this runs, not found chosen as it starts: the
             // guard's count starts again.
@@ -500,13 +563,14 @@ impl Engine {
             self.picked = picked;
             self.previous = None;
             self.stencil = false;
-            match self.load(name) {
+            match self.load(name, link.as_deref().unwrap_or(Path::new(""))) {
                 Ok(theme) => {
                     self.theme = Some(theme);
                     eprintln!("THEME Lua theme={name}");
                 }
                 Err(error) => {
                     eprintln!("THEME Lua theme={name}: {error}");
+                    self.report_failure(&error);
                     // The theme shown before leaves nothing behind.
                     self.painting.use_fonts(&[])?;
                     self.broken = Some(Broken { error, frame: false });
@@ -525,11 +589,7 @@ impl Engine {
         } else {
             target
         };
-        if target.is_finite() {
-            let step = if ui.thermostat.unit == "F" { 1.0 } else { 0.5 };
-            ui.thermostat.target = (target / step).round() * step;
-            ui.thermostat.nudge = target - ui.thermostat.target;
-        }
+        apply_target(&mut ui, target);
         if self.motion.update(
             now,
             INPUT_REVISION.load(Ordering::Acquire),
@@ -582,6 +642,7 @@ impl Engine {
             // The theme's frame failed: what it drew is finished where it
             // went, and the diagnostic drawn over all of it.
             eprintln!("THEME Lua theme={}: {error}", self.name);
+            self.report_failure(&error);
             let renderer = self.gpu()?;
             renderer.finish_texture();
             renderer.abandon();
@@ -602,7 +663,7 @@ impl Engine {
             direct = false;
             self.gpu()?.use_external_target(false);
             self.gpu()?.begin(&geometry, design);
-            self.paint(&ui, now)?;
+            self.paint(&ui, now).inspect_err(|error| self.report_failure(error))?;
             self.gpu()?.finish_texture();
         }
         self.retained = !direct;
@@ -647,6 +708,7 @@ impl Engine {
         let begun = Instant::now();
         if let Err(error) = self.paint(&ui, now) {
             eprintln!("THEME Lua theme={}: {error}", self.name);
+            self.report_failure(&error);
             self.broken = Some(Broken { error, frame: true });
             self.soft()?.begin(size as f32, design);
             self.paint(&ui, now)?;
@@ -799,9 +861,66 @@ pub unsafe extern "C" fn nestlocal_theme_draw_pixels(
     }
 }
 
+/// Load fonts and exercise representative states before exposing a managed release.
+fn validate_staged(dir: &Path) -> Result<(), String> {
+    validation::staged(dir)
+}
+
+/// Validate a staged release in nestlocal's dedicated helper process.
+///
+/// # Safety
+/// A non-null `path` must point to a NUL-terminated string for this call.
+#[no_mangle]
+pub unsafe extern "C" fn nestlocal_theme_validate(path: *const c_char) -> bool {
+    if path.is_null() {
+        return false;
+    }
+    let Ok(path) = std::ffi::CStr::from_ptr(path).to_str() else {
+        return false;
+    };
+    match std::panic::catch_unwind(|| validate_staged(Path::new(path))) {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            eprintln!("THEME validation: {error}");
+            false
+        }
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_theme_that_fails_its_first_frame_cannot_be_installed() {
+        let dir = std::env::temp_dir().join(format!("theme-validate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("theme.lua"),
+            r#"return {api=1, name="Broken", draw=function() error("bad draw") end}"#,
+        )
+        .unwrap();
+        let result = validate_staged(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(result.unwrap_err().contains("bad draw"));
+    }
+
+    #[test]
+    fn only_a_link_to_its_own_immutable_version_is_managed() {
+        let digest = "e1".repeat(32);
+        let target = format!(".marketplace/my-theme/{digest}/my-theme");
+        assert_eq!(managed_revision("my-theme", Path::new(&target)), Some(digest.as_str()));
+        for invalid in [
+            target.replace("my-theme", "other"),
+            target.replace(&digest, "latest"),
+            format!("/{target}"),
+            format!("{target}/asset"),
+            format!("../{target}"),
+        ] {
+            assert!(managed_revision("my-theme", Path::new(&invalid)).is_none());
+        }
+    }
     #[test]
     fn native_state_overrides_stale_telemetry() {
         let data = serde_json::json!({"dev":{"temperature_scale":"F"},"shared":{"target_temperature_type":"off","current_temperature":0}});
@@ -875,40 +994,37 @@ mod tests {
         assert!(!theme_id(""));
     }
     #[test]
-    fn existing_lua_themes_load() {
-        let themes = Path::new(env!("UNFR0ZEN_ROOT")).join("crates/nestlocal/themes");
-        let mut names: Vec<String> = std::fs::read_dir(&themes)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.join("theme.lua").is_file())
-            .map(|p| p.file_name().unwrap().to_str().unwrap().to_string())
-            .collect();
-        names.sort();
-        assert!(names.len() >= 5, "{names:?}");
-        for name in names {
-            let path = themes.join(&name);
-            let theme = Theme::load(&path).unwrap();
-            assert_eq!(theme.design, 480.0);
-            assert!(!theme.fonts.is_empty());
-            let mut renderer = engine::soft::Renderer::new(240, 240).unwrap();
-            renderer.use_fonts(&theme.fonts).unwrap();
-            for (mode, scale) in ["heat", "cool", "range", "off"].into_iter().flat_map(|m| [(m, "C"), (m, "F")]) {
-                let state = serde_json::json!({"dev":{"temperature_scale":scale,"current_humidity":40},"shared":{"target_temperature_type":mode,"target_temperature":21,"target_temperature_low":19,"target_temperature_high":24,"current_temperature":19,"hvac_heater_state":true,"can_heat":true,"can_cool":true},
-                    "weather":{"temp_c":-3.5,"condition":"rainy","forecast":{"hourly":[{"hour":1,"time":4_000_000_000_i64,"temp_c":-2}]}}});
-                for now in [1.0, 1.1] {
-                    renderer.begin(240.0, theme.design);
-                    theme
-                        .draw(&mut renderer.painter(&theme.dir), &view(&Rc::new(state.clone()), now, 0.0, theme.design))
-                        .unwrap_or_else(|e| panic!("{name} in {mode} ({scale}): {e}"));
-                    assert!(
-                        renderer.pixmap.pixels().iter().filter(|p| p.red().max(p.green()).max(p.blue()) > 200).count()
-                            > 50,
-                        "{name} in {mode} ({scale}) must draw its readout"
-                    );
-                }
-            }
+    fn installed_helpers_draw_a_local_theme() {
+        let root = std::env::temp_dir().join(format!("theme-helpers-{}", std::process::id()));
+        let source = Path::new(env!("UNFR0ZEN_ROOT")).join("crates/nestlocal/themes/common");
+        let common = root.join("common");
+        let dial = root.join("mine");
+        std::fs::create_dir_all(&common).unwrap();
+        std::fs::create_dir_all(&dial).unwrap();
+        for entry in std::fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), common.join(entry.file_name())).unwrap();
         }
+        std::fs::write(
+            dial.join("theme.lua"),
+            r##"
+            local color = require("common:color")
+            local geom = require("common:geom")
+            local thermostat = require("common:thermostat")
+            return { name="Local", api=1, draw=function(gfx, ui)
+                assert(thermostat.text(21.5, "C") == "21.5")
+                local x, y = geom.polar(120, 20, 0)
+                assert(x == 120 and y == 100)
+                gfx:clear(color.mix("#000000", "#ffffff", 1))
+                return false
+            end }"##,
+        )
+        .unwrap();
+        let result = validate_staged(&dial);
+        std::fs::remove_dir_all(root).unwrap();
+        result.unwrap();
     }
+
     #[test]
     fn view_reads_the_equipment_and_the_weather() {
         let now = chrono::Utc::now().timestamp();
@@ -956,6 +1072,13 @@ mod tests {
         assert!(theme.draw(&mut renderer.painter(&theme.dir), &view(&Rc::new(data), 1.0, 0.0, theme.design)).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    /// Exercise every catalog theme through a larger deterministic state matrix.
+    #[test]
+    #[ignore]
+    fn validate_catalog_themes() {
+        validation::catalog();
+    }
+
     /// Renders themes in a range of states into PNGs, to look at:
     /// `THEME_PREVIEWS=DIR [THEME_PREVIEW_THEMES=a,b] cargo test -p
     /// nestlocal-theme previews -- --ignored`: every theme without the list.
@@ -964,7 +1087,9 @@ mod tests {
     fn previews() {
         let out = std::path::PathBuf::from(std::env::var("THEME_PREVIEWS").expect("THEME_PREVIEWS=DIR"));
         std::fs::create_dir_all(&out).unwrap();
-        let themes = Path::new(env!("UNFR0ZEN_ROOT")).join("crates/nestlocal/themes");
+        let themes = std::env::var_os("THEME_PREVIEW_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("UNFR0ZEN_ROOT")).join("crates/nestlocal/themes"));
         let names = std::env::var("THEME_PREVIEW_THEMES").unwrap_or_else(|_| {
             let mut all: Vec<String> = std::fs::read_dir(&themes)
                 .unwrap()
@@ -975,6 +1100,7 @@ mod tests {
             all.sort();
             all.join(",")
         });
+        assert!(!names.is_empty(), "set THEME_PREVIEW_ROOT to a directory containing theme folders");
         let day = 1_794_660_000_i64; // 2026-11-14 12:40 UTC
         let weather = |condition: &str, temp: f64| {
             serde_json::json!({"temp_c": temp, "humidity": 70, "condition": condition,
@@ -1017,12 +1143,19 @@ mod tests {
                 let epoch = day + ((hour - 12.0_f64) * 3600.0) as i64 - 2400;
                 // Frames a second apart: the last is kept, a moment after the scene settled.
                 for now in [1.0, 2.0, 3.0, 4.0, 4.5] {
-                    let mut ui = view(&data, now, 0.0, theme.design);
-                    ui.clock.hour = hour.floor() as u8;
-                    ui.clock.minute = ((hour.fract()) * 60.0) as u8;
-                    ui.clock.weekday = 6;
-                    ui.clock.epoch = epoch;
-                    ui.clock.utc_offset = 0;
+                    let ui = view_at(
+                        &data,
+                        now,
+                        0.0,
+                        theme.design,
+                        Clock {
+                            hour: hour.floor() as u8,
+                            minute: (hour.fract() * 60.0) as u8,
+                            weekday: 6,
+                            epoch,
+                            ..Default::default()
+                        },
+                    );
                     renderer.begin(480.0, theme.design);
                     theme
                         .draw(&mut renderer.painter(&theme.dir), &ui)

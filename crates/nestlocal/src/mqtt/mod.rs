@@ -36,7 +36,7 @@ pub mod tls;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tokio::sync::{mpsc, Notify};
@@ -48,6 +48,12 @@ use crate::logf;
 use crate::system::clock;
 use crate::thermostat::bridge::{eco_targets, hot_water_boost, hot_water_boost_step, Bridge};
 use crate::thermostat::commands::LOCK_PIN_HASH;
+
+/// A shared theme installer request; direct MQTT also receives its published status.
+struct ThemeRequest {
+    request: Value,
+    reply: Option<std::sync::mpsc::Sender<Value>>,
+}
 
 pub(crate) struct State {
     pub(crate) base: String,
@@ -68,6 +74,10 @@ pub(crate) struct State {
     /// Has keep_boost look at the running hot water boost again: a bucket
     /// changed, or the unit woke.
     boost_check: Notify,
+    theme_install: OnceLock<std::sync::mpsc::SyncSender<ThemeRequest>>,
+    theme_busy: AtomicBool,
+    theme_wire_until: Mutex<Option<Instant>>,
+    themes_enabled: AtomicBool,
 }
 
 impl State {
@@ -87,6 +97,10 @@ impl State {
             time_ok,
             time_ok_rx: Mutex::new(Some(time_ok_rx)),
             boost_check: Notify::new(),
+            theme_install: OnceLock::new(),
+            theme_busy: AtomicBool::new(false),
+            theme_wire_until: Mutex::new(None),
+            themes_enabled: AtomicBool::new(false),
         }
     }
 }
@@ -106,7 +120,9 @@ impl Bridge {
         user: &str,
         password: &str,
         tls: Option<Arc<rustls::ClientConfig>>,
+        themes_enabled: bool,
     ) {
+        self.mqtt.themes_enabled.store(themes_enabled, Ordering::Relaxed);
         let options = client::Options {
             client_id: format!("nestlocal-{}", self.serial),
             user: (!user.is_empty()).then(|| user.to_string()),
@@ -152,6 +168,7 @@ impl Bridge {
             let bridge = self.clone();
             live.on_change(move |alive| bridge.publish_availability(alive));
         }
+        self.start_theme_installer();
         tokio::spawn(self.clone().keep_time());
         tokio::spawn(self.clone().keep_boost());
         tokio::spawn(connection.run(self.clone()));
@@ -233,6 +250,13 @@ impl Bridge {
         }
         self.publish_state();
         self.publish_update();
+        if self.themes().is_some() {
+            self.publish_theme_inventory();
+        } else if !self.mqtt.themes_enabled.load(Ordering::Relaxed) {
+            if let Some(c) = self.mqtt.client.get() {
+                c.publish(&format!("{}/theme_install/inventory", self.mqtt.base), b"", 1, true);
+            }
+        }
     }
 
     fn message(&self, topic: &str, payload: &[u8]) {
@@ -251,6 +275,8 @@ impl Bridge {
                 (Some(updates), Some(request)) => updates.install(request),
                 _ => logf!("mqtt: update {text:?}: install, or a bundle's http(s) URL"),
             }
+        } else if topic == format!("{}/set/theme_install", self.mqtt.base) {
+            self.theme_install_request(payload);
         } else if topic == format!("{}/set/theme", self.mqtt.base) {
             let name = String::from_utf8_lossy(payload);
             match self.themes() {
@@ -263,6 +289,112 @@ impl Bridge {
             }
         } else if topic.starts_with(&format!("{}/set/", self.mqtt.base)) {
             self.command(topic, payload);
+        }
+    }
+
+    pub(crate) fn start_theme_installer(&self) {
+        if self.themes().is_none() || self.mqtt.theme_install.get().is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ThemeRequest>(4);
+        let bridge = self.me.clone();
+        if std::thread::Builder::new()
+            .name("theme-install".into())
+            .spawn(move || {
+                let installer = crate::nlclient::theme_install::Installer::device();
+                loop {
+                    let request = rx.recv_timeout(Duration::from_secs(1));
+                    if matches!(request, Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) {
+                        break;
+                    }
+                    let Some(bridge) = bridge.upgrade() else {
+                        break;
+                    };
+                    let Some(catalog) = bridge.themes() else {
+                        break;
+                    };
+                    if installer.recover(catalog) {
+                        bridge.publish_theme_inventory();
+                    }
+                    if let Ok(request) = request {
+                        bridge.mqtt.theme_busy.store(true, Ordering::Relaxed);
+                        let status = if request.request["op"] == "inventory" {
+                            crate::nlclient::theme_install::device_inventory(catalog)
+                        } else {
+                            installer.request(&request.request, catalog)
+                        };
+                        bridge.mqtt.theme_busy.store(false, Ordering::Relaxed);
+                        if let Some(reply) = request.reply {
+                            let _ = reply.send(status.clone());
+                        } else {
+                            bridge.publish_theme_status(&status);
+                        }
+                        if matches!(status["state"].as_str(), Some("installed" | "active" | "removed" | "rolled_back"))
+                        {
+                            bridge.publish_theme_inventory();
+                        }
+                    }
+                }
+            })
+            .is_ok()
+        {
+            let _ = self.mqtt.theme_install.set(tx);
+        }
+    }
+
+    fn theme_install_request(&self, payload: &[u8]) {
+        if payload.len() > 24 * 1024 {
+            return;
+        }
+        let Ok(request) = serde_json::from_slice::<Value>(payload) else {
+            return;
+        };
+        let queued = self
+            .mqtt
+            .theme_install
+            .get()
+            .is_some_and(|tx| tx.try_send(ThemeRequest { request: request.clone(), reply: None }).is_ok());
+        if !queued {
+            self.publish_theme_status(&serde_json::json!({"job":request["job"],"state":"error",
+                "error":"theme installer unavailable or busy"}));
+        }
+    }
+
+    /// Submit a request from a non-MQTT transport without blocking its protocol loop.
+    pub(crate) fn submit_theme_request(&self, request: Value) -> Result<std::sync::mpsc::Receiver<Value>, ()> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.mqtt
+            .theme_install
+            .get()
+            .ok_or(())?
+            .try_send(ThemeRequest { request, reply: Some(reply) })
+            .map_err(|_| ())?;
+        Ok(rx)
+    }
+
+    /// A paged theme operation can span multiple radio interactions. Expire
+    /// the wake hold automatically if the controller stops sending pages.
+    pub(crate) fn theme_wire_activity(&self) {
+        *self.mqtt.theme_wire_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(10));
+    }
+
+    fn publish_theme_status(&self, status: &Value) {
+        if let Some(c) = self.mqtt.client.get() {
+            c.publish(&format!("{}/theme_install/status", self.mqtt.base), status.to_string().as_bytes(), 1, false);
+        }
+    }
+
+    pub(crate) fn publish_theme_inventory(&self) {
+        if let Some(catalog) = self.themes() {
+            if let Some(c) = self.mqtt.client.get() {
+                let inventory = crate::nlclient::theme_install::device_inventory(catalog);
+                c.publish(
+                    &format!("{}/theme_install/inventory", self.mqtt.base),
+                    inventory.to_string().as_bytes(),
+                    1,
+                    true,
+                );
+            }
         }
     }
 
@@ -288,6 +420,8 @@ impl Bridge {
         self.mqtt.client.get().is_some_and(client::Client::holds_awake)
             || self.updates().is_some_and(|u| u.installing())
             || self.opentherm.writing()
+            || self.mqtt.theme_busy.load(Ordering::Relaxed)
+            || self.mqtt.theme_wire_until.lock().unwrap().is_some_and(|until| Instant::now() < until)
     }
 
     fn publish_availability(&self, alive: bool) {
@@ -442,6 +576,9 @@ impl client::Handler for Bridge {
         Bridge::connected(self);
     }
     fn message(&self, topic: &str, payload: &[u8], retained: bool) {
+        if retained && topic.strip_prefix(&self.mqtt.base) == Some("/set/theme_install") {
+            return logf!("mqtt: {topic}: ignored retained theme deployment command");
+        }
         if retained && self.supply_command(topic) {
             return logf!("mqtt: {topic}: ignored a retained supply limit, publish it unretained");
         }

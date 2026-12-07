@@ -196,9 +196,12 @@ impl Bridge {
         themes.on_change(move || {
             if let Some(bridge) = bridge.upgrade() {
                 bridge.publish_state();
+                bridge.publish_theme_inventory();
             }
         });
         let _ = self.themes.set(themes);
+        self.start_theme_installer();
+        self.publish_theme_inventory();
     }
 
     /// The home screen themes, with -themes.

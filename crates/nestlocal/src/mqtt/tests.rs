@@ -512,7 +512,7 @@ async fn numeric_boost_discovery_retires_legacy_control_types() {
     b.store.merge("shared.S", &Fields::new(), 0, 0, true);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let broker = client::Broker::parse(&format!("tcp://{}", listener.local_addr().unwrap())).unwrap();
-    b.run(&broker, "", "", None);
+    b.run(&broker, "", "", None, false);
     let (mut conn, _) = listener.accept().await.unwrap();
     let mut buf = bytes::BytesMut::new();
     client::tests::read_packet(&mut conn, &mut buf).await;
@@ -574,7 +574,7 @@ async fn a_new_root_removes_the_entities_then_announces_them_again() {
     b.store.merge("device.S", &dev, 0, 0, true);
     b.store.merge("shared.S", &sh, 0, 0, true);
     let broker = client::Broker::parse(&format!("tcp://{}", listener.local_addr().unwrap())).unwrap();
-    b.run(&broker, "", "", None);
+    b.run(&broker, "", "", None, false);
     let (mut conn, _) = listener.accept().await.unwrap();
     let mut buf = bytes::BytesMut::new();
     client::tests::read_packet(&mut conn, &mut buf).await; // CONNECT
@@ -624,7 +624,7 @@ async fn bridge_over_a_loopback_broker() {
     b.store.merge("device.S", &dev, 0, 0, true);
     b.store.merge("shared.S", &sh, 0, 0, true);
     let broker = client::Broker::parse(&format!("tcp://{}", listener.local_addr().unwrap())).unwrap();
-    b.run(&broker, "", "", None);
+    b.run(&broker, "", "", None, false);
     let (mut conn, _) = listener.accept().await.unwrap();
     let mut buf = bytes::BytesMut::new();
     client::tests::read_packet(&mut conn, &mut buf).await; // CONNECT
@@ -747,4 +747,54 @@ fn external_and_official_sensors_follow_live_file_changes() {
     eventually(|| ids() == [external, "backplate"]);
     assert_eq!(selected(), "backplate");
     assert!(b.apply("mqtt", "paired_sensor", official).is_err());
+}
+
+#[test]
+fn retained_theme_deployment_commands_are_not_replayed() {
+    let b = test_bridge();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    b.mqtt.theme_install.set(tx).unwrap();
+    let topic = "nestlocal/S/set/theme_install";
+    let payload = br#"{"op":"status","job":"00000000-0000-0000-0000-000000000001"}"#;
+    client::Handler::message(&*b, topic, payload, true);
+    assert!(rx.try_recv().is_err());
+    client::Handler::message(&*b, topic, payload, false);
+    assert_eq!(rx.try_recv().unwrap().request["op"], "status");
+}
+
+#[test]
+fn non_mqtt_theme_requests_use_the_same_bounded_worker() {
+    let b = test_bridge();
+    let (tx, worker) = std::sync::mpsc::sync_channel(1);
+    b.mqtt.theme_install.set(tx).unwrap();
+    let request = serde_json::json!({"op":"inventory"});
+    let reply = b.submit_theme_request(request.clone()).unwrap();
+    assert!(b.submit_theme_request(request.clone()).is_err());
+    let job = worker.recv().unwrap();
+    assert_eq!(job.request, request);
+    let inventory = serde_json::json!({"protocol":1,"active":"stock"});
+    job.reply.unwrap().send(inventory.clone()).unwrap();
+    assert_eq!(reply.recv().unwrap(), inventory);
+    assert!(b.submit_theme_request(request).is_ok());
+}
+
+#[test]
+fn deployment_capability_is_cleared_only_if_themes_are_disabled() {
+    let topic = "nestlocal/S/theme_install/inventory";
+    for enabled in [false, true] {
+        let b = test_bridge();
+        let (client, mut connection) = client::Client::connected_for_tests();
+        let _ = b.mqtt.client.set(client);
+        b.mqtt.themes_enabled.store(enabled, Ordering::Relaxed);
+        b.connected();
+        if enabled {
+            assert!(connection.queued_publish(topic).is_none(), "do not clear while waiting for enabled themes");
+            b.attach_themes(Arc::new(crate::nlclient::theme::Catalog::default()));
+            let (payload, qos, retained) = connection.queued_publish(topic).unwrap();
+            let inventory: Value = serde_json::from_slice(&payload).unwrap();
+            assert!(retained && qos == 1 && inventory["protocol"] == 1);
+        } else {
+            assert_eq!(connection.queued_publish(topic), Some((Vec::new(), 1, true)));
+        }
+    }
 }
