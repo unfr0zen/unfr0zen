@@ -18,6 +18,7 @@ mod attempt;
 mod attestation;
 mod ble;
 mod boiler;
+mod changes;
 mod extras;
 mod netifs;
 mod ota;
@@ -292,19 +293,27 @@ pub fn start(settings: Settings, bridge: Arc<Bridge>) {
     }
 }
 
+/// What wakes the reporting loop: `all` for changes it marks everywhere,
+/// `values` for those changes.rs narrows to what they reach.
+struct Changes {
+    all: async_channel::Receiver<()>,
+    values: async_channel::Receiver<()>,
+}
+
 /// Register once so endpoint changes reuse the same subscription to thermostat state.
-fn watch_changes(bridge: &Bridge) -> async_channel::Receiver<()> {
-    let (changed, changes) = async_channel::bounded::<()>(1);
+fn watch_changes(bridge: &Bridge) -> Changes {
+    let (changed, all) = async_channel::bounded::<()>(1);
+    let (valued, values) = async_channel::bounded::<()>(1);
     let readings = changed.clone();
     bridge.opentherm.on_change("matter", move || {
         let _ = readings.try_send(());
     });
-    let paired = changed.clone();
+    let paired = valued.clone();
     bridge.readings.on_change(move || {
         let _ = paired.try_send(());
     });
     let occupancy = changed.clone();
-    let reading = changed.clone();
+    let reading = valued.clone();
     let powered = changed.clone();
     let brightness = changed.clone();
     bridge.brightness.on_change(move || {
@@ -320,7 +329,7 @@ fn watch_changes(bridge: &Bridge) -> async_channel::Receiver<()> {
         let _ = powered.try_send(());
     });
     bridge.store.watch(move |_| {
-        let _ = changed.try_send(());
+        let _ = valued.try_send(());
     });
     bridge.occupancy.on_change(move || {
         let _ = occupancy.try_send(());
@@ -330,7 +339,7 @@ fn watch_changes(bridge: &Bridge) -> async_channel::Receiver<()> {
             let _ = reading.try_send(());
         });
     }
-    changes
+    Changes { all, values }
 }
 
 /// When the unit was made, as Matter's YYYYMMDD: its U-Boot environment's
@@ -361,7 +370,7 @@ fn leak(s: String) -> &'static str {
 
 /// Serves the unit until an error, or until its equipment changes the node
 /// (true).
-fn run(settings: &Settings, nest: Arc<Nest>, changes: &async_channel::Receiver<()>) -> Result<bool, Error> {
+fn run(settings: &Settings, nest: Arc<Nest>, changes: &Changes) -> Result<bool, Error> {
     if settings.thread {
         run_network(settings, nest, changes, thread::ThreadNetworks::new(), thread::Controller::default())
     } else {
@@ -524,7 +533,7 @@ fn block_on_transport<F: std::future::Future>(future: F, bluez: bool) -> Result<
 fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag + NetChangeNotif>(
     settings: &Settings,
     nest: Arc<Nest>,
-    changes: &async_channel::Receiver<()>,
+    changes: &Changes,
     networks: N,
     controller: C,
 ) -> Result<bool, Error> {
@@ -658,6 +667,7 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag + N
     // to a shorter length or ending: reported then too.
     let mut boosting = None;
     let mut report = pin!(async {
+        let mut seen = changes::Seen::of(&nest);
         loop {
             if shape.hot_water {
                 if let Err(e) = water_heater::report_boost(&im, &nest, &mut boosting) {
@@ -675,17 +685,25 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag + N
                     None => std::future::pending::<()>().await,
                 }
             };
-            match embassy_futures::select::select(changes.recv(), stepped).await {
-                embassy_futures::select::Either::First(Err(_)) => break,
-                embassy_futures::select::Either::First(Ok(())) => {
-                    if shape.grows_into(&current_shape(), settings.thread, external) {
-                        reshaped.set(true);
-                        break;
-                    }
-                }
-                embassy_futures::select::Either::Second(()) => {}
+            use embassy_futures::select::Either3;
+            let valued =
+                match embassy_futures::select::select3(changes.all.recv(), changes.values.recv(), stepped).await {
+                    Either3::First(Err(_)) | Either3::Second(Err(_)) => break,
+                    Either3::First(Ok(())) => Some(false),
+                    Either3::Second(Ok(())) => Some(true),
+                    Either3::Third(()) => None,
+                };
+            if valued.is_some() && shape.grows_into(&current_shape(), settings.thread, external) {
+                reshaped.set(true);
+                break;
             }
-            im.notify_all_changed();
+            let now = changes::Seen::of(&nest);
+            if valued == Some(true) {
+                changes::notify(&im, &seen.advance(now, &nest.bridge.serial));
+            } else {
+                im.notify_all_changed();
+                seen = now;
+            }
         }
         Ok::<(), Error>(())
     });

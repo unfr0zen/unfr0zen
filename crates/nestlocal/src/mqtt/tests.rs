@@ -121,6 +121,101 @@ fn the_hot_water_schedule_shows_only_on_a_unit_with_hot_water() {
 }
 
 #[test]
+fn the_same_state_is_not_sent_again() {
+    let b = test_bridge();
+    let (dev, sh) = everything();
+    b.store.merge("device.S", &dev, 0, 0, true);
+    b.store.merge("shared.S", &sh, 0, 0, true);
+    let (client, mut connection) = client::Client::connected_for_tests();
+    let _ = b.mqtt.client.set(client);
+    let states = |c: &mut client::Connection| {
+        client::Client::queued_publishes(c).into_iter().filter(|(t, _)| t == "nestlocal/S/state").count()
+    };
+    b.publish_state();
+    assert_eq!(states(&mut connection), 1);
+    b.publish_state();
+    assert_eq!(states(&mut connection), 0, "sent again unchanged");
+    b.mqtt.wakes.fetch_add(1, Ordering::Relaxed);
+    b.publish_state();
+    assert_eq!(states(&mut connection), 0, "sent for the wake count alone");
+    b.store.merge("shared.S", &fields! {"target_temperature_low" => 19}, 0, 0, true);
+    b.publish_state();
+    assert_eq!(states(&mut connection), 1, "a change not sent");
+    b.connected();
+    assert_eq!(states(&mut connection), 1, "not sent again on connecting");
+}
+
+#[test]
+fn readings_are_published_again_only_past_their_step() {
+    let b = test_bridge();
+    let (dev, sh) = everything();
+    b.store.merge("device.S", &dev, 0, 0, true);
+    b.store.merge("shared.S", &sh, 0, 0, true);
+    let (client, mut connection) = client::Client::connected_for_tests();
+    let _ = b.mqtt.client.set(client);
+    let watcher = b.clone();
+    b.store.watch(move |o| watcher.changed(o));
+    b.connected();
+    client::Client::queued_publishes(&mut connection);
+    let sent = |c: &mut client::Connection| {
+        let mut topics: Vec<_> = client::Client::queued_publishes(c).into_iter().map(|(t, _)| t).collect();
+        topics.sort();
+        topics
+    };
+    let device = |fields: Fields| {
+        b.store.merge("device.S", &fields, 0, 0, true);
+        b.publish_state();
+    };
+    device(fields! {"backplate_temperature" => 22.0, "current_humidity" => 41, "battery_level" => 3.9});
+    assert_eq!(sent(&mut connection), ["nestlocal/S/raw/device", "nestlocal/S/state"]);
+    device(fields! {"backplate_temperature" => 22.06, "current_humidity" => 41.4, "battery_level" => 3.901});
+    assert!(sent(&mut connection).is_empty(), "readings that moved less than their step");
+    device(fields! {"backplate_temperature" => 22.1});
+    assert_eq!(sent(&mut connection), ["nestlocal/S/raw/device", "nestlocal/S/state"], "0.1 from what was published");
+
+    // A paired sensor: its temperature, not the time it last sent one.
+    let sensor = |fields: Fields| b.store.merge("kryptonite.A", &fields, 0, 0, true);
+    sensor(fields! {"current_temperature" => 21.0, "last_updated_at" => 1});
+    assert_eq!(sent(&mut connection), ["nestlocal/S/raw/kryptonite"]);
+    sensor(fields! {"current_temperature" => 21.04, "last_updated_at" => 2});
+    assert!(sent(&mut connection).is_empty());
+    sensor(fields! {"current_temperature" => 21.1, "last_updated_at" => 3});
+    assert_eq!(sent(&mut connection), ["nestlocal/S/raw/kryptonite"]);
+}
+
+#[tokio::test]
+async fn a_change_to_several_buckets_sends_one_state() {
+    let b = test_bridge();
+    let (dev, sh) = everything();
+    b.store.merge("device.S", &dev, 0, 0, true);
+    b.store.merge("shared.S", &sh, 0, 0, true);
+    let (client, mut connection) = client::Client::connected_for_tests();
+    let _ = b.mqtt.client.set(client);
+    b.publish_state();
+    client::Client::queued_publishes(&mut connection);
+    let watcher = b.clone();
+    b.store.watch(move |o| watcher.changed(o));
+    tokio::spawn(b.clone().publish_changes());
+
+    // As the unit's PUT merges them: one bucket at a time, nothing awaited.
+    b.store.merge("device.S", &fields! {"fan_timer_duration" => 1800}, 0, 0, true);
+    b.store.merge("shared.S", &fields! {"target_temperature_low" => 19}, 0, 0, true);
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let topics: Vec<_> = client::Client::queued_publishes(&mut connection);
+    let states: Vec<Value> = topics
+        .iter()
+        .filter(|(t, _)| t == "nestlocal/S/state")
+        .map(|(_, p)| serde_json::from_slice(p).unwrap())
+        .collect();
+    assert_eq!(states.len(), 1, "{:?}", topics.iter().map(|(t, _)| t).collect::<Vec<_>>());
+    assert_eq!((&states[0]["fan_timer_duration"], &states[0]["target_low"]), (&json!("30"), &json!(19)));
+    assert!(topics.iter().any(|(t, _)| t == "nestlocal/S/raw/device"));
+    assert!(topics.iter().any(|(t, _)| t == "nestlocal/S/raw/shared"));
+}
+
+#[test]
 fn a_boost_stepping_down_or_ending_is_seen_once() {
     let now = chrono::Utc::now().timestamp();
     let boost = |left: i64| obj(json!({"hot_water_boost_time_to_end": now + left}));

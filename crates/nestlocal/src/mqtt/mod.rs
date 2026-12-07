@@ -66,6 +66,16 @@ pub(crate) struct State {
     announced: Mutex<Option<BTreeMap<String, String>>>, // discovery topic -> config last published
     /// <base>/hot_water_times as last published; None: not since connecting.
     hot_water_times: Mutex<Option<String>>,
+    /// <base>/state as last published, without `wakes`; None: not since
+    /// connecting. A state that differs from it only by readings that moved
+    /// less than thermostat/report.rs's steps is not sent: it is retained.
+    state_published: Mutex<Option<Fields>>,
+    /// Each bucket as last published to <base>/raw/<bucket>, by key, held
+    /// to the same steps.
+    raw_published: Mutex<BTreeMap<String, Fields>>,
+    /// A bucket changed: publish_changes sends the state once the change is
+    /// in, however many buckets it took.
+    state_due: Notify,
     /// The entities are removed, waiting out RENAME_WAIT.
     renaming: AtomicBool,
     time_asked: Mutex<Option<SystemTime>>, // when ask_time last asked, wall clock
@@ -92,6 +102,9 @@ impl State {
             wakes: AtomicU64::new(0),
             announced: Mutex::new(None),
             hot_water_times: Mutex::new(None),
+            state_published: Mutex::new(None),
+            raw_published: Mutex::new(BTreeMap::new()),
+            state_due: Notify::new(),
             renaming: AtomicBool::new(false),
             time_asked: Mutex::new(None),
             time_ok,
@@ -171,6 +184,7 @@ impl Bridge {
         self.start_theme_installer();
         tokio::spawn(self.clone().keep_time());
         tokio::spawn(self.clone().keep_boost());
+        tokio::spawn(self.clone().publish_changes());
         tokio::spawn(connection.run(self.clone()));
     }
 
@@ -234,10 +248,23 @@ impl Bridge {
         }
     }
 
+    /// Publishes the state after bucket changes. The unit's PUT merges its
+    /// buckets one by one, each a change: on the one runtime thread this
+    /// runs once the PUT is through, so one state goes out for all of them,
+    /// not one per bucket with the others not yet in.
+    async fn publish_changes(self: Arc<Self>) {
+        loop {
+            self.mqtt.state_due.notified().await;
+            self.publish_state();
+        }
+    }
+
     fn connected(&self) {
         logf!("mqtt: connected");
         *self.mqtt.announced.lock().unwrap() = None;
         *self.mqtt.hot_water_times.lock().unwrap() = None;
+        *self.mqtt.state_published.lock().unwrap() = None;
+        self.mqtt.raw_published.lock().unwrap().clear();
         *self.mqtt.boiler_published.lock().unwrap() = None;
         if let Some(c) = self.mqtt.client.get() {
             c.subscribe(&format!("{}/set/#", self.mqtt.base));
@@ -267,6 +294,7 @@ impl Bridge {
                 self.naming.lock().unwrap().home_assistant_started();
                 *self.mqtt.announced.lock().unwrap() = None;
                 *self.mqtt.boiler_published.lock().unwrap() = None;
+                *self.mqtt.state_published.lock().unwrap() = None;
                 self.publish_state();
             }
         } else if topic == format!("{}/set/update", self.mqtt.base) {
@@ -442,7 +470,7 @@ impl Bridge {
 
     fn changed(&self, o: &Object) {
         self.publish_raw(o);
-        self.publish_state();
+        self.mqtt.state_due.notify_one();
         self.mqtt.boost_check.notify_one();
     }
 
@@ -451,7 +479,18 @@ impl Bridge {
         // The lock PIN's hash stays on the unit: four digits are soon guessed from it.
         let mut value = o.value.clone();
         value.remove(LOCK_PIN_HASH);
-        self.publish(&format!("{}/raw/{typ}", self.mqtt.base), true, Value::Object(value).to_string().as_bytes());
+        let mut published = self.mqtt.raw_published.lock().unwrap();
+        if published.get(&o.key).is_some_and(|last| !raw_differs(typ, last, &value)) {
+            return;
+        }
+        if self.publish(
+            &format!("{}/raw/{typ}", self.mqtt.base),
+            true,
+            Value::Object(value.clone()).to_string().as_bytes(),
+        ) {
+            published.insert(o.key.clone(), value);
+        }
+        drop(published);
         if o.key == format!("schedule.{}", self.serial) {
             let configured = self.configured_schedule();
             let o = configured.as_ref().unwrap_or(o);
@@ -474,7 +513,18 @@ impl Bridge {
         };
         self.announce(dev, sh);
         let shown = self.shown(dev, sh);
-        self.publish(&format!("{}/state", self.mqtt.base), true, Value::Object(shown).to_string().as_bytes());
+        // The wake count alone changes on every wake: it goes with the next
+        // state that has news.
+        let mut compared = shown.clone();
+        compared.remove("wakes");
+        let mut last = self.mqtt.state_published.lock().unwrap();
+        // Remembered once queued: one dropped goes again with the next change.
+        if last.as_ref().is_none_or(|last| crate::thermostat::report::differs(last, &compared))
+            && self.publish(&format!("{}/state", self.mqtt.base), true, Value::Object(shown).to_string().as_bytes())
+        {
+            *last = Some(compared);
+        }
+        drop(last);
         self.publish_hot_water_times(dev);
     }
 
@@ -584,6 +634,20 @@ impl client::Handler for Bridge {
         }
         Bridge::message(self, topic, payload);
     }
+}
+
+/// Whether a bucket moved enough to publish again: as the state, and a
+/// paired sensor's by its temperature, not the time it last sent one.
+fn raw_differs(typ: &str, last: &Fields, now: &Fields) -> bool {
+    if typ == "kryptonite" {
+        let without = |f: &Fields| {
+            let mut f = f.clone();
+            f.remove("last_updated_at");
+            f
+        };
+        return crate::thermostat::report::differs(&without(last), &without(now));
+    }
+    crate::thermostat::report::differs(last, now)
 }
 
 /// Whether the boost length shown differs from the one `seen` holds, which

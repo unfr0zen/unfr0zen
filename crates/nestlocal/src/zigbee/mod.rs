@@ -125,6 +125,26 @@ impl PairingAttempt {
     }
 }
 
+/// Whether an attribute moved enough from its last report to report again:
+/// the unit's own readings by thermostat/report.rs's steps (0.1 °C, 1 %),
+/// in ZCL's hundredths; the battery is reported in whole percents already.
+fn moved(cluster: u16, attribute: u16, before: &Value, after: &Value) -> bool {
+    let step = match (cluster, attribute) {
+        (THERMOSTAT, 0x0000) | (clusters::TEMPERATURE, 0x0000) => 10,
+        (clusters::HUMIDITY, 0x0000) => 100,
+        _ => return before != after,
+    };
+    match (before, after) {
+        (Value::I16(b), Value::I16(a)) if *b != i16::MIN && *a != i16::MIN => {
+            (i32::from(*a) - i32::from(*b)).abs() >= step
+        }
+        (Value::U16(b), Value::U16(a)) if *b != u16::MAX && *a != u16::MAX => {
+            (i32::from(*a) - i32::from(*b)).abs() >= step
+        }
+        _ => before != after,
+    }
+}
+
 /// Runs the unit on Zigbee, on a thread of its own, once it has reported
 /// (its equipment decides what it offers); again after the radio fails, or
 /// when equipment it reports later adds endpoints.
@@ -821,7 +841,9 @@ impl Server {
             let changed: Vec<(u16, Value)> = attributes
                 .iter()
                 .filter_map(|&a| nest.read(endpoint, cluster, a).map(|v| (a, v)))
-                .filter(|(a, v)| self.reported.get(&(endpoint, cluster, *a)) != Some(v))
+                .filter(|(a, v)| {
+                    self.reported.get(&(endpoint, cluster, *a)).is_none_or(|last| moved(cluster, *a, last, v))
+                })
                 .collect();
             // As many attributes a frame as fit in it.
             let mut rest = changed.as_slice();
@@ -1068,6 +1090,20 @@ mod tests {
         for status in [0x04, 0x64, 0x33, 0x08] {
             assert_eq!(key_exchange(status), KeyExchange::Failed, "{status:#04x}");
         }
+    }
+
+    #[test]
+    fn readings_are_reported_again_only_past_their_step() {
+        let temp = |a: u16, b: i16, c: i16| moved(clusters::TEMPERATURE, a, &Value::I16(b), &Value::I16(c));
+        assert!(!temp(0x0000, 2213, 2222));
+        assert!(temp(0x0000, 2213, 2223));
+        assert!(temp(0x0000, i16::MIN, 2213), "a first reading");
+        assert!(temp(0x0001, -2000, -1999), "not a reading");
+        assert!(!moved(THERMOSTAT, 0x0000, &Value::I16(1820), &Value::I16(1811)));
+        assert!(moved(THERMOSTAT, 0x0012, &Value::I16(1820), &Value::I16(1821)), "a setpoint");
+        assert!(!moved(clusters::HUMIDITY, 0x0000, &Value::U16(4100), &Value::U16(4199)));
+        assert!(moved(clusters::HUMIDITY, 0x0000, &Value::U16(4100), &Value::U16(4200)));
+        assert!(moved(clusters::HUMIDITY, 0x0000, &Value::U16(u16::MAX), &Value::U16(4100)));
     }
 
     #[test]
