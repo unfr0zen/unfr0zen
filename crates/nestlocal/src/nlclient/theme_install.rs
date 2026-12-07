@@ -832,15 +832,26 @@ fn validate_runtime(path: &Path) -> Result<(), String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(err)?;
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    wait_validator(&mut child, std::time::Duration::from_secs(10))
+}
+
+/// The helper is reaped on completion or killed and reaped on any wait
+/// failure. Its wall budget includes decoding, Lua execution and drawing.
+fn wait_validator(child: &mut std::process::Child, budget: std::time::Duration) -> Result<(), String> {
+    let until = std::time::Instant::now() + budget;
     loop {
-        if let Some(status) = child.try_wait().map_err(err)? {
-            return if status.success() { Ok(()) } else { Err("theme failed runtime validation".into()) };
-        }
-        if std::time::Instant::now() >= until {
+        let failure = match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() { Ok(()) } else { Err("theme failed runtime validation".into()) };
+            }
+            Err(error) => Some(err(error)),
+            Ok(None) if std::time::Instant::now() >= until => Some("theme runtime validation timed out".into()),
+            Ok(None) => None,
+        };
+        if let Some(failure) = failure {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("theme runtime validation timed out".into());
+            return Err(failure);
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -1006,6 +1017,109 @@ mod tests {
         assert_eq!(service.request(&begin(JOB3, &m3), &catalog)["offset"], 0);
         bytes3[0] ^= 1;
         assert_eq!(install(&service, &catalog, JOB3, &m3, &bytes3)["state"], "installed");
+    }
+
+    #[test]
+    fn failed_staged_preflight_preserves_the_active_version_and_rollback_history() {
+        // Renderer tests exercise real Lua and media decoding. Here the
+        // injected validator simulates their rejection at the installer's
+        // staging boundary, after successful signature and byte checks.
+        fn preflight(path: &Path) -> Result<(), String> {
+            assert_eq!(path.file_name().unwrap(), "market");
+            assert_eq!(path.parent().unwrap().file_name().unwrap(), ".stage");
+            let lua = fs::read_to_string(path.join("theme.lua")).map_err(err)?;
+            if lua.contains("cooling draw") {
+                return Err("cooling frame: cooling draw".into());
+            }
+            if path.join("dial.png").is_file() {
+                assert_eq!(fs::read(path.join("dial.png")).unwrap(), b"corrupt PNG");
+                return Err("invalid PNG asset".into());
+            }
+            Ok(())
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let catalog = Catalog::default();
+        let open = || Installer::new(root.path(), key().public_key().as_ref().to_vec(), preflight);
+        let service = open();
+        let (first, b1) = package("market", "1", &[("theme.lua", b"name = \"First\"")]);
+        let (live, b2) = package("market", "2", &[("theme.lua", b"name = \"Live\"")]);
+        assert_eq!(install(&service, &catalog, JOB, &first, &b1)["state"], "installed");
+        assert_eq!(install(&service, &catalog, JOB2, &live, &b2)["state"], "installed");
+        theme::tests::set(&catalog, vec![("stock".into(), "Stock".into()), ("market".into(), "Live".into())], "market");
+        let pointer = fs::read_link(root.path().join("market")).unwrap();
+        let assert_live = || {
+            assert_eq!(catalog.active_id(), "market");
+            assert_eq!(fs::read_link(root.path().join("market")).unwrap(), pointer);
+            assert_eq!(managed(root.path(), "market").unwrap().1, live);
+            assert_eq!(previous(root.path(), "market", &live).unwrap().1, first);
+            assert_eq!(fs::read(root.path().join("market/theme.lua")).unwrap(), b"name = \"Live\"");
+        };
+
+        let (broken, bytes) = package(
+            "market",
+            "3",
+            &[(
+                "theme.lua",
+                b"return {api=1, name='Only heat works', draw=function(gfx,ui) if ui.thermostat.mode=='cool' then error('cooling draw') end end}",
+            )],
+        );
+        let response = install(&service, &catalog, JOB3, &broken, &bytes);
+        assert_eq!(response["state"], "error");
+        assert_eq!(response["error"], "cooling frame: cooling draw");
+        assert_live();
+        assert!(!service.work.join("market").join(&broken.sha256).exists());
+        assert_eq!(service.request(&json!({"op":"status","job":JOB3}), &catalog)["offset"], bytes.len());
+        drop(service);
+
+        // A service restart neither commits the failed staged tree nor
+        // rewrites the rollback pointer: finish can be attempted again.
+        let service = open();
+        let response = service.request(&json!({"op":"finish","job":JOB3}), &catalog);
+        assert_eq!(response["error"], "cooling frame: cooling draw");
+        assert_live();
+        assert_eq!(service.request(&json!({"op":"cancel","job":JOB3}), &catalog)["state"], "cancelled");
+        assert!(!service.work.join(".stage").exists());
+        assert!(!service.package().exists());
+
+        let (invalid_asset, bytes) = package(
+            "market",
+            "4",
+            &[
+                ("theme.lua", b"return {api=1, name='Image', draw=function(gfx) gfx:image('dial.png',0,0,10,10) end}"),
+                ("dial.png", b"corrupt PNG"),
+            ],
+        );
+        let response = install(&service, &catalog, JOB4, &invalid_asset, &bytes);
+        assert_eq!(response["state"], "error");
+        assert_eq!(response["error"], "invalid PNG asset");
+        assert_live();
+        assert!(!service.work.join("market").join(&invalid_asset.sha256).exists());
+        assert_eq!(service.request(&json!({"op":"cancel","job":JOB4}), &catalog)["state"], "cancelled");
+        assert!(!service.work.join(".stage").exists());
+        assert_live();
+    }
+
+    #[test]
+    fn child_validation_status_and_timeout_are_bounded_and_reaped() {
+        use std::process::Command;
+        use std::time::Duration;
+
+        for (code, success) in [("0", true), ("1", false)] {
+            let mut child = Command::new("/bin/sh").args(["-c", &format!("exit {code}")]).spawn().unwrap();
+            let result = wait_validator(&mut child, Duration::from_secs(2));
+            assert_eq!(result.is_ok(), success);
+            assert_eq!(child.try_wait().unwrap().unwrap().success(), success);
+            if !success {
+                assert_eq!(result.unwrap_err(), "theme failed runtime validation");
+            }
+        }
+        let mut child = Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        assert_eq!(
+            wait_validator(&mut child, Duration::from_millis(1)).unwrap_err(),
+            "theme runtime validation timed out"
+        );
+        assert!(!child.try_wait().unwrap().unwrap().success());
     }
 
     #[test]
