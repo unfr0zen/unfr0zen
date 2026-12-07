@@ -202,6 +202,17 @@ impl Client {
         (client, connection)
     }
 
+    /// The topics of the publishes queued so far, taken off the queue.
+    #[cfg(test)]
+    pub fn queued_publishes(connection: &mut Connection) -> Vec<(String, Vec<u8>)> {
+        std::iter::from_fn(|| connection.rx.try_recv().ok())
+            .filter_map(|r| match r {
+                Request::Publish { topic, payload, .. } => Some((topic, payload)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Whether the connection needs the unit awake for now (system/wake.rs).
     pub fn holds_awake(&self) -> bool {
         self.awake.load(Ordering::Relaxed)
