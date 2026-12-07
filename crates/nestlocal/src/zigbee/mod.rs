@@ -244,6 +244,8 @@ fn run(
         next_full: Instant::now() + FIRST_REPORT,
         pending: false,
         week: Vec::new(),
+        week_sending: Vec::new(),
+        week_next: 0,
         boost_step: None,
         time_asked: None,
         next_time: Instant::now() + FIRST_REPORT,
@@ -745,6 +747,11 @@ struct Server {
     pending: bool,
     /// The weekly schedule last sent, as its Get Weekly Schedule Responses.
     week: Vec<Vec<u8>>,
+    /// The week being sent, and how many of its responses went out: a full
+    /// REPORTS_IN_FLIGHT stops it partway, and the next round goes on from
+    /// there.
+    week_sending: Vec<Vec<u8>>,
+    week_next: usize,
     /// When a running hot water boost's length next changes, stepping down
     /// or ending with no bucket changing: a report is due then. On the wall
     /// clock, as the boost's end is: it counts the time the unit sleeps.
@@ -831,6 +838,8 @@ impl Server {
         if everything {
             self.reported.clear();
             self.week.clear();
+            self.week_sending.clear();
+            self.week_next = 0;
             self.next_full = Instant::now() + FULL_REPORT;
         }
         self.pending = false;
@@ -869,25 +878,49 @@ impl Server {
                 rest = &rest[fit..];
             }
         }
-        let week = nest.week();
-        if week != self.week {
-            for response in &week {
-                if !self.room() {
-                    self.pending = true;
-                    return Ok(());
-                }
-                self.sequence = self.sequence.wrapping_add(1);
-                let frame = zcl::server_command_out(self.sequence, GET_WEEKLY_SCHEDULE_RESPONSE, response);
-                let to = (COORDINATOR, COORDINATOR_ENDPOINT);
-                if !send_tagged(ezsp, to, THERMOSTAT_ENDPOINT, THERMOSTAT, &frame, REPORT_TAG)? {
-                    self.pending = true;
-                    return Ok(());
-                }
-                self.in_flight.push_back(Instant::now());
+        for response in self.week_left(nest.week()) {
+            if !self.room() {
+                self.pending = true;
+                return Ok(());
             }
-            self.week = week;
+            self.sequence = self.sequence.wrapping_add(1);
+            let frame = zcl::server_command_out(self.sequence, GET_WEEKLY_SCHEDULE_RESPONSE, &response);
+            let to = (COORDINATOR, COORDINATOR_ENDPOINT);
+            if !send_tagged(ezsp, to, THERMOSTAT_ENDPOINT, THERMOSTAT, &frame, REPORT_TAG)? {
+                self.pending = true;
+                return Ok(());
+            }
+            self.in_flight.push_back(Instant::now());
+            self.week_response_sent();
         }
         Ok(())
+    }
+
+    /// The responses of `week` still to send: all of a week not sent yet,
+    /// the rest of one a round stopped partway, none of the week last sent.
+    fn week_left(&mut self, week: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        if week == self.week {
+            return Vec::new();
+        }
+        if week != self.week_sending {
+            self.week_sending = week;
+            self.week_next = 0;
+            // Its responses replace days of the one last sent.
+            self.week.clear();
+        }
+        if self.week_next >= self.week_sending.len() {
+            self.week = self.week_sending.clone();
+            return Vec::new();
+        }
+        self.week_sending[self.week_next..].to_vec()
+    }
+
+    /// One more response of the week week_left gave went out.
+    fn week_response_sent(&mut self) {
+        self.week_next += 1;
+        if self.week_next == self.week_sending.len() {
+            self.week = self.week_sending.clone();
+        }
     }
 
     /// Whether another report frame may go out now (REPORTS_IN_FLIGHT); one
@@ -1114,6 +1147,8 @@ mod tests {
             next_full: Instant::now(),
             pending: false,
             week: Vec::new(),
+            week_sending: Vec::new(),
+            week_next: 0,
             boost_step: None,
             time_asked: None,
             next_time: Instant::now(),
@@ -1133,6 +1168,45 @@ mod tests {
     }
 
     #[test]
+    fn a_week_stopped_partway_goes_on_where_it_stopped() {
+        let mut server = Server {
+            sequence: 0,
+            reported: BTreeMap::new(),
+            next_full: Instant::now(),
+            pending: false,
+            week: Vec::new(),
+            week_sending: Vec::new(),
+            week_next: 0,
+            boost_step: None,
+            time_asked: None,
+            next_time: Instant::now(),
+            interview_until: None,
+            in_flight: VecDeque::new(),
+        };
+        let week: Vec<Vec<u8>> = (1..=5).map(|day| vec![day]).collect();
+        // A round sends what REPORTS_IN_FLIGHT lets out, then stops.
+        let round = |server: &mut Server, week: &[Vec<u8>]| {
+            let left = server.week_left(week.to_vec());
+            for _ in left.iter().take(REPORTS_IN_FLIGHT) {
+                server.week_response_sent();
+            }
+            left
+        };
+        assert_eq!(round(&mut server, &week), week);
+        assert_eq!(round(&mut server, &week), week[2..], "not from the start again");
+        assert_eq!(round(&mut server, &week), week[4..]);
+        assert!(round(&mut server, &week).is_empty(), "sent: nothing more");
+        assert_eq!(server.week, week);
+        // A changed week starts over, even one stopped partway.
+        let changed: Vec<Vec<u8>> = (6..=9).map(|day| vec![day]).collect();
+        assert_eq!(round(&mut server, &changed), changed);
+        assert_eq!(round(&mut server, &week), week, "back to the week sent before it changed");
+        // An empty week counts as sent.
+        assert!(round(&mut server, &[]).is_empty());
+        assert!(server.week.is_empty());
+    }
+
+    #[test]
     fn the_coordinators_time_sets_the_clock_when_it_is_the_answer_to_the_last_ask() {
         let nest = Nest::new(crate::thermostat::bridge::tests::test_bridge());
         let mut server = Server {
@@ -1141,6 +1215,8 @@ mod tests {
             next_full: Instant::now(),
             pending: false,
             week: Vec::new(),
+            week_sending: Vec::new(),
+            week_next: 0,
             boost_step: None,
             time_asked: Some((SystemTime::now(), 9)),
             next_time: Instant::now(),
