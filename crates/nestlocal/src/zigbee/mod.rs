@@ -26,7 +26,7 @@ pub use nestlocal::radio::wakeup;
 pub use ota::busy as updating;
 mod zcl;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -75,6 +75,15 @@ const JOIN_WINDOW: Duration = Duration::from_secs(15 * 60);
 const REJOIN_AFTER_LEAVE: Duration = Duration::from_secs(10);
 /// How long an answer waits for the radio to free a packet buffer.
 const ANSWER_RETRY: Duration = Duration::from_secs(2);
+/// How many report frames may await their delivery at once: a full report
+/// sent all at once stalls the link to the coordinator, both ways, until
+/// the stack gives up on it.
+const REPORTS_IN_FLIGHT: usize = 2;
+/// How long a report frame counts as awaiting its delivery without a
+/// result: longer than the stack's retries take.
+const REPORT_EXPIRY: Duration = Duration::from_secs(30);
+/// sendUnicast's tag for report frames, which messageSentHandler returns.
+const REPORT_TAG: u8 = 1;
 /// UTCTime's zero, 2000-01-01 UTC, in seconds since 1970.
 const ZIGBEE_EPOCH: u64 = 946_684_800;
 const NO_TIME: u32 = 0xFFFF_FFFF;
@@ -219,6 +228,7 @@ fn run(
         time_asked: None,
         next_time: Instant::now() + FIRST_REPORT,
         interview_until: None,
+        in_flight: VecDeque::new(),
     };
     let mut asked = false;
     crate::nlclient::settings_ui::status(
@@ -726,6 +736,8 @@ struct Server {
     next_time: Instant,
     /// Until when the coordinator's interview after joining is logged.
     interview_until: Option<Instant>,
+    /// When each report frame awaiting its delivery went out, oldest first.
+    in_flight: VecDeque<Instant>,
 }
 
 impl Server {
@@ -738,6 +750,9 @@ impl Server {
             // interview every one that did.
             id::MESSAGE_SENT_HANDLER => {
                 let sent = Sent::read(&callback.params)?;
+                if sent.tag == REPORT_TAG {
+                    self.in_flight.pop_front();
+                }
                 if sent.status != status::SUCCESS {
                     logf!(
                         "zigbee: not delivered to {:#06x}, cluster {:#06x}: status {:#04x}",
@@ -815,12 +830,17 @@ impl Server {
                     .take_while(|&n| zcl::report(0, cluster, &rest[..n]).len() <= zcl::MAX_FRAME)
                     .last()
                     .unwrap_or(1);
-                self.sequence = self.sequence.wrapping_add(1);
-                let report = zcl::report(self.sequence, cluster, &rest[..fit]);
-                if !send(ezsp, (COORDINATOR, COORDINATOR_ENDPOINT), endpoint, cluster, &report)? {
+                if !self.room() {
                     self.pending = true;
                     return Ok(());
                 }
+                self.sequence = self.sequence.wrapping_add(1);
+                let report = zcl::report(self.sequence, cluster, &rest[..fit]);
+                if !send_tagged(ezsp, (COORDINATOR, COORDINATOR_ENDPOINT), endpoint, cluster, &report, REPORT_TAG)? {
+                    self.pending = true;
+                    return Ok(());
+                }
+                self.in_flight.push_back(Instant::now());
                 for (a, v) in &rest[..fit] {
                     self.reported.insert((endpoint, cluster, *a), v.clone());
                 }
@@ -830,16 +850,32 @@ impl Server {
         let week = nest.week();
         if week != self.week {
             for response in &week {
-                self.sequence = self.sequence.wrapping_add(1);
-                let frame = zcl::server_command_out(self.sequence, GET_WEEKLY_SCHEDULE_RESPONSE, response);
-                if !send(ezsp, (COORDINATOR, COORDINATOR_ENDPOINT), THERMOSTAT_ENDPOINT, THERMOSTAT, &frame)? {
+                if !self.room() {
                     self.pending = true;
                     return Ok(());
                 }
+                self.sequence = self.sequence.wrapping_add(1);
+                let frame = zcl::server_command_out(self.sequence, GET_WEEKLY_SCHEDULE_RESPONSE, response);
+                let to = (COORDINATOR, COORDINATOR_ENDPOINT);
+                if !send_tagged(ezsp, to, THERMOSTAT_ENDPOINT, THERMOSTAT, &frame, REPORT_TAG)? {
+                    self.pending = true;
+                    return Ok(());
+                }
+                self.in_flight.push_back(Instant::now());
             }
             self.week = week;
         }
         Ok(())
+    }
+
+    /// Whether another report frame may go out now (REPORTS_IN_FLIGHT); one
+    /// whose delivery result never came stops counting after REPORT_EXPIRY.
+    fn room(&mut self) -> bool {
+        let now = Instant::now();
+        while self.in_flight.front().is_some_and(|sent| now.duration_since(*sent) >= REPORT_EXPIRY) {
+            self.in_flight.pop_front();
+        }
+        self.in_flight.len() < REPORTS_IN_FLIGHT
     }
 
     /// Reads the coordinator's Time and LocalTime attributes.
@@ -920,7 +956,19 @@ fn answer(nest: &Nest, message: &Incoming) -> (u8, Vec<Vec<u8>>) {
 
 /// A ZCL frame from one of the unit's endpoints to a node's endpoint,
 /// acknowledged and routed. False when the radio has no room for it yet.
-fn send(ezsp: &mut Ezsp, (node, to): (u16, u8), from: u8, cluster: u16, frame: &[u8]) -> Result<bool, String> {
+fn send(ezsp: &mut Ezsp, to: (u16, u8), from: u8, cluster: u16, frame: &[u8]) -> Result<bool, String> {
+    send_tagged(ezsp, to, from, cluster, frame, 0)
+}
+
+/// send, with a tag that messageSentHandler returns with the result.
+fn send_tagged(
+    ezsp: &mut Ezsp,
+    (node, to): (u16, u8),
+    from: u8,
+    cluster: u16,
+    frame: &[u8],
+    tag: u8,
+) -> Result<bool, String> {
     const DIRECT: u8 = 0x00;
     const RETRY: u16 = 0x0040;
     const ENABLE_ROUTE_DISCOVERY: u16 = 0x0100;
@@ -935,7 +983,7 @@ fn send(ezsp: &mut Ezsp, (node, to): (u16, u8), from: u8, cluster: u16, frame: &
     let mut params = vec![DIRECT];
     params.extend(node.to_le_bytes());
     aps.write(&mut params);
-    params.push(0); // message tag
+    params.push(tag);
     params.push(frame.len() as u8);
     params.extend_from_slice(frame);
     match ezsp.command(id::SEND_UNICAST, &params)?.first() {
@@ -1015,6 +1063,32 @@ mod tests {
     }
 
     #[test]
+    fn report_frames_in_flight_are_capped_and_stop_counting_without_a_result() {
+        let mut server = Server {
+            sequence: 0,
+            reported: BTreeMap::new(),
+            next_full: Instant::now(),
+            pending: false,
+            week: Vec::new(),
+            boost_step: None,
+            time_asked: None,
+            next_time: Instant::now(),
+            interview_until: None,
+            in_flight: VecDeque::new(),
+        };
+        assert!(server.room());
+        server.in_flight.extend([Instant::now(); REPORTS_IN_FLIGHT]);
+        assert!(!server.room());
+        server.in_flight.pop_front(); // a delivery result
+        assert!(server.room());
+        server.in_flight.push_back(Instant::now());
+        assert!(!server.room());
+        server.in_flight = [Instant::now() - REPORT_EXPIRY; REPORTS_IN_FLIGHT].into();
+        assert!(server.room());
+        assert!(server.in_flight.is_empty());
+    }
+
+    #[test]
     fn the_coordinators_time_sets_the_clock_when_it_is_the_answer_to_the_last_ask() {
         let nest = Nest::new(crate::thermostat::bridge::tests::test_bridge());
         let mut server = Server {
@@ -1027,6 +1101,7 @@ mod tests {
             time_asked: Some((SystemTime::now(), 9)),
             next_time: Instant::now(),
             interview_until: None,
+            in_flight: VecDeque::new(),
         };
         // Now, as the coordinator would have it: the clock is not off, and
         // the answer counts.

@@ -278,6 +278,8 @@ impl Incoming {
 pub struct Sent {
     pub destination: u16,
     pub aps: Aps,
+    /// The tag it was sent with.
+    pub tag: u8,
     pub status: u8,
 }
 
@@ -287,8 +289,8 @@ impl Sent {
         let _kind = r.u8()?;
         let destination = r.u16()?;
         let aps = Aps::read(&mut r)?;
-        let _tag = r.u8()?;
-        Ok(Sent { destination, aps, status: r.u8()? })
+        let tag = r.u8()?;
+        Ok(Sent { destination, aps, tag, status: r.u8()? })
     }
 }
 
@@ -411,11 +413,11 @@ mod tests {
         let params = [
             0x00, 0x00, 0x00, // direct, to 0x0000
             0x04, 0x01, 0x01, 0x02, 0x01, 0x01, 0x40, 0x01, 0x00, 0x00, 0x07, // APS frame: Thermostat cluster
-            0x00, 0x66, // tag, delivery failed
+            0x01, 0x66, // tag, delivery failed
             0x02, 0x18, 0x07, // the message
         ];
         let sent = Sent::read(&params).unwrap();
-        assert_eq!((sent.destination, sent.aps.cluster, sent.status), (0x0000, 0x0201, 0x66));
+        assert_eq!((sent.destination, sent.aps.cluster, sent.tag, sent.status), (0x0000, 0x0201, 1, 0x66));
         assert!(Sent::read(&params[..14]).is_err());
     }
 
