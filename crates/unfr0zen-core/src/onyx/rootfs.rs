@@ -40,8 +40,7 @@ static FILES: [&str; rootfs::FILES.len() + 1] = {
     files
 };
 
-pub(crate) static ROOTFS: Rootfs =
-    Rootfs { files: &FILES, shadow_modes: &[0o640], set_up: set_up_onyx, optional_files: |_| Vec::new() };
+pub(crate) static ROOTFS: Rootfs = Rootfs { files: &FILES, set_up: set_up_onyx, optional_files: |_| Vec::new() };
 
 fn set_up_onyx(tree: &mut Tree, options: &mut Options) -> Result<()> {
     rootfs::set_up_access(tree, options, false, &[(GADGET_START, ONYX_SHELL_START), (GADGET_STOP, ONYX_SHELL_STOP)])?;

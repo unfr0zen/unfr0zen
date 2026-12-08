@@ -317,7 +317,10 @@ pub fn check_ntp_server(host: &str) -> Result<()> {
     }
 }
 
-pub(crate) fn set_up_root_password(tree: &mut Tree, password_hash: &str, modes: &[u32]) -> Result<()> {
+/// Sets root's password hash. etc/shadow keeps its mode, less any bit
+/// beyond 640: the file holds the hash, so no one but root and its group
+/// reads it and only root writes it.
+pub(crate) fn set_up_root_password(tree: &mut Tree, password_hash: &str) -> Result<()> {
     let shadow = text(tree, "etc/shadow")?;
     let roots = shadow.split_inclusive('\n').filter(|line| line.starts_with("root:")).count();
     if roots != 1 {
@@ -334,11 +337,9 @@ pub(crate) fn set_up_root_password(tree: &mut Tree, password_hash: &str, modes: 
             fields.join(":")
         })
         .collect();
-    put(tree, "etc/shadow", shadow);
-    match tree.get("etc/shadow") {
-        Some((_, mode)) if modes.contains(&(mode & 0o7777)) => Ok(()),
-        _ => device("etc/shadow must be root-owned, mode 640"),
-    }
+    let mode = tree.get("etc/shadow").map_or(0o640, |(_, mode)| mode & 0o640);
+    tree.insert("etc/shadow".into(), (shadow.into_bytes(), mode));
+    Ok(())
 }
 
 pub fn set_up_ntp(tree: &mut Tree, server: &str) -> Result<()> {
@@ -499,8 +500,6 @@ fn patch_check_url(data: &mut [u8], name: &str, block_cloud: bool) -> Result<()>
 pub(crate) struct Rootfs {
     /// The files the setup requires.
     pub files: &'static [&'static str],
-    /// The modes etc/shadow may have.
-    pub shadow_modes: &'static [u32],
     /// Files the setup may add, for the run's options.
     pub optional_files: fn(&Options) -> Vec<String>,
     /// The USB root shell, SSH and root's shell profile, as the device has them.
@@ -1034,7 +1033,7 @@ pub fn set_up_with_screen<V: Volume>(
     fetch(volume, &mut tree, &mut originals, rootfs.files, true, true)?;
     let optional = (rootfs.optional_files)(&options);
     fetch(volume, &mut tree, &mut originals, &optional.iter().map(String::as_str).collect::<Vec<_>>(), false, false)?;
-    set_up_root_password(&mut tree, &options.root_hash, rootfs.shadow_modes)?;
+    set_up_root_password(&mut tree, &options.root_hash)?;
     if public_key.is_some() {
         fetch(volume, &mut tree, &mut originals, &[AUTHORIZED_KEYS], false, true)?;
     }
@@ -2906,6 +2905,15 @@ esac
     }
 
     #[test]
+    fn shadow_keeps_its_mode_within_640() {
+        for (mode, kept) in [(0o640, 0o640), (0o600, 0o600), (0o400, 0o400), (0o644, 0o640), (0o4666, 0o640)] {
+            let mut tree = Tree::from([("etc/shadow".to_string(), (b"root:*:1:0:99999:7:::\n".to_vec(), mode))]);
+            set_up_root_password(&mut tree, "$6$s$h").unwrap();
+            assert_eq!(tree["etc/shadow"], (b"root:$6$s$h:1:0:99999:7:::\n".to_vec(), kept), "{mode:o}");
+        }
+    }
+
+    #[test]
     fn readback_mismatch_and_too_little_space_fail() {
         let mut volume = FakeVolume::new(stock());
         volume.readback = Some("0".repeat(64));
@@ -2922,7 +2930,6 @@ esac
         let cases: Vec<(&str, Mutation, &str)> = vec![
             ("etc/shadow", |f| f.2.extend_from_slice(b"root:*:1:0:99999:7:::\n"), "one root account"),
             ("etc/inittab", |f| f.2 = b"::sysinit:/etc/init.d/rcS\n".to_vec(), "USB getty"),
-            ("etc/shadow", |f| f.1 = 0o644, "mode 640"),
             ("etc/init.d/rcS", |f| f.2.extend_from_slice(b"${MOUNT} -n -o remount,rw /\n"), "somewhere other than"),
             ("etc/ssh/sshd_config", |f| f.2 = b"PermitRootLogin forced-commands-only\n".to_vec(), "PermitRootLogin no"),
             ("etc/hosts", |f| f.2.extend_from_slice(HOSTS_BEGIN.as_bytes()), "without its end line"),

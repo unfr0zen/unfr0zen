@@ -31,13 +31,7 @@ const DROPBEAR_PIDFILE: &str = " -P \"$PIDFILE\"";
 /// rcS's stock sshd line, and the start of the server --ssh adds.
 const SSH_START: (&str, &str) = ("\n${INITDIR}/sshd start\n", "${INITDIR}/unfr0zen-ssh start\n");
 
-pub(crate) static ROOTFS: Rootfs = Rootfs {
-    files: &FILES,
-    // NoLongerEvil's installer leaves etc/shadow readable by all.
-    shadow_modes: &[0o640, 0o644],
-    optional_files,
-    set_up,
-};
+pub(crate) static ROOTFS: Rootfs = Rootfs { files: &FILES, optional_files, set_up };
 
 fn optional_files(options: &Options) -> Vec<String> {
     let server = options.ssh_server.iter().flat_map(|s| s.files.iter().map(|(name, _, _)| name.clone()));
@@ -117,7 +111,7 @@ mod tests {
             ("etc/shadow".to_string(), (b"root:*:1:0:99999:7:::\n".to_vec(), 0o644)),
             ("etc/inittab".to_string(), (stock.as_bytes().to_vec(), 0o644)),
         ]);
-        set_up_root_password(&mut tree, "$6$s$h", ROOTFS.shadow_modes).unwrap();
+        set_up_root_password(&mut tree, "$6$s$h").unwrap();
         set_up_usb_shell(&mut tree, true).unwrap();
         let inittab = String::from_utf8(tree["etc/inittab"].0.clone()).unwrap();
         assert_eq!(inittab, format!("{SHELL_LINE}{stock}"));
