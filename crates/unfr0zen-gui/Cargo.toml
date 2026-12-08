@@ -15,7 +15,7 @@ crc32fast = "1"
 eframe = "0.38"
 egui = "0.38"
 log = "0.4"
-rfd = "0.17"
+rfd = "0.18"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 single-instance = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -53,7 +53,7 @@ windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Globali
 libc = "0.2"
 
 [dev-dependencies]
-pollster = "0.4"
+pollster = "1"
 png = "0.18"
 
 [build-dependencies]
