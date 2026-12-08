@@ -959,6 +959,9 @@ fn unmodified_seed(
             return Ok(None);
         }
     }
+    if volume.entry_kind(name)? != Some(EntryKind::File) {
+        return Ok(None);
+    }
     let Some(current) = volume.inspect(name)? else {
         return Ok(None);
     };
@@ -2436,13 +2439,18 @@ esac
         std::fs::create_dir_all(path.join("common")).unwrap();
         std::fs::write(path.join("common/existing.lua"), b"custom").unwrap();
         symlink("missing", path.join("common/dangling.lua")).unwrap();
+        symlink("existing.lua", path.join("common/linked.lua")).unwrap();
         symlink(dir.path(), path.join("analog")).unwrap();
         let mut volume = crate::local::LocalVolume::new(dir.path());
         let seed = |volume: &mut crate::local::LocalVolume, name: &str| {
             seed_theme_path(volume, &format!("{}/{name}", scratch::THEMES)).unwrap()
         };
         assert!(!seed(&mut volume, "common/existing.lua"));
-        assert!(!seed(&mut volume, "common/dangling.lua"));
+        for name in ["common/dangling.lua", "common/linked.lua"] {
+            assert!(!seed(&mut volume, name));
+            let name = format!("{}/{name}", scratch::THEMES);
+            assert!(unmodified_seed(&mut volume, &name, &mut None).unwrap().is_none());
+        }
         assert!(!seed(&mut volume, "analog/theme.lua"));
         assert!(!seed(&mut volume, "common"));
         assert!(seed(&mut volume, "common/new.lua"));

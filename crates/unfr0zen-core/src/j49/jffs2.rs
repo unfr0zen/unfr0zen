@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 
 use super::nand::{self, BLOCK, BLOCK_RAW, PAGE, PAGES_PER_BLOCK, PAGE_RAW};
-use crate::shell::{sha256_hex, Digests, File, Volume};
+use crate::shell::{sha256_hex, Digests, EntryKind, File, Volume};
 use crate::{device, Result};
 
 const MAGIC: u16 = 0x1985;
@@ -707,6 +707,14 @@ impl Slot {
 }
 
 impl Volume for Slot {
+    fn entry_kind(&mut self, name: &str) -> Result<Option<EntryKind>> {
+        Ok(self.lookup(name, false)?.map(|ino| match self.mode(ino).map(|mode| mode & S_IFMT) {
+            Some(S_IFREG) => EntryKind::File,
+            Some(S_IFDIR) => EntryKind::Directory,
+            _ => EntryKind::Other,
+        }))
+    }
+
     fn read(&mut self, name: &str) -> Result<Option<File<Vec<u8>>>> {
         let Some(ino) = self.lookup(name, false)? else {
             return Ok(None);
