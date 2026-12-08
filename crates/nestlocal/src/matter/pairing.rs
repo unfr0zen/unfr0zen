@@ -45,6 +45,34 @@ pub fn has_committed_fabrics(matter: &Matter<'_>, kv: &impl KvBlobStoreAccess) -
     Ok(false)
 }
 
+/// End local commissioning and return staged settings and fabrics to their committed state.
+pub fn revoke(matter: &Matter<'_>, ctx: &impl rs_matter::dm::HandlerContext) -> Result<(), Error> {
+    matter.close_comm_window(ctx)?;
+    let expiry = matter.with_state(|state| {
+        use rs_matter::transport::session::SessionMode;
+        // End both the handshake exchange and any PASE session it established.
+        state
+            .sessions
+            .remove_where(|s| matches!(s.get_session_mode(), SessionMode::PlainText | SessionMode::Pase { .. }));
+        let expiry = state.failsafe.expire(
+            state.fabrics,
+            || {},
+            ctx.kv(),
+            || matter.transport().notify_comm_window_changed(),
+            |endpoint, cluster| ctx.notify_cluster_changed(endpoint, cluster),
+        )?;
+        if let Some(index) = expiry.and_then(|e| e.removed_fabric) {
+            state.sessions.remove_where(|s| s.get_local_fabric_idx() == index.get());
+        }
+        Ok::<_, Error>(expiry)
+    })?;
+    matter.transport().notify_session_removed();
+    if let Some(expiry) = expiry {
+        expiry.notify(ctx);
+    }
+    Ok(())
+}
+
 impl Replacement {
     pub fn load(storage: &Path) -> Result<Self, Error> {
         let path = storage.join("pairing-replacement.json");
@@ -228,6 +256,70 @@ mod tests {
             }
             fabric.fab_idx()
         })
+    }
+
+    #[test]
+    fn revoking_a_window_keeps_only_committed_pairing_state() {
+        use crate::matter::{netstore, wifi, NetworkController};
+        use rs_matter::dm::clusters::net_comm::{Networks, WirelessCreds};
+        use rs_matter::dm::{HandlerContext, LifecycleOp, Node};
+        use rs_matter::im::{InteractionModel, InteractionModelState};
+        use rs_matter::transport::network::Address;
+        use rs_matter::transport::session::{ReservedSession, SessionMode};
+        use rs_matter::transport::MatterBuffers;
+        use rs_matter::utils::{cell::RefCell, sync::blocking::Mutex};
+
+        let store = Store::new();
+        let info = BasicInfoConfig::new();
+        let matter = Matter::new(&info, credentials().into(), &TEST_DEV_ATT, 5540);
+        let kv = matter.kv(DirKvBlobStore::new(store.0.clone()));
+        let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
+        let state: InteractionModelState = InteractionModelState::new();
+        let buffers: MatterBuffers = MatterBuffers::new();
+        let networks = Mutex::new(RefCell::new(wifi::WifiNetworks::new()));
+        let mut shared = netstore::Shared(&networks);
+        let controller = wifi::Controller::default();
+        let root = controller.root(&matter, shared, rand::rng());
+        let im = InteractionModel::new(&matter, &crypto, &buffers, (Node { endpoints: &[] }, root), &kv, &state);
+        let old = add(&matter, &kv, true);
+        let network = |pass| WirelessCreds::Wifi { ssid: b"home", pass };
+        shared.add_or_update(&network(b"committed")).unwrap();
+        im.broadcast_lifecycle(LifecycleOp::FailSafeCommit).unwrap();
+        let session = |mode| {
+            let mut s = ReservedSession::reserve_now(matter.transport(), &crypto).unwrap();
+            s.update(1, 2, 1, 1, Address::new(), mode, None, None, None, None).unwrap();
+            s.complete();
+        };
+        session(SessionMode::Case { fab_idx: old, cat_ids: Default::default() });
+        for armed in [false, true] {
+            im.open_basic_comm_window(900).unwrap();
+            session(SessionMode::PlainText);
+            session(SessionMode::Pase { fab_idx: 0 });
+            if armed {
+                shared.add_or_update(&network(b"pending")).unwrap();
+                let pending = add(&matter, &kv, false);
+                let mode = SessionMode::Pase { fab_idx: pending.get() };
+                matter.with_state(|s| s.failsafe.arm(60, 1, &mode, true)).unwrap();
+                session(SessionMode::Case { fab_idx: pending, cat_ids: Default::default() });
+            }
+            revoke(&matter, &im).unwrap();
+            assert!(matches!(matter.comm_window_state(), CommWindowState::Closed));
+            assert_eq!(fabrics(&matter), [old]);
+            shared
+                .creds(b"home", &mut |creds| {
+                    assert!(matches!(creds, WirelessCreds::Wifi { pass: b"committed", .. }));
+                    Ok(())
+                })
+                .unwrap();
+            matter.with_state(|s| {
+                assert!(s.failsafe.expires_at().is_none());
+                let remaining: Vec<_> = s.sessions.iter().map(|s| s.get_local_fabric_idx()).collect();
+                assert_eq!(remaining, [old.get()]);
+            });
+        }
+        let restarted = Matter::new(&info, credentials().into(), &TEST_DEV_ATT, 5540);
+        restarted.startup(restarted.kv(DirKvBlobStore::new(store.0.clone()))).unwrap();
+        assert_eq!(fabrics(&restarted), [old]);
     }
 
     #[test]

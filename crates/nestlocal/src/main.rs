@@ -283,11 +283,7 @@ async fn run(config: flags::Config) {
     }
     #[cfg(target_os = "linux")]
     if let (true, Some(ble)) = (holds_da14580(&config), device::current().da14580()) {
-        // The relay for paired physical sensors; without any, the stand-in,
-        // and the real chip sleeps.
-        let relay =
-            paired_keys.is_some() && !sensor::port::stock_ble_off().unwrap_or(false) && sensor::paired::any(&config);
-        if let Err(e) = sensor::port::start(sensor.clone(), ble, relay) {
+        if let Err(e) = sensor::port::start(sensor.clone(), ble, paired_keys.clone().unwrap_or_default()) {
             logf!("BLE stand-in: {e}");
         }
     }

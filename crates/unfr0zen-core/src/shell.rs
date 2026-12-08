@@ -27,6 +27,7 @@ const NUDGE_AFTER: Duration = Duration::from_secs(1);
 /// An existing filesystem entry, distinguished without following links.
 #[derive(PartialEq, Eq)]
 pub enum EntryKind {
+    File,
     Directory,
     Other,
 }
@@ -36,7 +37,7 @@ pub trait Volume {
     /// Presence and kind of a seed-data path, including dangling links.
     fn entry_kind(&mut self, name: &str) -> Result<Option<EntryKind>> {
         if self.inspect(name)?.is_some() {
-            Ok(Some(EntryKind::Other))
+            Ok(Some(EntryKind::File))
         } else if self.directory(name)?.is_some() {
             Ok(Some(EntryKind::Directory))
         } else {

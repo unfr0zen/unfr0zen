@@ -92,6 +92,7 @@ impl Volume for LocalVolume {
     fn entry_kind(&mut self, name: &str) -> Result<Option<EntryKind>> {
         match fs::symlink_metadata(self.path(name)) {
             Ok(metadata) if metadata.is_dir() => Ok(Some(EntryKind::Directory)),
+            Ok(metadata) if metadata.is_file() => Ok(Some(EntryKind::File)),
             Ok(_) => Ok(Some(EntryKind::Other)),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
