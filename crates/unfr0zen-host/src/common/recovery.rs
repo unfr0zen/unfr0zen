@@ -239,7 +239,6 @@ fn route(progress: &mut dyn Progress, config: &Config, mut board: Board, port: &
             || options.matter.is_some()
             || options.zigbee
             || options.doom.is_some()
-            || options.theme.is_some()
             || options.external_temperature;
         let pki = if nestlocal { Some(stored_pki(&config.data_dir.join("nestlocal-pki"))?) } else { None };
         let settings = serde_json::to_vec_pretty(&Settings::new(options, pki.as_ref())).expect("settings serialize");

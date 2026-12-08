@@ -56,10 +56,6 @@ pub struct SetupInputs {
     pub zigbee: bool,
     /// Run a Heat Link model as heating a Works With Nest boiler through W1.
     pub wwn_boiler: bool,
-    /// How the 3rd generation's boot ROM is entered for recovery.
-    /// Customizable home screen themes (the gen 3): themes chosen on the
-    /// THEMES settings entry draw the home screen's dial, in nlclient on its GPU.
-    pub themes: bool,
     /// Doom, launched from the DOOM settings entry (through nestlocal).
     pub doom: bool,
     /// Regulate from an external thermometer's readings: nestlocal plays a Nest
@@ -116,7 +112,6 @@ impl SetupInputs {
             ("matter-thread", on(self.matter_thread)),
             ("zigbee", on(self.zigbee)),
             ("wwn-boiler", on(self.wwn_boiler)),
-            ("themes", on(self.themes)),
             ("doom", on(self.doom)),
             ("external-temperature", on(self.external_temperature)),
             ("dark-theme", on(self.dark_theme)),
@@ -227,7 +222,9 @@ impl SetupInputs {
             zigbee: self.zigbee,
             wwn_boiler: self.wwn_boiler,
             doom: self.doom.then(assets::doom),
-            theme: self.themes.then(assets::theme),
+            // Customizable home screen themes come with nestlocal wherever
+            // the unit binds them: the setup decides on the unit.
+            theme: Some(assets::theme()),
             external_temperature: self.external_temperature,
             external_temperature_screen: if self.external_temperature {
                 assets::J49_RCS_SCREEN.to_vec()
@@ -250,7 +247,6 @@ pub struct Config {
     /// The device to expect, instead of whichever the USB identity names;
     /// Diamond and j49 share their boot ROM's USB ID, taken as j49 without it.
     pub omap: Option<Device>,
-    /// How the 3rd generation's boot ROM is entered for recovery.
     /// How long to wait for the unit in its boot ROM's USB download mode.
     pub wait_usb: Duration,
     pub wait_shell: Duration,

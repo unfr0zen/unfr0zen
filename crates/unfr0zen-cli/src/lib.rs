@@ -66,7 +66,7 @@ struct Args {
     /// a root shell on the unit's USB serial port, which the run then confirms (default: no USB serial port)
     #[arg(long, help_heading = "Root filesystem options")]
     usb_shell: bool,
-    /// relay to this MQTT broker (--mqtt, --matter, --zigbee, --themes and --doom each install nestlocal)
+    /// relay to this MQTT broker (--mqtt, --matter, --zigbee and --doom each install nestlocal, with customizable home screen themes where the firmware supports them)
     #[arg(long, value_name = "URL", help_heading = "Root filesystem options")]
     mqtt: Option<String>,
     /// MQTT user name for --mqtt
@@ -102,9 +102,6 @@ struct Args {
     /// run a Heat Link model (Display-3.x, Display-5.x) as heating a Works With Nest boiler through W1; without it firmware 6.4-8 can stop on H71 with no wireless Heat Link (needs --zigbee or --matter-thread)
     #[arg(long, help_heading = "Root filesystem options")]
     wwn_boiler: bool,
-    /// Enable local and catalog home screen themes in Settings → Themes (requires compatible firmware)
-    #[arg(long, help_heading = "Root filesystem options")]
-    themes: bool,
     /// install Doom (shareware episode), launched from the DOOM settings entry; hold the button 3 s to quit
     #[arg(long, help_heading = "Root filesystem options")]
     doom: bool,
@@ -206,7 +203,6 @@ impl Args {
             matter_code: self.matter_code.clone(),
             zigbee: self.zigbee,
             wwn_boiler: self.wwn_boiler,
-            themes: self.themes,
             doom: self.doom,
             external_temperature: self.external_temperature,
             dark_theme: self.dark_theme,

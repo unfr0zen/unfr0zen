@@ -41,8 +41,6 @@ pub struct Form {
     last_device: Option<Device>,
     /// The serial of the unit on the bus, for the entity IDs' preview.
     serial: Option<String>,
-    /// Customizable home screen themes, offered for the devices they support.
-    pub themes: bool,
     pub doom: bool,
     external_temperature: bool,
     dark_theme: bool,
@@ -174,7 +172,6 @@ struct Remembered {
     ssh_password_login: bool,
     ssh_key: Option<PathBuf>,
     usb_shell: bool,
-    themes: bool,
     doom: bool,
     external_temperature: bool,
     dark_theme: bool,
@@ -214,7 +211,6 @@ impl Form {
             ssh_password_login: self.ssh_password_login,
             ssh_key: self.ssh_key.path.clone(),
             usb_shell: self.usb_shell,
-            themes: self.themes,
             doom: self.doom,
             external_temperature: self.external_temperature,
             dark_theme: self.dark_theme,
@@ -251,7 +247,6 @@ impl Form {
         form.ssh_password_login = r.ssh_password_login;
         form.ssh_key.path = r.ssh_key;
         form.usb_shell = r.usb_shell;
-        form.themes = r.themes;
         form.doom = r.doom;
         form.external_temperature = r.external_temperature;
         form.dark_theme = r.dark_theme;
@@ -323,7 +318,6 @@ impl Form {
             matter_code: self.matter.on.then(|| self.matter.code.clone()),
             zigbee: self.radio == Radio::Zigbee,
             wwn_boiler: self.wwn_boiler && self.offers_wwn_boiler(),
-            themes: self.themes,
             doom: self.doom,
             external_temperature: self.external_temperature && self.external_temperature_enabled(),
             dark_theme: self.dark_theme && self.offers_dark_theme(),
@@ -785,7 +779,6 @@ impl Form {
         }
 
         crate::group(ui, crate::tr!("setup.group.extras"));
-        crate::toggle_card(ui, &mut self.themes, true, crate::tr!("form.themes"), crate::tr!("setup.themes_about"));
         if self.offers_dark_theme() {
             crate::toggle_card(
                 ui,
@@ -831,7 +824,6 @@ impl Form {
         let extras: Vec<&str> = [
             (sent.ssh, crate::tr!("setup.ssh")),
             (sent.usb_shell, crate::tr!("setup.usb_console")),
-            (sent.themes, crate::tr!("form.themes")),
             (sent.dark_theme, crate::tr!("form.dark_theme")),
             (sent.doom, crate::tr!("form.doom")),
         ]
@@ -1289,15 +1281,13 @@ mod tests {
         assert!(!form.inputs().external_temperature);
         assert!(!reviewed(&form).contains(crate::tr!("form.external_temperature")));
         assert!(form.config().is_ok(), "the run is not refused for it: {:?}", form.config().err());
-        // Themes go with any unit, known or not; the dark theme only with
-        // the gen 1 and gen 2 it is offered for.
-        form.themes = true;
+        // The dark theme only with the gen 1 and gen 2 it is offered for.
         form.dark_theme = true;
-        assert!(form.inputs().themes && !form.inputs().dark_theme);
+        assert!(!form.inputs().dark_theme);
         form.last_device = Some(Device::Diamond3);
-        assert!(form.inputs().themes && !form.inputs().dark_theme);
+        assert!(!form.inputs().dark_theme);
         form.last_device = Some(Device::J49);
-        assert!(form.inputs().themes && form.inputs().dark_theme);
+        assert!(form.inputs().dark_theme);
     }
 
     #[test]
@@ -1450,7 +1440,7 @@ mod tests {
             root_password: "r00t".into(),
             device_name: "Hall".into(),
             radio: Radio::Zigbee,
-            themes: true,
+            doom: true,
             backplate_sim: true,
             allow_unsigned_updates: true,
             backup_first: false,
@@ -1466,7 +1456,7 @@ mod tests {
         let back = Form::recalled(&path);
         assert_eq!((back.mqtt.on, back.mqtt.value.as_str(), back.mqtt_user.as_str()), (true, "broker.lan", "ha"));
         assert_eq!(back.device_name, "Hall");
-        assert!(back.radio == Radio::Zigbee && back.themes && back.matter.on && !back.backup_first);
+        assert!(back.radio == Radio::Zigbee && back.doom && back.matter.on && !back.backup_first);
         assert!(back.mqtt_password.is_empty() && back.root_password.is_empty());
         assert_eq!(back.matter.code, DEFAULT_MATTER_CODE, "the code is typed again");
         assert!(back.backplate_sim && back.allow_unsigned_updates, "kept from run to run");

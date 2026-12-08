@@ -392,7 +392,6 @@ fn run(
         // The unit's settings are the last run's: this run installs this bundle.
         settings.version = bundle.manifest.version.clone();
     }
-    let themes = settings.theme;
     let external_temperature = settings.external_temperature && matches!(target, Device::J49 | Device::Diamond);
     let heat_link = setup::silences_heat_link(target, &settings);
     let pki = settings.pki()?;
@@ -423,9 +422,6 @@ fn run(
         };
         match build() {
             Ok(built) => {
-                if themes && !nlclient::theme::supported(source) {
-                    fs::write(&stock, source)?;
-                }
                 log::info!("nlclient: {}", built.manifest["status"].as_str().unwrap_or_default());
                 *manifest.borrow_mut() = built.manifest;
                 Ok(built.journal)
@@ -441,7 +437,7 @@ fn run(
     let prepared = if split {
         log::info!("Preparing nlclient before loading installation files");
         let temperature = bundle.take(bundle::RCS_SCREEN).unwrap_or_default();
-        let prepared = setup::prepare_screen(&mut volume, target, &settings, &temperature, &build_screen)?;
+        let prepared = setup::prepare_screen(&mut volume, target, &settings, true, &temperature, &build_screen)?;
         let install = Bundle::read_some(fs::File::open(bundle_path)?, |name| settings.wants(name))?;
         if install.manifest != bundle.manifest {
             return Err(failure("the bundle changed during screen preparation"));
@@ -475,9 +471,14 @@ fn run(
         dry_run,
         |volume, options| match prepared {
             Some(screen) => Ok(screen),
-            None => {
-                setup::prepare_screen(volume, target, &settings, &options.external_temperature_screen, &build_screen)
-            }
+            None => setup::prepare_screen(
+                volume,
+                target,
+                &settings,
+                options.theme.is_some(),
+                &options.external_temperature_screen,
+                &build_screen,
+            ),
         },
     )?;
     let result = json!({
