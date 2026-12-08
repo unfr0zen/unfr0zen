@@ -20,9 +20,9 @@
 //! byte that makes nlclient start its BLE over.
 
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, File};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
@@ -31,6 +31,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::chip::Chip;
+use super::paired::Keys;
 use super::Sensor;
 use crate::device::Da14580;
 use crate::logf;
@@ -394,30 +395,63 @@ impl StandIn {
 fn run(
     ble: &'static Da14580,
     sensor: Option<Arc<Sensor>>,
-    master: OwnedFd,
-    inotify: OwnedFd,
+    master: File,
+    inotify: File,
     value: PathBuf,
-    wake: OwnedFd,
+    wake: Option<OwnedFd>,
+    keys: Keys,
 ) {
+    let reset = Path::new(&reset_dir(ble)).join("value");
+    let relay_wanted = || !lease::requested() && !keys.read().unwrap().is_empty();
     let mut stand_in = StandIn::new(Chip::new());
     loop {
-        // Matter's pairing borrows the sleeping chip, and gives it back held
-        // in reset.
-        let requested = lease::requested();
-        if requested != lease::lent() {
-            if !requested {
-                std::thread::spawn(move || sleep_real_chip(ble));
-            }
-            lease::set_lent(requested);
+        if relay_wanted() {
+            let scan = super::relay::uart::run(
+                Path::new(ble.node),
+                &reset,
+                &master,
+                &inotify,
+                &value,
+                sensor.as_deref(),
+                &relay_wanted,
+            );
+            stand_in = StandIn::new(Chip::running(scan));
         }
-        stand_in.turn(sensor.as_deref(), master.as_raw_fd(), inotify.as_raw_fd(), &value, Some(wake.as_raw_fd()));
+
+        let mut sleeping: Option<std::thread::JoinHandle<()>> = None;
+        while !relay_wanted() {
+            if lease::requested() {
+                if let Some(loader) = sleeping.take() {
+                    let _ = loader.join();
+                }
+                lease::set_lent(lease::requested());
+            } else {
+                lease::set_lent(false);
+                if sleeping.is_none() {
+                    sleeping = Some(std::thread::spawn(move || sleep_real_chip(ble)));
+                }
+            }
+            stand_in.turn(
+                sensor.as_deref(),
+                master.as_raw_fd(),
+                inotify.as_raw_fd(),
+                &value,
+                wake.as_ref().map(AsRawFd::as_raw_fd),
+            );
+        }
+        lease::set_lent(false);
+        if let Some(loader) = sleeping {
+            let _ = loader.join();
+        }
+        // nlclient loads its firmware and configures its scan on the real chip.
+        write_all(master.as_raw_fd(), &[RESTART_BLE]);
     }
 }
 
 /// Puts the stand-in in place, then runs it: relaying nlclient's BLE to the
 /// real chip, or answering it while the real chip sleeps. Returns once
 /// nlclient may start.
-pub fn start(sensor: Option<Arc<Sensor>>, ble: &'static Da14580, relay: bool) -> io::Result<()> {
+pub fn start(sensor: Option<Arc<Sensor>>, ble: &'static Da14580, keys: Keys) -> io::Result<()> {
     fs::create_dir_all(DIR)?;
     let (inotify, value) = cover_reset(ble)?;
     let (master, had_one) = fetch_master()?;
@@ -425,30 +459,23 @@ pub fn start(sensor: Option<Arc<Sensor>>, ble: &'static Da14580, relay: bool) ->
         write_all(master.as_raw_fd(), &[RESTART_BLE]);
         logf!("BLE stand-in: asked nlclient to start its BLE over");
     }
-    if relay {
-        let reset = Path::new(&reset_dir(ble)).join("value");
-        std::thread::Builder::new()
-            .name("ble-relay".into())
-            .spawn(move || super::relay::uart::run(ble, reset, master, inotify, value, sensor))?;
-        logf!("BLE relay: nlclient's BLE reaches the chip through {}", ble.uart);
-        return Ok(());
-    }
-    let mut ends = [0 as RawFd; 2];
-    // SAFETY: ends is writable for two descriptors.
-    check(unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) })?;
-    // SAFETY: pipe2 made both, and they are owned from here on.
-    let (wake, signal) = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
-    let signal = signal.into_raw_fd();
-    if let Some(sensor) = &sensor {
+    let wake = if let Some(sensor) = &sensor {
+        let mut ends = [0 as RawFd; 2];
+        // SAFETY: ends is writable for two descriptors.
+        check(unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) })?;
+        // SAFETY: pipe2 made both, and they are owned from here on.
+        let (wake, signal) = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
         sensor.set_notify(move || {
-            // SAFETY: the pipe lives as long as the process; one byte is readable.
-            unsafe { libc::write(signal, b"x".as_ptr().cast(), 1) };
+            // SAFETY: the closure owns the pipe; one byte is readable.
+            unsafe { libc::write(signal.as_raw_fd(), b"x".as_ptr().cast(), 1) };
         });
-    }
+        Some(wake)
+    } else {
+        None
+    };
     std::thread::Builder::new()
         .name("ble-stand-in".into())
-        .spawn(move || run(ble, sensor, master, inotify, value, wake))?;
-    std::thread::spawn(move || sleep_real_chip(ble));
+        .spawn(move || run(ble, sensor, master.into(), inotify.into(), value, wake, keys))?;
     logf!("BLE stand-in: nlclient's BLE goes to {}", ble.uart);
     Ok(())
 }

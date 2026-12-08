@@ -76,16 +76,6 @@ fn reconcile(path: &Path, mut stock: Roster, ours: &str) -> io::Result<Roster> {
     Ok(roster)
 }
 
-/// Whether a paired physical sensor is enabled, for nlclient to hear.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn any(config: &Config) -> bool {
-    let ours = stand_in(config);
-    load(Path::new(&config.sensors))
-        .ok()
-        .flatten()
-        .is_some_and(|roster| roster.sensors.iter().any(|sensor| sensor.enabled && sensor.id != ours))
-}
-
 pub fn prepare(config: &Config, capacity: usize, thermostat_room: Option<&str>) -> io::Result<()> {
     let path = Path::new(&config.sensors);
     let settings = Path::new(&config.settings);
@@ -488,20 +478,22 @@ mod tests {
 
     #[test]
     fn only_an_enabled_physical_sensor_needs_the_relay() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = crate::flags::parse(&[]).ok().unwrap();
-        config.serial = "S".into();
-        config.sensors = dir.path().join("roster").to_str().unwrap().into();
-        config.external_temperature_store = dir.path().join("identity").to_str().unwrap().into();
-        assert!(!any(&config));
+        let store = temp_store();
+        store.merge("link.S", &fields! {"structure"=>"structure.home"}, 0, 0, false);
+        let keys = Keys::default();
         let entry = |id: &str, enabled: bool| serde_json::json!({"id": id, "key": "AAAAAAAAAAAAAAAAAAAAAA==", "enabled": enabled});
-        for (sensors, wanted) in [
-            (vec![entry(&stand_in(&config), true)], false),
-            (vec![entry("18B4300000000001", false)], false),
-            (vec![entry(&stand_in(&config), true), entry("18B4300000000001", true)], true),
+        let ours = "18B4300000000000";
+        let physical = "18B4300000000001";
+        for (sensors, slots, wanted) in [
+            (vec![entry(ours, true)], 5, false),
+            (vec![entry(ours, true), entry(physical, true)], 5, true),
+            (vec![entry(physical, true)], 0, false),
+            (vec![entry(physical, true)], 6, true),
+            (vec![entry(physical, false)], 6, false),
         ] {
-            fs::write(&config.sensors, serde_json::json!({"sensors": sensors}).to_string()).unwrap();
-            assert_eq!(any(&config), wanted);
+            let roster = serde_json::from_value(serde_json::json!({"sensors": sensors})).unwrap();
+            apply(&store, "S", &roster, ours, slots, &keys).unwrap();
+            assert_eq!(!keys.read().unwrap().is_empty(), wanted);
         }
     }
 
