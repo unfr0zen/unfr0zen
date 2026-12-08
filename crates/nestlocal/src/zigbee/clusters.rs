@@ -1265,7 +1265,7 @@ impl Clusters for Nest {
             (HUMIDITY, 0x0001) => Some(Value::U16(0)),
             (HUMIDITY, 0x0002) => Some(Value::U16(10000)),
             (TEMPERATURE, 0x0000) => {
-                let backplate = number(self.view().dev.get("backplate_temperature")).map(centi);
+                let backplate = number(self.view().state.get("backplate_temperature")).map(centi);
                 Some(Value::I16(backplate.unwrap_or(NONE)))
             }
             (TEMPERATURE, 0x0001) => Some(Value::I16(-2000)),
@@ -1559,7 +1559,7 @@ mod tests {
         assert_eq!(n.read(1, DISPLAY, 0x0000), Some(Value::Enum8(0)));
         assert_eq!(n.read(1, POWER, 0x0020), Some(Value::U8(39)));
         assert_eq!(n.read(1, POWER, 0x0021), Some(Value::U8(200)), "3.92 V is full");
-        assert_eq!(n.read(2, TEMPERATURE, 0x0000), Some(Value::I16(2210)));
+        assert_eq!(n.read(2, TEMPERATURE, 0x0000), Some(Value::I16(2200)));
         assert_eq!(n.read(10, BINARY_OUTPUT, 0x0055), Some(Value::Bool(false)));
         assert!(n.attributes(3, ANALOG_OUTPUT).is_none()); // no fan
     }

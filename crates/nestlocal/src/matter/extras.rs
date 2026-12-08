@@ -292,7 +292,7 @@ impl temperature_measurement::ClusterHandler for Backplate {
                 .filter(|v| (-27315.0..=32767.0).contains(v));
             return Ok(Nullable::new(value.map(|v| v as i16)));
         }
-        Ok(Nullable::new(self.nest.view().device_centi("backplate_temperature")))
+        Ok(Nullable::new(self.nest.view().shown_centi("backplate_temperature")))
     }
 
     fn min_measured_value(&self, ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
@@ -1915,9 +1915,9 @@ mod tests {
         );
         let humidity = Humidity { dataver: Dataver::new(0), nest: unit.clone() };
         assert_eq!(humidity.measured_value(ctx(1)).unwrap(), Nullable::some(4126));
-        // The backplate's own reading.
+        // The backplate's own reading, to the half degree as the unit shows it.
         let backplate = Backplate { dataver: Dataver::new(0), nest: unit.clone() };
-        assert_eq!(backplate.measured_value(ctx(2)).unwrap(), Nullable::some(2214));
+        assert_eq!(backplate.measured_value(ctx(2)).unwrap(), Nullable::some(2200));
         let battery = Battery { dataver: Dataver::new(0), nest: unit };
         assert_eq!(battery.bat_voltage(ctx(3)).unwrap(), Nullable::some(3922));
 

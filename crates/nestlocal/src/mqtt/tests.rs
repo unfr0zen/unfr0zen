@@ -170,8 +170,10 @@ fn readings_are_published_again_only_past_their_step() {
     assert_eq!(sent(&mut connection), ["nestlocal/S/raw/device", "nestlocal/S/state"]);
     device(fields! {"backplate_temperature" => 22.06, "current_humidity" => 41.4, "battery_level" => 3.901});
     assert!(sent(&mut connection).is_empty(), "readings that moved less than their step");
-    device(fields! {"backplate_temperature" => 22.1});
-    assert_eq!(sent(&mut connection), ["nestlocal/S/raw/device", "nestlocal/S/state"], "0.1 from what was published");
+    device(fields! {"backplate_temperature" => 22.2});
+    assert_eq!(sent(&mut connection), ["nestlocal/S/raw/device"], "the backplate's shown half degree held");
+    device(fields! {"backplate_temperature" => 22.26});
+    assert_eq!(sent(&mut connection), ["nestlocal/S/state"], "a new half degree");
 
     // A paired sensor: its temperature, not the time it last sent one.
     let sensor = |fields: Fields| b.store.merge("kryptonite.A", &fields, 0, 0, true);
