@@ -391,9 +391,6 @@ pub struct Settings {
     pub zigbee: bool,
     pub wwn_boiler: bool,
     pub doom: bool,
-    /// Customizable home screen themes.
-    #[serde(default)]
-    pub theme: bool,
     pub external_temperature: bool,
     pub dark_theme: bool,
     pub ssh: bool,
@@ -461,7 +458,6 @@ impl Settings {
             zigbee: options.zigbee,
             wwn_boiler: options.wwn_boiler,
             doom: options.doom.is_some(),
-            theme: options.theme.is_some(),
             external_temperature: options.external_temperature,
             dark_theme: options.dark_theme,
             ssh: options.ssh,
@@ -518,7 +514,7 @@ impl Settings {
             zigbee: self.zigbee,
             wwn_boiler: self.wwn_boiler,
             doom: self.doom.then(|| bundle.take_overlay(DOOM)).transpose()?,
-            theme: self.theme.then(|| bundle.take_overlay(THEME)).transpose()?,
+            theme: Some(bundle.take_overlay(THEME)?),
             external_temperature: self.external_temperature,
             // Only the gen 2's bundle has these: the gen 3 needs neither.
             external_temperature_screen: if self.external_temperature {
@@ -549,7 +545,6 @@ impl Settings {
         match overlay {
             THREAD => self.thread,
             DOOM => self.doom,
-            THEME => self.theme,
             SSH => self.ssh,
             _ => true,
         }
@@ -831,6 +826,6 @@ mod tests {
         assert!(settings.wants("overlays/doom/usr/share/doom/doom1.wad"));
         assert!(!settings.wants("overlays/thread/nestlabs/sbin/ot-daemon"));
         assert!(!settings.wants("overlays/ssh/usr/sbin/dropbearmulti"));
-        assert!(!settings.wants("overlays/theme/x"));
+        assert!(settings.wants("overlays/theme/x"), "themes come with every setup that installs nestlocal");
     }
 }

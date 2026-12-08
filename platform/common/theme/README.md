@@ -1,6 +1,7 @@
 # Customizable home screen themes
 
-With `--themes` (the app's **Customizable home screen themes**), **Settings →
+Wherever the setup installs nestlocal (`--mqtt`, `--matter`, `--zigbee`,
+`--external-temperature` or `--doom`) on firmware this preload binds, **Settings →
 Themes** on the thermostat picks how the home screen's dial is drawn: Stock
 (nlclient's own) or a Lua theme installed locally or from the [catalog](https://github.com/unfr0zen/themes).
 A theme draws in nlclient's own GLES2 context, on the GPU, at the panel's rate

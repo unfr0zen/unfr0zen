@@ -33,8 +33,8 @@ thread, then acknowledges the value read back from the field.
 The settings menu has one entry per section: **ZIGBEE**, **MATTER**,
 **THEMES**, **SCHEDULE MODE** and **DOOM** right after its first entry, with Schedule
 always present and the others only when that feature was installed
-(`--zigbee`, `--matter`, `--themes`,
-`--doom`), and **UNFR0ZEN** in Legal Info's place, just before Reset. Each
+(`--zigbee`, `--matter`, `--doom`; THEMES wherever
+nestlocal is installed on firmware the theme preload binds), and **UNFR0ZEN** in Legal Info's place, just before Reset. Each
 tile shows its own 80px glyph (`G_unfr0zen_<section>_80px.png`; UNFR0ZEN's is
 `G_unfr0zen_glyph_80px.png`) above its name. The Thermostat E uses opaque white
 52 px glyphs from `assets/gen-e/`. An entry opens its page

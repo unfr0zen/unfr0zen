@@ -654,6 +654,19 @@ pub struct PreparedScreen {
     originals: Originals,
     screen: Option<(String, u32, String)>,
     patch: Option<crate::nlclient::Patch>,
+    /// Customizable home screen themes are on: bound to this nlclient.
+    themes: bool,
+}
+
+/// Whether the setup installs nestlocal: for an integration, or again where
+/// one is installed, which as the unit's cloud stays.
+fn installs_nestlocal(volume: &mut impl Volume, settings: &crate::bundle::Settings) -> Result<bool> {
+    Ok(settings.mqtt.is_some()
+        || settings.matter.is_some()
+        || settings.zigbee
+        || settings.doom
+        || settings.external_temperature
+        || volume.inspect(nestlocal::OPTIONS)?.is_some())
 }
 
 /// Whether the setup makes nlclient skip its Heat Link wiring errors
@@ -664,33 +677,39 @@ pub fn silences_heat_link(target: Device, settings: &crate::bundle::Settings) ->
 }
 
 /// Reads the installed screen and its backup and prepares the journal, bindings and artwork.
+/// themes: the setup carries the themes' files, which come with nestlocal
+/// on a unit with a scratch volume, for an nlclient the theme preload binds.
 pub fn prepare_screen(
     volume: &mut impl Volume,
     target: Device,
     settings: &crate::bundle::Settings,
+    themes: bool,
     temperature_screen: &[u8],
     build_screen: &dyn ScreenBuilder,
 ) -> Result<PreparedScreen> {
     let (mut tree, mut originals) = (Tree::new(), Originals::new());
+    let mut themes = themes && volume.scratch() && installs_nestlocal(volume, settings)?;
     // nlclient's journal carries its internet check URL too, so undo and
     // upgrades take it back with the screen.
     // The settings menu shows an entry for each feature on.
-    let sections: Vec<_> = [
-        (settings.zigbee, crate::nlclient::menu::Section::Zigbee),
-        (settings.matter.is_some(), crate::nlclient::menu::Section::Matter),
-        (settings.theme, crate::nlclient::menu::Section::Themes),
-        (settings.doom, crate::nlclient::menu::Section::Doom),
-    ]
-    .into_iter()
-    .filter(|(on, _)| *on)
-    .map(|(_, section)| section)
-    .collect();
+    let sections = |source: &[u8]| -> Vec<_> {
+        [
+            (settings.zigbee, crate::nlclient::menu::Section::Zigbee),
+            (settings.matter.is_some(), crate::nlclient::menu::Section::Matter),
+            (themes && crate::nlclient::theme::supported(source), crate::nlclient::menu::Section::Themes),
+            (settings.doom, crate::nlclient::menu::Section::Doom),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, section)| section)
+        .collect()
+    };
     let external_temperature = matches!(target, Device::Diamond | Device::J49) && settings.external_temperature;
     let dark_theme = matches!(target, Device::Diamond | Device::J49) && settings.dark_theme;
     let heat_link = silences_heat_link(target, settings);
     let block_cloud = settings.block_cloud;
     let build_screen = &|source: &[u8]| -> Result<Vec<u8>> {
-        let journal = build_screen(source, &sections)?;
+        let journal = build_screen(source, &sections(source))?;
         if !block_cloud && !external_temperature && !dark_theme && !heat_link {
             return Ok(journal);
         }
@@ -710,9 +729,6 @@ pub fn prepare_screen(
         crate::nlclient::Patch::journal(source, &output)
     };
     let screen = volume.inspect(crate::nlclient::BINARY)?;
-    if settings.theme && screen.is_none() {
-        return device("customizable home screen themes need nlclient");
-    }
     if external_temperature && screen.is_none() {
         return device("the external temperature requires nlclient");
     }
@@ -795,16 +811,23 @@ pub fn prepare_screen(
                 None => build_screen(&source)?,
             };
             // The theme preload's bindings, for this stock nlclient; none
-            // without themes. After the screen's build, which keeps a stock
-            // nlclient that no review covers for the bug report.
+            // without themes, or for firmware it does not bind (5.6-7).
             fetch(volume, &mut tree, &mut originals, &[crate::nlclient::theme::BINDINGS], false, false)?;
-            if settings.theme {
-                tree.insert(
-                    crate::nlclient::theme::BINDINGS.into(),
-                    (crate::nlclient::theme::bindings(&source)?, 0o644),
-                );
+            let bindings = if themes {
+                crate::nlclient::theme::bindings(&source)
+                    .inspect_err(|error| log::warn!("Customizable home screen themes skipped: {error}"))
+                    .ok()
             } else {
-                tree.remove(crate::nlclient::theme::BINDINGS);
+                None
+            };
+            themes = bindings.is_some();
+            match bindings {
+                Some(bindings) => {
+                    tree.insert(crate::nlclient::theme::BINDINGS.into(), (bindings, 0o644));
+                }
+                None => {
+                    tree.remove(crate::nlclient::theme::BINDINGS);
+                }
             }
             let current = crate::nlclient::Patch::parse(&journal)?;
             let patch = if let Some(previous) = previous.filter(|p| p.output_sha == *sha) {
@@ -832,16 +855,15 @@ pub fn prepare_screen(
             }
             screen_patch = Some(patch);
         } else {
-            if settings.theme {
-                return device("customizable home screen themes need an ARM ELF nlclient");
-            }
+            themes = false;
             tree.remove(crate::nlclient::JOURNAL);
             log::warn!("Settings screens skipped: nlclient is not an ELF executable");
         }
     } else {
+        themes = false;
         log::warn!("Settings screens skipped: nlclient is absent");
     }
-    Ok(PreparedScreen { tree, originals, screen, patch: screen_patch })
+    Ok(PreparedScreen { tree, originals, screen, patch: screen_patch, themes })
 }
 
 /// Sets up host copies of the device's files in patch_root0.py's order, with
@@ -884,6 +906,7 @@ pub fn set_up_owned(
             volume,
             target,
             &crate::bundle::Settings::new(options, None),
+            options.theme.is_some(),
             &options.external_temperature_screen,
             build_screen,
         )
@@ -986,14 +1009,16 @@ pub fn set_up_with_screen<V: Volume>(
     if options.ssh_public_key.is_some() && !options.ssh {
         return device("--ssh-public-key needs --ssh");
     }
-    if options.theme.is_some() && !on_scratch {
-        return device("customizable home screen themes need the unit's scratch volume");
-    }
     let public_key = options.ssh_public_key.as_deref().map(|key| ssh_public_key(key.as_bytes())).transpose()?;
     // What patch_root0.check_source asks of an extracted tree: here, that the
     // mount is a real application root before anything is written into it.
     if volume.shell_binary()? != "0 755" {
         return device("the mounted volume has no root-owned mode-755 bin/busybox or bin/toybox");
+    }
+    let PreparedScreen { tree: screen_files, originals: inspected, screen, patch: screen_patch, themes } =
+        prepare(volume, &options)?;
+    if !themes {
+        options.theme = None;
     }
     let (mut tree, mut originals) = (Tree::new(), Originals::new());
     // Shared theme modules updated in place, as the user left them unchanged.
@@ -1014,15 +1039,7 @@ pub fn set_up_with_screen<V: Volume>(
     // An installed nestlocal is the unit's cloud, so it stays; a run with no
     // integration rewrites its files with them all off, which also puts
     // Nest's Thread radio set-up back after Zigbee.
-    let turn_off = volume.inspect(nestlocal::OPTIONS)?.is_some();
-    if options.mqtt.is_some()
-        || options.matter.is_some()
-        || options.zigbee
-        || options.doom.is_some()
-        || options.theme.is_some()
-        || options.external_temperature
-        || turn_off
-    {
+    if installs_nestlocal(volume, &crate::bundle::Settings::new(&options, None))? {
         fetch(volume, &mut tree, &mut originals, &nestlocal::STOCK_FILES, true, true)?;
         fetch(volume, &mut tree, &mut originals, &[nestlocal::UNLOCK_BUNDLE], false, true)?;
         fetch(
@@ -1223,8 +1240,7 @@ pub fn set_up_with_screen<V: Volume>(
         directories.push(("root/.ssh".into(), 0o700));
     }
 
-    let PreparedScreen { tree: files, originals: inspected, screen, patch: screen_patch } = prepare(volume, &options)?;
-    tree.extend(files);
+    tree.extend(screen_files);
     originals.extend(inspected);
     if screen_patch.is_some() {
         directories.push(("etc/unfr0zen".into(), 0o755));
@@ -2253,11 +2269,19 @@ esac
             set_up_with_screen(
                 volume,
                 Device::Diamond3,
-                Options { theme, ..options() },
+                Options { theme, mqtt: Some(Mqtt { url: "broker".into(), ..Mqtt::default() }), ..options() },
                 b"ARMV7".to_vec(),
                 &mut no_pki,
                 false,
-                |_, _| Ok(PreparedScreen { tree: Tree::new(), originals: Originals::new(), screen: None, patch: None }),
+                |_, options| {
+                    Ok(PreparedScreen {
+                        tree: Tree::new(),
+                        originals: Originals::new(),
+                        screen: None,
+                        patch: None,
+                        themes: options.theme.is_some(),
+                    })
+                },
             )
             .unwrap()
         };
@@ -2344,11 +2368,23 @@ esac
             set_up_with_screen(
                 volume,
                 Device::Diamond3,
-                Options { theme: Some(Overlay { files, directories: Vec::new() }), ..options() },
+                Options {
+                    theme: Some(Overlay { files, directories: Vec::new() }),
+                    mqtt: Some(Mqtt { url: "broker".into(), ..Mqtt::default() }),
+                    ..options()
+                },
                 b"ARMV7".to_vec(),
                 &mut no_pki,
                 false,
-                |_, _| Ok(PreparedScreen { tree: Tree::new(), originals: Originals::new(), screen: None, patch: None }),
+                |_, options| {
+                    Ok(PreparedScreen {
+                        tree: Tree::new(),
+                        originals: Originals::new(),
+                        screen: None,
+                        patch: None,
+                        themes: options.theme.is_some(),
+                    })
+                },
             )
             .unwrap()
         };
@@ -2428,7 +2464,8 @@ esac
             ],
             directories: Vec::new(),
         };
-        let on = Options { theme: Some(theme), ..options() };
+        let on =
+            Options { theme: Some(theme), mqtt: Some(Mqtt { url: "broker".into(), ..Mqtt::default() }), ..options() };
         set_up(&mut volume, &on, false).unwrap();
         assert!(volume.text(nestlocal::OPTIONS).trim_end().ends_with(" -themes"));
         assert!(volume.text(NESTLABS).contains(NLCLIENT_START.2));
@@ -2448,24 +2485,63 @@ esac
             volume.text(NESTLABS).contains(NLCLIENT_START.1) && !volume.text(NESTLABS).contains("libunfr0zen-theme")
         );
         assert!(!volume.files.contains_key(crate::nlclient::theme::BINDINGS));
+    }
 
-        // A compact UI build has no compatible dial, after the screen's
-        // build had it, which keeps it for the bug report.
+    /// A compact UI build has no dial the preload binds: the setup goes on
+    /// without themes, its settings screen without the THEMES entry.
+    #[test]
+    fn firmware_the_theme_preload_cannot_bind_is_set_up_without_themes() {
+        let firmware = std::env::var_os("NLCLIENT_FIRMWARE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::Path::new(env!("UNFR0ZEN_ROOT")).join(".work/firmware"));
         let Ok(unsupported) = std::fs::read(firmware.join("nlclient-gen3-5.6-7")) else {
             assert!(std::env::var_os("NLCLIENT_REQUIRE_FIRMWARE").is_none(), "strict checks need the compact sample");
             return;
         };
         assert!(!crate::nlclient::theme::supported(&unsupported));
+        let pki = nestlocal::generate_pki().unwrap();
         let mut volume = nestlocal_unit(Some(&pki));
-        volume.files.insert(crate::nlclient::BINARY.into(), ("0:0".into(), 0o755, unsupported.clone()));
+        volume.files.insert(crate::nlclient::BINARY.into(), ("0:0".into(), 0o755, unsupported));
+        let theme = Overlay {
+            files: vec![(THEME_PRELOAD.into(), 0o755, b"\x7fELF preload".to_vec())],
+            directories: Vec::new(),
+        };
         let built = std::cell::RefCell::new(Vec::new());
-        let error = set_up_on_device(&mut volume, Device::Diamond3, &on, b"ARMV7", &mut no_pki, true, &|source, _| {
-            built.borrow_mut().push(source.to_vec());
-            Err(crate::Error::Device("built".into()))
-        })
-        .unwrap_err();
-        assert_eq!(error.to_string(), "built");
-        assert_eq!(*built.borrow(), [unsupported]);
+        set_up_on_device(
+            &mut volume,
+            Device::Diamond3,
+            &Options { theme: Some(theme), mqtt: Some(Mqtt { url: "broker".into(), ..Mqtt::default() }), ..options() },
+            b"ARMV7",
+            &mut no_pki,
+            false,
+            &|source, sections| {
+                built.borrow_mut().push(sections.to_vec());
+                Ok(crate::nlclient::tests::journal(source, &[source, b"screen"].concat()))
+            },
+        )
+        .unwrap();
+        assert!(!built.borrow().is_empty());
+        assert!(built.borrow().iter().all(|sections| !sections.contains(&crate::nlclient::menu::Section::Themes)));
+        assert!(!volume.text(nestlocal::OPTIONS).contains("-themes"));
+        assert!(volume.text(NESTLABS).contains(NLCLIENT_START.1));
+        assert!(!volume.files.contains_key(THEME_PRELOAD));
+        assert!(!volume.files.contains_key(crate::nlclient::theme::BINDINGS));
+    }
+
+    /// Themes come with nestlocal: a unit without it is set up without them.
+    #[test]
+    fn themes_need_nestlocal() {
+        let build = FakeBuild::new();
+        build.makes(&[&build.stock()[..], b"screen"].concat());
+        let mut volume = with_nlclient(build.stock());
+        let theme = Overlay {
+            files: vec![(THEME_PRELOAD.into(), 0o755, b"\x7fELF preload".to_vec())],
+            directories: Vec::new(),
+        };
+        build.set_up(&mut volume, &Options { theme: Some(theme), ..options() }, false).unwrap();
+        assert!(!volume.files.contains_key(nestlocal::OPTIONS));
+        assert!(!volume.files.contains_key(THEME_PRELOAD));
+        assert!(!volume.text(NESTLABS).contains("LD_PRELOAD"));
     }
 
     #[test]
@@ -3327,11 +3403,15 @@ esac
             ssh_public_key: Some(public_key("ssh-ed25519", &[&[1; 32]])),
             ..options()
         };
-        let screen =
-            prepare_screen(&mut volume, Device::J49, &crate::bundle::Settings::new(&options, None), &[], &|_, _| {
-                Ok(journal.clone())
-            })
-            .unwrap();
+        let screen = prepare_screen(
+            &mut volume,
+            Device::J49,
+            &crate::bundle::Settings::new(&options, None),
+            false,
+            &[],
+            &|_, _| Ok(journal.clone()),
+        )
+        .unwrap();
         assert!(volume.commands.is_empty());
         volume.files.extend(FakeVolume::new(stock()).files);
         volume.files.get_mut("etc/inittab").unwrap().2 = b"::sysinit:/etc/init.d/rcS\n".to_vec();

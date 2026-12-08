@@ -62,7 +62,7 @@
                 <p><b>nestlocal replaces the thermostat's connection to Nest's cloud.</b> Nest's own <code>nlclient</code> keeps running the screen and the heating, pointed at nestlocal on the unit instead of Nest's servers. The Nest and Google Home apps no longer control the thermostat; Home Assistant does, over your network. Remaining traffic to Nest's and Google's servers, NTP for example, stops with <a href="#options">Block Nest and Google servers</a>.</p>
             </div>
             <ul>
-                <li><b>nestlocal.</b> MQTT, Matter, Zigbee, home screen themes and Doom are served by nestlocal, which any of them installs on the thermostat.</li>
+                <li><b>nestlocal.</b> MQTT, Matter, Zigbee, external temperature and Doom are served by nestlocal, which any of them installs on the thermostat, with the home screen themes.</li>
                 <li><b>Wi-Fi.</b> MQTT and Matter use Wi-Fi, joined from the thermostat's Settings → Network. The network doesn't need internet access. Zigbee needs no Wi-Fi: the clock and updates come over Zigbee too, so a 2nd or 3rd generation thermostat whose Wi-Fi has failed works fully with Zigbee.</li>
                 <li><b>Device support.</b> See the <a href="/#devices">supported-device table</a>. The 1st generation has no USB shell.</li>
                 <li><b>Command line.</b> On Linux and macOS, the app's executable run with arguments; Windows has the app only.</li>
@@ -308,7 +308,7 @@ data:
             <p>The schedules' topics, attributes and commands are in <a href="/protocols/">Protocols</a>.</p>
 
             <h2 id="options"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>Other options</h2>
-            <p>The app's <b>Set up</b> page takes you through Connect, Integrations, Features and Review. Heat without the Heat Link (with Zigbee or Thread), Block Nest and Google servers, the time server, SSH, the USB console, Customizable home screen themes, Doom and Dark theme are on Features; Entry point, Backplate simulator and Allow unsigned updates under <b>Developer options</b> on Review, which also offers a NAND backup before the setup. The app opens with the choices of the last setup it started, kept in <code>setup.json</code> in its data folder: not the passwords, the Matter pairing code, or the developer options other than Backplate simulator and Allow unsigned updates.</p>
+            <p>The app's <b>Set up</b> page takes you through Connect, Integrations, Features and Review. Heat without the Heat Link (with Zigbee or Thread), Block Nest and Google servers, the time server, SSH, the USB console, Doom and Dark theme are on Features; Entry point, Backplate simulator and Allow unsigned updates under <b>Developer options</b> on Review, which also offers a NAND backup before the setup. The app opens with the choices of the last setup it started, kept in <code>setup.json</code> in its data folder: not the passwords, the Matter pairing code, or the developer options other than Backplate simulator and Allow unsigned updates.</p>
             <div class="table-scroll">
                 <table>
                     <thead><tr><th>App</th><th>CLI</th><th>What it does</th></tr></thead>
@@ -358,15 +358,7 @@ data:
             </ul>
 
             <h2 id="themes"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Home screen themes</h2>
-            <div class="table-scroll">
-                <table>
-                    <thead><tr><th>App</th><th>CLI</th></tr></thead>
-                    <tbody>
-                        <tr><td data-label="App"><b>Customizable home screen themes</b>, under Set up → Features</td><td data-label="CLI"><code>--themes</code></td></tr>
-                    </tbody>
-                </table>
-            </div>
-            <p>Theme support is discovered from the firmware's native dial and controls at install. Firmware without compatible bindings is refused. A fresh installation starts with <b>Stock</b>. Choose an installed dial in <b>Settings → Themes</b>. Firmware updates preserve the selected dial and its installed files, including hand-edited themes and the fonts or modules they share. They update a shared helper in <code>themes/common</code> left unchanged since setup put it there and keep an edited one; themes from the catalog run with the firmware's own copy of the helpers, kept beside the themes folder in <code>theme-common</code>.</p>
+            <p>Home screen themes have no option: they come with nestlocal, which MQTT, Matter, Zigbee, external temperature or Doom installs. Theme support is discovered from the firmware's native dial and controls at install; firmware without compatible bindings, 3rd generation <b>5.6-7</b>, is set up without them. A fresh installation starts with <b>Stock</b>. Choose an installed dial in <b>Settings → Themes</b>. Firmware updates preserve the selected dial and its installed files, including hand-edited themes and the fonts or modules they share. They update a shared helper in <code>themes/common</code> left unchanged since setup put it there and keep an edited one; themes from the catalog run with the firmware's own copy of the helpers, kept beside the themes folder in <code>theme-common</code>.</p>
             <ul>
                 <li>The ring, the button and the menus work as stock: the theme only draws the dial. It is drawn on the GPU at up to 60 frames a second while it moves, or on the processor at up to 30 where the firmware draws there.</li>
                 <li>A theme that fails shows the target and its error on the dial; pick another from <b>Settings → Themes</b>. A theme that keeps restarting the display is not started again until you pick it again.</li>
@@ -375,7 +367,6 @@ data:
                 <li>Theme deployment works over direct MQTT, Zigbee2MQTT and ZHA with the updated theme cluster (re-interview an already paired thermostat if the cluster is not discovered). Matter deployment uses the same installer on an authenticated fabric.</li>
                 <li>The card shows hand-installed folders and dials supplied by an earlier firmware version as local. A catalog install with the same folder name is refused. Managed themes can be updated from the card. Every theme but Stock can be deleted from the card, local ones included; to delete the active theme, first select another dial.</li>
                 <li>With MQTT, Home Assistant gets a <b>Home screen theme</b> select listing the themes installed, updated as the folder changes, which shows the theme it is set to. Other MQTT clients read <code>theme</code> and <code>themes</code> in the state and send <code>set/theme</code> (see <a href="/protocols/">Protocols</a>).</li>
-                <li>Install again without the option to remove it.</li>
             </ul>
 
             <h2 id="doom"><svg viewBox="0 0 24 24" aria-hidden="true"><line x1="6" x2="10" y1="11" y2="11"/><line x1="8" x2="8" y1="9" y2="13"/><line x1="15" x2="15.01" y1="12" y2="12"/><line x1="18" x2="18.01" y1="10" y2="10"/><path d="M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z"/></svg>Doom</h2>

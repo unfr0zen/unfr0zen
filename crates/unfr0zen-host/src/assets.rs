@@ -1,6 +1,6 @@
 //! What the binary carries (build.rs) for any device: the initramfs's busybox,
 //! nestlocal for --mqtt, unfr0zen-apply for the setup bundle, Doom with its
-//! WAD for --doom, and the customizable themes for --themes. Each device's own firmware is in its module.
+//! WAD for --doom, and the customizable themes nestlocal installs with. Each device's own firmware is in its module.
 
 use std::io::Read;
 

@@ -104,7 +104,6 @@ mod tests {
         let settings = Settings {
             thread: true,
             doom: true,
-            theme: true,
             matter: Some(bundle::MatterSettings { passcode: 20202021, discriminator: 3840 }),
             ..Settings::default()
         };
@@ -143,7 +142,6 @@ mod tests {
             thread: true,
             ssh: true,
             external_temperature: true,
-            theme: true,
             matter: Some(bundle::MatterSettings { passcode: 20202021, discriminator: 3840 }),
             ..Settings::default()
         };
