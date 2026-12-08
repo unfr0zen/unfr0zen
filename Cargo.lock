@@ -6651,7 +6651,7 @@ dependencies = [
  "unfr0zen-cli",
  "unfr0zen-core",
  "unfr0zen-host",
- "windows-sys 0.52.0",
+ "windows-sys 0.101.0",
  "winresource",
 ]
 
@@ -6676,7 +6676,7 @@ dependencies = [
  "tar",
  "tempfile",
  "unfr0zen-core",
- "windows-sys 0.52.0",
+ "windows-sys 0.101.0",
  "zip",
 ]
 

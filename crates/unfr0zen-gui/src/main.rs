@@ -2752,7 +2752,7 @@ fn round_corners(cc: &eframe::CreationContext<'_>) {
     // DWM_WINDOW_CORNER_PREFERENCE, read for its size.
     unsafe {
         DwmSetWindowAttribute(
-            window.hwnd.get(),
+            window.hwnd.get() as *mut std::ffi::c_void,
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
             (&preference as *const i32).cast(),
             std::mem::size_of::<i32>() as u32,

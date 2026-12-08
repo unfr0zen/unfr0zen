@@ -28,7 +28,7 @@ sha2 = "0.11"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.52", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Devices_Communication",
   "Win32_Foundation",
   "Win32_System_Registry",
