@@ -15,7 +15,7 @@ blueprint:
   domain: automation
   source_url: https://github.com/unfr0zen/unfr0zen/blob/main/integrations/home-assistant/weather-zha.yaml
   homeassistant:
-    min_version: "2024.10.0"
+    min_version: "2025.4.0"
   input:
     thermostat_ieee:
       name: Thermostat IEEE address
