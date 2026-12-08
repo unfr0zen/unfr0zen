@@ -7,8 +7,6 @@
 
 use std::path::Path;
 
-use sha2::{Digest, Sha256};
-
 use crate::logf;
 
 const DIR: &str = "/media/scratch/.unfr0zen";
@@ -27,10 +25,7 @@ fn damaged(dir: &Path, manifest: &str) -> Vec<String> {
         .filter_map(|line| {
             let (sha, name) = line.split_once("  ")?;
             // Hashed as it is read: the largest files are megabytes.
-            let mut hash = Sha256::new();
-            let ok =
-                std::fs::File::open(dir.join(name)).and_then(|mut file| std::io::copy(&mut file, &mut hash)).is_ok()
-                    && hash.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>() == sha;
+            let ok = std::fs::File::open(dir.join(name)).and_then(super::sha256_hex_of).is_ok_and(|hash| hash == sha);
             (!ok).then(|| name.to_string())
         })
         .collect()
@@ -64,6 +59,7 @@ pub fn check() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn installed_takes_the_first_present_else_the_last() {

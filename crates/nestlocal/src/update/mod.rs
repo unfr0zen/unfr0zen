@@ -111,6 +111,20 @@ fn order(version: &str) -> Option<(u64, u64, u64, u8, u64)> {
 /// MINOR and PATCH a byte each, then -rcN as N, the release as 128 and
 /// git describe's -N-gHASH builds as 128 + N (each N up to 127). 0 for
 /// another form. utils/bundle/package.py numbers packages the same way.
+/// The SHA-256, in hex, of what `reader` holds, hashed as it is read.
+pub fn sha256_hex_of(mut reader: impl std::io::Read) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 16384];
+    loop {
+        match reader.read(&mut buffer)? {
+            0 => break,
+            n => hash.update(&buffer[..n]),
+        }
+    }
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 pub fn matter_version(version: &str) -> u32 {
     let Some((major, minor, patch, kind, n)) = order(version) else {
         return 0;

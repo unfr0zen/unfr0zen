@@ -8,7 +8,6 @@ use super::theme::{self, Catalog};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -99,9 +98,7 @@ fn valid_job(job: &str) -> bool {
 }
 
 fn digest(reader: impl Read) -> Result<String, String> {
-    let mut hash = Sha256::new();
-    io::copy(&mut io::BufReader::new(reader), &mut hash).map_err(err)?;
-    Ok(format!("{:x}", hash.finalize()))
+    crate::update::sha256_hex_of(reader).map_err(err)
 }
 
 fn require_space(path: &Path, bytes: u64) -> Result<(), String> {
