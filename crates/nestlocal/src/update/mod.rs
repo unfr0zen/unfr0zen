@@ -107,10 +107,6 @@ fn order(version: &str) -> Option<(u64, u64, u64, u8, u64)> {
     Some((major, minor, patch, kind, n))
 }
 
-/// A version as Matter's u32 SoftwareVersion, in release order: MAJOR,
-/// MINOR and PATCH a byte each, then -rcN as N, the release as 128 and
-/// git describe's -N-gHASH builds as 128 + N (each N up to 127). 0 for
-/// another form. utils/bundle/package.py numbers packages the same way.
 /// The SHA-256, in hex, of what `reader` holds, hashed as it is read.
 pub fn sha256_hex_of(mut reader: impl std::io::Read) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
@@ -125,6 +121,10 @@ pub fn sha256_hex_of(mut reader: impl std::io::Read) -> std::io::Result<String> 
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// A version as Matter's u32 SoftwareVersion, in release order: MAJOR,
+/// MINOR and PATCH a byte each, then -rcN as N, the release as 128 and
+/// git describe's -N-gHASH builds as 128 + N (each N up to 127). 0 for
+/// another form. utils/bundle/package.py numbers packages the same way.
 pub fn matter_version(version: &str) -> u32 {
     let Some((major, minor, patch, kind, n)) = order(version) else {
         return 0;
