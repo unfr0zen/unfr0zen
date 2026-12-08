@@ -801,13 +801,13 @@ impl Server {
         let message = Incoming::read(&callback.params)?;
         if interview {
             logf!(
-                "zigbee: interview: from {:#06x} (LQI {}, RSSI {} dBm), cluster {:#06x} to endpoint {}: {:02x?}",
+                "zigbee: interview: from {:#06x} (LQI {}, RSSI {} dBm), cluster {:#06x} to endpoint {} ({} bytes)",
                 message.sender,
                 message.lqi,
                 message.rssi,
                 message.aps.cluster,
                 message.aps.destination_endpoint,
-                message.payload
+                message.payload.len()
             );
         }
         if message.aps.cluster == TIME && message.aps.destination_endpoint == THERMOSTAT_ENDPOINT {
