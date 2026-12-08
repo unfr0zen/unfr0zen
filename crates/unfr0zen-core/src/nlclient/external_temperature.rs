@@ -318,9 +318,20 @@ fn layer_fields(arm: &Arm, init: u32) -> Result<(u32, u32, u32)> {
     }
 }
 
+/// The last sites found, by the SHA-256 of their nlclient: a setup checks
+/// the stock before linking its screen, then patches the same stock.
+static LAST: std::sync::Mutex<Option<(String, Sites)>> = std::sync::Mutex::new(None);
+
 fn discover(stock: &[u8]) -> Result<Sites> {
-    find(stock)
-        .map_err(|e| crate::Error::Device(format!("the external temperature requires a supported nlclient: {e}")))
+    let sha = crate::shell::sha256_hex(stock);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, sites)) = last.as_ref().filter(|(of, _)| *of == sha) {
+        return Ok(sites.clone());
+    }
+    let sites = find(stock)
+        .map_err(|e| crate::Error::Device(format!("the external temperature requires a supported nlclient: {e}")))?;
+    *last = Some((sha, sites.clone()));
+    Ok(sites)
 }
 
 fn find(stock: &[u8]) -> Result<Sites> {

@@ -425,10 +425,24 @@ fn sensor_getters(elf: &Elf, arm: &Arm, sampler: u32) -> Result<(u32, u32)> {
     Ok((temperature, humidity))
 }
 
+/// The last bindings built, by the SHA-256 of their nlclient: a setup asks
+/// whether themes are supported, then for the bindings, of the same stock.
+static LAST: std::sync::Mutex<Option<(String, Vec<u8>)>> = std::sync::Mutex::new(None);
+
 /// The bindings file for the unit's stock nlclient.
 pub fn bindings(stock: &[u8]) -> Result<Vec<u8>> {
     let sha = sha256_hex(stock);
-    let found = discovery::discover_hashed(stock, &sha)?;
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, built)) = last.as_ref().filter(|(of, _)| *of == sha) {
+        return Ok(built.clone());
+    }
+    let built = build_bindings(stock, &sha)?;
+    *last = Some((sha, built.clone()));
+    Ok(built)
+}
+
+fn build_bindings(stock: &[u8], sha: &str) -> Result<Vec<u8>> {
+    let found = discovery::discover_hashed(stock, sha)?;
     let Some(dial) = &found.dial else {
         return device("customizable themes: nlclient's dial was not found");
     };
