@@ -13,6 +13,7 @@
 
 pub mod assets;
 pub mod nand;
+pub mod stock;
 pub mod usb;
 #[cfg(windows)]
 mod winusb;

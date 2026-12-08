@@ -13,6 +13,7 @@ use std::time::Duration;
 use clap::{CommandFactory, Parser, Subcommand};
 use unfr0zen_host::common::boot;
 use unfr0zen_host::flow::default_data_dir;
+use unfr0zen_host::j49::stock;
 use unfr0zen_host::nand::{self, Job};
 use unfr0zen_host::update;
 use unfr0zen_host::{init_logging, log_path, mask_url, run, set_selection, CancelFlag, Config, Device, SetupInputs};
@@ -160,6 +161,22 @@ enum Command {
     Verify { image: PathBuf },
     /// Write IMAGE, a backup verified against its .sha256, back to NAND (asks first)
     Restore { image: PathBuf },
+    /// gen 2: install Nest's own software from Google's update package into both slots, over any version,
+    /// after backing up the whole NAND; settings carry over from 4.5 and later, else the unit is factory reset
+    NestSoftware {
+        /// the version, from 4.0.1 to the newest
+        #[arg(long, default_value = stock::LATEST)]
+        version: String,
+        /// erase settings, schedule and logs; the serial number, keys and pairing data stay
+        #[arg(long)]
+        factory_reset: bool,
+        /// where the NAND backup goes (default: nand-<date>-<time>.bin in the current directory)
+        #[arg(long, value_name = "OUT")]
+        backup: Option<PathBuf>,
+        /// write FILE, a raw NAND image (2112-byte pages), in place instead of a unit; no backup
+        #[arg(long, value_name = "FILE")]
+        nand_image: Option<PathBuf>,
+    },
     /// Replace this executable with the latest release from GitHub, if newer
     Update,
 }
@@ -353,6 +370,17 @@ pub fn main() {
             &mut confirm_restore,
             &cancel,
         ),
+        Some(Command::NestSoftware { version, factory_reset, backup, nand_image }) => {
+            let request = stock::Request {
+                version: version.clone(),
+                factory_reset: *factory_reset,
+                backup: backup.clone().unwrap_or_else(nand::default_backup),
+            };
+            match nand_image {
+                Some(image) => stock::run_image(&config, &request, image, &mut progress),
+                None => stock::run(&config, &request, &mut progress, &cancel),
+            }
+        }
         Some(Command::Update) => update(),
     };
     finish(result);
