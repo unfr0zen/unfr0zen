@@ -14,7 +14,7 @@ ring = "0.17"
 tar = { version = "0.4", default-features = false }
 bytes = "1"
 ccm = "0.6"
-png = "0.17"
+png = "0.18"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 # Each version's first call waits on /dev/random where getrandom(2) is
 # missing: entropy.rs makes it while the seed is credited.

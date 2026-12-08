@@ -257,10 +257,10 @@ fn decode(data: &[u8]) -> Option<Pixmap> {
 
 /// A PNG's size and pixels as 8-bit RGBA (themes' images are PNGs).
 fn rgba_png(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let mut decoder = png::Decoder::new(data);
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
     decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
     let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0; reader.output_buffer_size()];
+    let mut buf = vec![0; reader.output_buffer_size()?];
     let frame = reader.next_frame(&mut buf).ok()?;
     buf.truncate(frame.buffer_size());
     let rgba = match frame.color_type {
