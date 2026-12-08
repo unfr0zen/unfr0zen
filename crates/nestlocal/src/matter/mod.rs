@@ -790,9 +790,9 @@ fn run_network<C: NetworkController>(
             if requested && !reset {
                 SLEEP_BLOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
                 replacement.begin(&matter, &kv)?;
-            }
-            if requested {
-                matter.close_comm_window(&im)?;
+                if attempt.is_some() || !matches!(matter.comm_window_state(), CommWindowState::Closed) {
+                    pairing::revoke(&matter, &im)?;
+                }
             }
             if (reset || requested) && matches!(matter.comm_window_state(), CommWindowState::Closed) {
                 matter.open_basic_comm_window(attempt::TIMEOUT.as_secs() as u16, &crypto, &im)?;
@@ -822,7 +822,11 @@ fn run_network<C: NetworkController>(
                     committed: &committed,
                 };
                 if let Some(end) = current.step(std::time::Instant::now(), &seen, cancel) {
-                    matter.close_comm_window(&im)?;
+                    if end == attempt::Outcome::Paired {
+                        matter.close_comm_window(&im)?;
+                    } else {
+                        pairing::revoke(&matter, &im)?;
+                    }
                     logf!("matter: pairing ended: {}", end.status());
                     attempt = None;
                     outcome = Some(end);
