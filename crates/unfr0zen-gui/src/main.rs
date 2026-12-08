@@ -3804,8 +3804,9 @@ mod tests {
             "Credits",
             "BusyBox —",
             "the BusyBox project",
-            "Quarkslab",
-            "cuckoo loader gen 1 —",
+            "official loader —",
+            "cuckoo loader —",
+            "@ajb142",
             "@guyman70718",
         ] {
             assert!(shown.iter().any(|t| t == text), "{text}: {shown:?}");

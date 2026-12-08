@@ -15,21 +15,22 @@ fn licenses() -> [&'static str; 5] {
     ]
 }
 
-/// The projects and research unfr0zen is built on, each as "what — author":
-/// the description, then the author whose name carries the link.
-fn credits() -> [(&'static str, &'static str, &'static str); 11] {
+/// The projects and research unfr0zen is built on, each as "what — authors":
+/// the description, then the authors whose names carry the links.
+fn credits() -> [(&'static str, &'static [(&'static str, &'static str)]); 9] {
     [
-        ("U-Boot (i.MX) —", "NXP", "https://github.com/nxp-imx/uboot-imx"),
-        ("BusyBox —", "the BusyBox project", "https://busybox.net"),
-        ("rs-matter —", "Project CHIP", "https://github.com/project-chip/rs-matter"),
-        ("OpenThread —", "the OpenThread project", "https://github.com/openthread/openthread"),
-        ("Gecko SDK / EmberZNet —", "Silicon Labs", "https://github.com/SiliconLabs/gecko_sdk"),
-        ("doomgeneric —", "ozkl", "https://github.com/ozkl/doomgeneric"),
-        ("DOOM —", "id Software", "https://github.com/id-Software/DOOM"),
-        ("CVE-2017-7932 and CVE-2017-7936 —", "Quarkslab", "https://quarkslab.com"),
-        (crate::tr!("about.credit.diamond3_loader"), "@evan-hoddinott", "https://github.com/evan-hoddinott"),
-        (crate::tr!("about.credit.cuckoo_loader"), "@ajb142", "https://github.com/ajb142"),
-        (crate::tr!("about.credit.cuckoo_loader_gen1"), "@guyman70718", "https://github.com/guyman70718"),
+        ("U-Boot (i.MX) —", &[("NXP", "https://github.com/nxp-imx/uboot-imx")]),
+        ("BusyBox —", &[("the BusyBox project", "https://busybox.net")]),
+        ("rs-matter —", &[("Project CHIP", "https://github.com/project-chip/rs-matter")]),
+        ("OpenThread —", &[("the OpenThread project", "https://github.com/openthread/openthread")]),
+        ("Gecko SDK / EmberZNet —", &[("Silicon Labs", "https://github.com/SiliconLabs/gecko_sdk")]),
+        ("doomgeneric —", &[("ozkl", "https://github.com/ozkl/doomgeneric")]),
+        ("DOOM —", &[("id Software", "https://github.com/id-Software/DOOM")]),
+        (crate::tr!("about.credit.official_loader"), &[("@evan-hoddinott", "https://github.com/evan-hoddinott")]),
+        (
+            crate::tr!("about.credit.cuckoo_loader"),
+            &[("@ajb142", "https://github.com/ajb142"), ("@guyman70718", "https://github.com/guyman70718")],
+        ),
     ]
 }
 
@@ -75,12 +76,14 @@ fn details(ui: &mut egui::Ui) {
     crate::card(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         ui.label(egui::RichText::new(crate::tr!("about.credits")).font(crate::medium(15.0)));
-        for (what, author, url) in credits() {
+        for (what, authors) in credits() {
             // Wrapped, so a long credit keeps to the card's width.
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(egui::RichText::new(what).size(12.5).color(LIST));
-                ui.hyperlink_to(egui::RichText::new(author).size(12.5), url);
+                for (author, url) in authors {
+                    ui.hyperlink_to(egui::RichText::new(*author).size(12.5), *url);
+                }
             });
         }
     });
