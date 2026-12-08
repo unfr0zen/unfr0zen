@@ -17,14 +17,13 @@ base64 = "0.23"
 crc32fast = "1"
 ed25519-dalek = "3.0"
 flate2 = "1"
-getrandom = { version = "0.3", features = ["std"] }
+getrandom = { version = "0.4", features = ["std", "sys_rng"] }
 log = "0.4"
 regex = "1"
 sha2 = "0.11"
-rsa = { version = "0.9", features = ["sha2"] }
-sha-crypt = { version = "0.5", default-features = false }
-x509-cert = { version = "0.2", features = ["builder", "pem"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+sha-crypt = "0.6"
+x509-cert = { version = "0.3", features = ["builder", "pem"] }
 capstone = { version = "0.14.0", default-features = false, features = ["std", "full", "arch_arm"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"

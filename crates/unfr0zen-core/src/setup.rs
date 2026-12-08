@@ -216,17 +216,22 @@ fn set_up_wake_patterns(tree: &mut Tree, enabled: bool) -> Result<()> {
 
 /// SHA-512 crypt of password, as etc/shadow takes it ($6$salt$hash, 5000 rounds).
 pub fn root_hash(password: &str) -> Result<String> {
-    const SALT_CHARS: &[u8] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    use sha_crypt::{PasswordHasher, ShaCrypt};
     if password.is_empty() || password.contains([':', '\n']) {
         return device("root password must be one line, not empty, without ':'");
     }
-    let mut random = [0u8; 16];
+    // 12 bytes: the 16 characters of salt crypt reads.
+    let mut random = [0u8; 12];
     getrandom::fill(&mut random).map_err(|e| crate::Error::Io(e.to_string()))?;
-    let salt: String = random.iter().map(|b| SALT_CHARS[(*b as usize) % SALT_CHARS.len()] as char).collect();
-    let params = sha_crypt::Sha512Params::new(sha_crypt::ROUNDS_DEFAULT).expect("default rounds");
-    let hash = sha_crypt::sha512_crypt_b64(password.as_bytes(), salt.as_bytes(), &params)
-        .or_else(|e| device(format!("root password hash: {e:?}")))?;
-    Ok(format!("$6${salt}${hash}"))
+    let hash = ShaCrypt::SHA512
+        .hash_password_with_salt(password.as_bytes(), &random)
+        .or_else(|e| device(format!("root password hash: {e}")))?;
+    // It writes the default rounds out ($6$rounds=5000$salt$hash): the same
+    // hash, kept here in the form glibc writes, which every unit's crypt reads.
+    match hash.fields().map(|field| field.as_str()).collect::<Vec<_>>()[..] {
+        ["rounds=5000", salt, hash] => Ok(format!("$6${salt}${hash}")),
+        _ => device(format!("root password hash: unexpected {}", hash.as_str())),
+    }
 }
 
 const AUTHORIZED_KEYS: &str = "root/.ssh/authorized_keys";
@@ -3743,8 +3748,19 @@ esac
 
     #[test]
     fn root_hash_is_sha512_crypt() {
+        use sha_crypt::{PasswordHashRef, PasswordVerifier, ShaCrypt};
+        let verify = |password: &str, hash: &str| {
+            ShaCrypt::SHA512.verify_password(password.as_bytes(), PasswordHashRef::new(hash).unwrap()).is_ok()
+        };
+        // Drepper's SHA-crypt specification, as glibc computes it.
+        assert!(verify(
+            "Hello world!",
+            "$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1"
+        ));
         let hash = root_hash("unfr0zen").unwrap();
         assert!(hash.starts_with("$6$") && hash.split('$').count() == 4, "{hash}");
+        assert_eq!(hash.split('$').nth(2).unwrap().len(), 16, "{hash}");
+        assert!(verify("unfr0zen", &hash) && !verify("unfr0zeN", &hash), "{hash}");
         assert!(root_hash("a:b").is_err() && root_hash("").is_err());
         assert!(check_ntp_server("-bad").is_err() && check_ntp_server("pool.ntp.org").is_ok());
     }
