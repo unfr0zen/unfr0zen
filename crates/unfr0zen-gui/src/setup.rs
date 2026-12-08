@@ -175,7 +175,7 @@ impl App {
             .show(ui, |ui| self.action_bar(ui, step));
         stepper(ui, step);
         ui.add_space(18.0);
-        scrolled(ui, egui::Id::new(("setup", step.index(), self.flow_epoch)), |ui| {
+        scrolled(ui, egui::Id::unique(("setup", step.index(), self.flow_epoch)), |ui| {
             if matches!(step, Step::Integrations | Step::Features) {
                 ui.set_max_width(COLUMN);
             }
@@ -488,7 +488,7 @@ impl App {
             });
             ui.add_space(12.0);
         });
-        scrolled(ui, egui::Id::new(("done", self.flow_epoch)), |ui| {
+        scrolled(ui, egui::Id::unique(("done", self.flow_epoch)), |ui| {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 done_mark(ui);
@@ -699,7 +699,7 @@ pub(crate) fn password_field(
     hint: &str,
     width: f32,
 ) -> egui::Response {
-    let id = ui.id().with(("password shown", label));
+    let id = ui.scope_id().with(("password shown", label));
     let mut shown = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let response = ui
         .vertical(|ui| {
@@ -832,7 +832,7 @@ pub(crate) fn switch(ui: &mut egui::Ui, on: &mut bool, enabled: bool) -> egui::R
         *on = !*on;
         response.mark_changed();
     }
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *on, ""));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *on, ""));
     let t = ui.ctx().animate_bool_responsive(response.id, *on && enabled);
     let shade = if enabled { 1.0 } else { 0.45 };
     let track = OFF.lerp_to_gamma(ACCENT, t).gamma_multiply(shade);
@@ -948,8 +948,8 @@ pub(crate) fn choice_card(
             });
             row.response.rect.height()
         });
-    let response = ui.interact(inner.response.rect, ui.id().with(title), egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), chosen, title));
+    let response = ui.interact(inner.response.rect, ui.scope_id().with(title), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), chosen, title));
     egui::InnerResponse::new(inner.inner, response.on_hover_cursor(egui::CursorIcon::PointingHand))
 }
 
@@ -1392,6 +1392,7 @@ fn next_card(ui: &mut egui::Ui, number: usize, title: &str, about: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TestFrame as _;
 
     #[test]
     fn a_password_shows_only_while_its_eye_is_on() {
@@ -1401,7 +1402,7 @@ mod tests {
         // Its texts, and where the field's text sits.
         let mut frame = |events: Vec<egui::Event>| {
             let mut field = egui::Rect::NOTHING;
-            let output = context.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            let output = context.run_frame(egui::RawInput { events, ..Default::default() }, |ui| {
                 field = password_field(ui, "Password", &mut password, "", 240.0).rect;
             });
             let texts: Vec<String> = output

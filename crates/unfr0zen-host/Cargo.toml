@@ -7,10 +7,10 @@ description = "unfr0zen on the host: USB transports, embedded firmware, and the 
 [dependencies]
 unfr0zen-core = { path = "../unfr0zen-core" }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-base64 = "0.22"
+base64 = "0.23"
 crc32fast = "1"
 flate2 = "1"
-getrandom = { version = "0.3", features = ["std"] }
+getrandom = { version = "0.4", features = ["std"] }
 hidapi = "2"
 log = "0.4"
 nusb = "0.2"
@@ -28,7 +28,7 @@ sha2 = "0.11"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.52", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Devices_Communication",
   "Win32_Foundation",
   "Win32_System_Registry",

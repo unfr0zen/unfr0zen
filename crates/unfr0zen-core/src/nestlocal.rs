@@ -17,16 +17,22 @@ use rsa::pkcs1v15::{Signature, SigningKey, VerifyingKey};
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePublicKey};
 use rsa::sha2::Sha256;
 use rsa::signature::Verifier;
-use rsa::{RsaPrivateKey, RsaPublicKey};
-use x509_cert::builder::{Builder, CertificateBuilder, Profile};
+use rsa::{PrivateKey, PublicKey};
+use x509_cert::builder::profile::BuilderProfile;
+use x509_cert::builder::{Builder, CertificateBuilder};
+use x509_cert::certificate::TbsCertificate;
 use x509_cert::der::asn1::{GeneralizedTime, Ia5String, ObjectIdentifier, OctetString, UtcTime};
 use x509_cert::der::pem::LineEnding;
 use x509_cert::der::{Decode, DecodePem, Encode, EncodePem};
 use x509_cert::ext::pkix::name::GeneralName;
-use x509_cert::ext::pkix::{ExtendedKeyUsage, SubjectAltName};
+use x509_cert::ext::pkix::{
+    AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage, KeyUsages, SubjectAltName,
+    SubjectKeyIdentifier,
+};
+use x509_cert::ext::{Extension, ToExtension};
 use x509_cert::name::Name;
 use x509_cert::serial_number::SerialNumber;
-use x509_cert::spki::SubjectPublicKeyInfoOwned;
+use x509_cert::spki::{SubjectPublicKeyInfoOwned, SubjectPublicKeyInfoRef};
 use x509_cert::time::{Time, Validity};
 use x509_cert::Certificate;
 
@@ -402,7 +408,7 @@ static CERTIFICATE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
 pub fn nestlocal_ca(pem: &[u8]) -> bool {
     Certificate::from_pem(pem)
         .ok()
-        .and_then(|cert| cert.tbs_certificate.subject.to_der().ok())
+        .and_then(|cert| cert.tbs_certificate().subject().to_der().ok())
         .is_some_and(|der| der.windows(12).any(|w| w == b"nestlocal CA"))
 }
 
@@ -435,13 +441,13 @@ pub struct Pki {
     pub server_key: Vec<u8>,
 }
 
-fn private_key(pem: &[u8]) -> Option<RsaPrivateKey> {
+fn private_key(pem: &[u8]) -> Option<PrivateKey> {
     let text = std::str::from_utf8(pem).ok()?;
-    RsaPrivateKey::from_pkcs1_pem(text).ok().or_else(|| RsaPrivateKey::from_pkcs8_pem(text).ok())
+    PrivateKey::from_pkcs1_pem(text).ok().or_else(|| PrivateKey::from_pkcs8_pem(text).ok())
 }
 
-fn public_key(spki: &SubjectPublicKeyInfoOwned) -> Option<RsaPublicKey> {
-    RsaPublicKey::from_public_key_der(&spki.to_der().ok()?).ok()
+fn public_key(spki: &SubjectPublicKeyInfoOwned) -> Option<PublicKey> {
+    PublicKey::from_public_key_der(&spki.to_der().ok()?).ok()
 }
 
 /// Whether ca signed crt (SHA-256 with RSA) and key is crt's key.
@@ -451,22 +457,22 @@ pub fn belongs_together(ca: &[u8], crt: &[u8], key: &[u8]) -> bool {
         return false;
     };
     let (Some(signer), Some(served), Some(key)) = (
-        public_key(&authority.tbs_certificate.subject_public_key_info),
-        public_key(&leaf.tbs_certificate.subject_public_key_info),
+        public_key(authority.tbs_certificate().subject_public_key_info()),
+        public_key(leaf.tbs_certificate().subject_public_key_info()),
         private_key(key),
     ) else {
         return false;
     };
-    let Ok(tbs) = leaf.tbs_certificate.to_der() else {
+    let Ok(tbs) = leaf.tbs_certificate().to_der() else {
         return false;
     };
-    let Some(signature) = leaf.signature.as_bytes().and_then(|bytes| Signature::try_from(bytes).ok()) else {
+    let Some(signature) = leaf.signature().as_bytes().and_then(|bytes| Signature::try_from(bytes).ok()) else {
         return false;
     };
-    leaf.signature_algorithm.oid == SHA256_WITH_RSA
-        && leaf.tbs_certificate.issuer == authority.tbs_certificate.subject
+    leaf.signature_algorithm().oid == SHA256_WITH_RSA
+        && leaf.tbs_certificate().issuer() == authority.tbs_certificate().subject()
         && VerifyingKey::<Sha256>::new(signer).verify(&tbs, &signature).is_ok()
-        && RsaPublicKey::from(&key) == served
+        && PublicKey::from(&key) == served
 }
 
 /// The unit's own CA, certificate and key, if they belong together.
@@ -490,39 +496,78 @@ fn serial() -> Result<SerialNumber> {
     SerialNumber::new(&bytes).or_else(|e| device(format!("certificate serial: {e}")))
 }
 
+/// The certificates generate_pki makes: a root CA, and a server certificate
+/// whose key signs and enciphers, each with the extensions it takes.
+enum Profile {
+    Root(Name),
+    Leaf { issuer: Name, subject: Name },
+}
+
+impl BuilderProfile for Profile {
+    fn get_issuer(&self, subject: &Name) -> Name {
+        match self {
+            Profile::Root(_) => subject.clone(),
+            Profile::Leaf { issuer, .. } => issuer.clone(),
+        }
+    }
+
+    fn get_subject(&self) -> Name {
+        match self {
+            Profile::Root(subject) | Profile::Leaf { subject, .. } => subject.clone(),
+        }
+    }
+
+    fn build_extensions(
+        &self,
+        spk: SubjectPublicKeyInfoRef<'_>,
+        issuer_spk: SubjectPublicKeyInfoRef<'_>,
+        tbs: &TbsCertificate,
+    ) -> x509_cert::builder::Result<Vec<Extension>> {
+        let subject = tbs.subject();
+        let mut extensions = vec![SubjectKeyIdentifier::try_from(spk)?.to_extension(subject, &[])?];
+        let (ca, usage) = match self {
+            Profile::Root(_) => (true, KeyUsages::KeyCertSign | KeyUsages::CRLSign),
+            Profile::Leaf { .. } => {
+                extensions.push(AuthorityKeyIdentifier::try_from(issuer_spk)?.to_extension(subject, &extensions)?);
+                (false, KeyUsages::DigitalSignature | KeyUsages::NonRepudiation | KeyUsages::KeyEncipherment)
+            }
+        };
+        extensions.push(BasicConstraints { ca, path_len_constraint: None }.to_extension(subject, &extensions)?);
+        extensions.push(KeyUsage(usage).to_extension(subject, &extensions)?);
+        Ok(extensions)
+    }
+}
+
 /// A new CA and server pair, as ha/gencert makes them: RSA 2048, valid
 /// 2000-2099 (the unit checks the dates before its clock is set). The CA's
 /// key is not kept: nothing else ever needs signing.
 pub fn generate_pki() -> Result<Pki> {
     let failed = |what: &str, e: &dyn std::fmt::Display| crate::Error::Device(format!("nestlocal {what}: {e}"));
-    let mut rng = rand_core::OsRng;
-    let ca_key = RsaPrivateKey::new(&mut rng, 2048).map_err(|e| failed("CA key", &e))?;
-    let key = RsaPrivateKey::new(&mut rng, 2048).map_err(|e| failed("server key", &e))?;
-    let validity = Validity {
-        not_before: Time::UtcTime(
-            UtcTime::from_unix_duration(Duration::from_secs(946_684_800)).map_err(|e| failed("dates", &e))?,
-        ),
-        not_after: Time::GeneralTime(
+    let mut rng = getrandom::SysRng;
+    let ca_key = PrivateKey::new(&mut rng, 2048).map_err(|e| failed("CA key", &e))?;
+    let key = PrivateKey::new(&mut rng, 2048).map_err(|e| failed("server key", &e))?;
+    let validity = Validity::new(
+        Time::UtcTime(UtcTime::from_unix_duration(Duration::from_secs(946_684_800)).map_err(|e| failed("dates", &e))?),
+        Time::GeneralTime(
             GeneralizedTime::from_unix_duration(Duration::from_secs(4_102_358_400)).map_err(|e| failed("dates", &e))?,
         ),
-    };
-    let spki = |key: &RsaPrivateKey| -> Result<SubjectPublicKeyInfoOwned> {
-        let der = RsaPublicKey::from(key).to_public_key_der().map_err(|e| failed("public key", &e))?;
+    );
+    let spki = |key: &PrivateKey| -> Result<SubjectPublicKeyInfoOwned> {
+        let der = PublicKey::from(key).to_public_key_der().map_err(|e| failed("public key", &e))?;
         SubjectPublicKeyInfoOwned::from_der(der.as_bytes()).map_err(|e| failed("public key", &e))
     };
     let ca_name = Name::from_str("CN=nestlocal CA").map_err(|e| failed("CA name", &e))?;
     let signer = SigningKey::<Sha256>::new(ca_key.clone());
-    let ca = CertificateBuilder::new(Profile::Root, serial()?, validity, ca_name.clone(), spki(&ca_key)?, &signer)
+    let ca = CertificateBuilder::new(Profile::Root(ca_name.clone()), serial()?, validity, spki(&ca_key)?)
         .map_err(|e| failed("CA", &e))?
-        .build::<Signature>()
+        .build::<_, Signature>(&signer)
         .map_err(|e| failed("CA", &e))?;
+    let server_name = Name::from_str("CN=127.0.0.1").map_err(|e| failed("server name", &e))?;
     let mut leaf = CertificateBuilder::new(
-        Profile::Leaf { issuer: ca_name, enable_key_agreement: false, enable_key_encipherment: true },
+        Profile::Leaf { issuer: ca_name, subject: server_name },
         serial()?,
         validity,
-        Name::from_str("CN=127.0.0.1").map_err(|e| failed("server name", &e))?,
         spki(&key)?,
-        &signer,
     )
     .map_err(|e| failed("server certificate", &e))?;
     let names = vec![
@@ -532,7 +577,7 @@ pub fn generate_pki() -> Result<Pki> {
     leaf.add_extension(&SubjectAltName(names)).map_err(|e| failed("server certificate", &e))?;
     leaf.add_extension(&ExtendedKeyUsage(vec![ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.1")]))
         .map_err(|e| failed("server certificate", &e))?;
-    let leaf = leaf.build::<Signature>().map_err(|e| failed("server certificate", &e))?;
+    let leaf = leaf.build::<_, Signature>(&signer).map_err(|e| failed("server certificate", &e))?;
     let pem = |cert: &Certificate| cert.to_pem(LineEnding::LF).map(String::into_bytes).map_err(|e| failed("PEM", &e));
     Ok(Pki {
         ca: pem(&ca)?,

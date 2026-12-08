@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::watch;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::logf;
 
@@ -37,10 +37,10 @@ struct Service {
 }
 
 impl Service {
-    fn from_properties(properties: &HashMap<String, OwnedValue>) -> Service {
+    fn from_properties(properties: &HashMap<String, OwnedVariant>) -> Service {
         let text = |key| properties.get(key).and_then(|v| String::try_from(v.clone()).ok()).unwrap_or_default();
         let nameservers = match properties.get("Nameservers").map(|v| &**v) {
-            Some(Value::Array(servers)) => servers.len(),
+            Some(Variant::Array(servers)) => servers.len(),
             _ => 0,
         };
         let strength = properties.get("Strength").and_then(|v| u8::try_from(v.clone()).ok()).unwrap_or(0);
@@ -60,7 +60,7 @@ async fn services(bus: &zbus::Connection) -> Result<Vec<Service>, String> {
         .await
         .map_err(|_| "connman did not answer".to_string())?
         .map_err(|e| format!("connman: {e}"))?;
-    let list: Vec<(OwnedObjectPath, HashMap<String, OwnedValue>)> =
+    let list: Vec<(OwnedObjectPath, HashMap<String, OwnedVariant>)> =
         reply.body().deserialize().map_err(|e| format!("connman: {e}"))?;
     Ok(list.iter().map(|(_, properties)| Service::from_properties(properties)).collect())
 }
@@ -88,7 +88,7 @@ fn describe(services: &[Service]) -> String {
 
 /// connman's signals about its manager or its services.
 async fn signals(bus: &zbus::Connection, interface: &'static str) -> Option<zbus::MessageStream> {
-    let rule = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).interface(interface).ok()?.build();
+    let rule = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).interface(interface).build().ok()?;
     zbus::MessageStream::for_match_rule(rule, bus, None).await.ok()
 }
 
@@ -164,15 +164,15 @@ mod tests {
     #[test]
     fn a_service_reads_from_connmans_properties() {
         let mut properties = HashMap::new();
-        properties.insert("Type".to_string(), OwnedValue::try_from(Value::from("wifi")).unwrap());
-        properties.insert("State".to_string(), OwnedValue::try_from(Value::from("online")).unwrap());
+        properties.insert("Type".to_string(), OwnedVariant::try_from(Variant::from("wifi")).unwrap());
+        properties.insert("State".to_string(), OwnedVariant::try_from(Variant::from("online")).unwrap());
         properties.insert(
             "Nameservers".to_string(),
-            OwnedValue::try_from(Value::from(vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()])).unwrap(),
+            OwnedVariant::try_from(Variant::from(vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()])).unwrap(),
         );
         assert_eq!(Service::from_properties(&properties), service("wifi", "online", 2));
-        properties.insert("Name".to_string(), OwnedValue::try_from(Value::from("Home")).unwrap());
-        properties.insert("Strength".to_string(), OwnedValue::try_from(Value::from(57u8)).unwrap());
+        properties.insert("Name".to_string(), OwnedVariant::try_from(Variant::from("Home")).unwrap());
+        properties.insert("Strength".to_string(), OwnedVariant::try_from(Variant::from(57u8)).unwrap());
         let named = Service::from_properties(&properties);
         assert_eq!((named.name.as_str(), named.strength), ("Home", 57));
         note(&[service("lowpan", "ready", 1), named]);
@@ -181,7 +181,8 @@ mod tests {
         assert_eq!(wifi(), None);
         properties.remove("Name");
         properties.remove("Strength");
-        properties.insert("Nameservers".to_string(), OwnedValue::try_from(Value::from(Vec::<String>::new())).unwrap());
+        properties
+            .insert("Nameservers".to_string(), OwnedVariant::try_from(Variant::from(Vec::<String>::new())).unwrap());
         properties.remove("State");
         assert_eq!(Service::from_properties(&properties), service("wifi", "", 0));
     }

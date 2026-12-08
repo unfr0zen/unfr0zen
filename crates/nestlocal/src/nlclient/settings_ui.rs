@@ -274,8 +274,8 @@ mod tests {
             let (png, code) =
                 encode_matter_codes(&comm, 0x8001, rs_matter::pairing::DiscoveryCapabilities::IP).unwrap();
             assert_eq!(code, comm.compute_pretty_pairing_code().as_str());
-            let mut reader = png::Decoder::new(png.as_slice()).read_info().unwrap();
-            let mut pixels = vec![0; reader.output_buffer_size()];
+            let mut reader = png::Decoder::new(std::io::Cursor::new(png.as_slice())).read_info().unwrap();
+            let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
             let info = reader.next_frame(&mut pixels).unwrap();
             assert_eq!(info.width, info.height);
             assert!(info.width <= 192);

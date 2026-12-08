@@ -7,14 +7,13 @@
 use std::sync::Mutex;
 
 use rs_matter::dm::clusters::net_comm::{
-    NetCtl, NetCtlError, NetCtlStatus, NetworkCommissioningStatusEnum, NetworkScanInfo, NetworkType, WiFiBandEnum,
-    WiFiSecurityBitmap, WirelessCreds,
+    NetCtl, NetCtlError, NetCtlStatus, NetworkCommissioningStatusEnum, NetworkCommissioningStatusMap as _,
+    NetworkScanInfo, NetworkType, WiFiBandEnum, WiFiSecurityBitmap, WirelessCreds,
 };
 use rs_matter::dm::clusters::thread_diag::ThreadDiag;
 use rs_matter::dm::clusters::wifi_diag::{WifiDiag, WirelessDiag};
 use rs_matter::dm::networks::NetChangeNotif;
 use rs_matter::error::{Error, ErrorCode};
-use rs_matter::utils::sync::DynBase;
 
 use crate::logf;
 
@@ -112,7 +111,6 @@ impl NetCtlStatus for Controller {
     }
 }
 
-impl DynBase for Controller {}
 impl WirelessDiag for Controller {
     fn connected(&self) -> Result<bool, Error> {
         Ok((self.current)().is_some())

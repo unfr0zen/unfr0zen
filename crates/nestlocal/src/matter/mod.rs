@@ -21,6 +21,7 @@ mod boiler;
 mod changes;
 mod extras;
 mod netifs;
+mod netstore;
 mod ota;
 mod pairing;
 mod schedules;
@@ -63,7 +64,7 @@ use rs_matter::dm::clusters::decl::temperature_measurement::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::thermostat::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::thermostat_user_interface_configuration::ClusterHandler as _;
 use rs_matter::dm::clusters::{
-    net_comm::{NetCtl, NetCtlStatus, NetworkType, Networks, NetworksAccess},
+    net_comm::{NetCtl, NetCtlStatus, NetworkType, Networks},
     thread_diag::ThreadDiag,
     wifi_diag::WifiDiag,
 };
@@ -75,16 +76,16 @@ use rs_matter::dm::endpoints;
 use rs_matter::dm::networks::NetChangeNotif;
 use rs_matter::dm::AttrChangeNotifier;
 use rs_matter::dm::HandlerContext;
-use rs_matter::dm::{Async, DataModel, Dataver, DeviceType, Endpoint, Node};
+use rs_matter::dm::{Async, DataModel, Dataver, DeviceType, EmptyHandler, Endpoint, Node};
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::im::{InteractionModel, InteractionModelState};
 use rs_matter::pairing::DiscoveryCapabilities;
 use rs_matter::persist::DirKvBlobStore;
 use rs_matter::respond::DefaultResponder;
 use rs_matter::sc::pase::{CommWindowState, Spake2pVerifierPassword, Spake2pVerifierPasswordRef};
-use rs_matter::transport::exchange::MatterBuffers;
+use rs_matter::transport::MatterBuffers;
 use rs_matter::transport::MATTER_SOCKET_BIND_ADDR;
-use rs_matter::utils::select::Coalesce;
+use rs_matter::utils::futures::Coalesce;
 use rs_matter::{clusters, devices, BasicCommData, Matter, MATTER_PORT};
 use serde_json::Value;
 
@@ -559,7 +560,7 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag + N
         )),
         discriminator: settings.discriminator,
     };
-    let matter = Matter::new(info, comm.clone(), attestation, MATTER_PORT);
+    let matter = Matter::new(info, comm.clone().into(), attestation, MATTER_PORT);
     std::fs::create_dir_all(&settings.storage).map_err(|_| ErrorCode::StdIoError)?;
     #[cfg(unix)]
     if settings.thread {
@@ -579,7 +580,8 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag + N
     }
 
     let buffers: MatterBuffers = MatterBuffers::new();
-    let state: InteractionModelState<N> = InteractionModelState::new(networks);
+    let state: InteractionModelState = InteractionModelState::new();
+    let networks = rs_matter::utils::sync::blocking::Mutex::new(rs_matter::utils::cell::RefCell::new(networks));
     let crypto =
         default_crypto(rand::rng(), rs_matter::dm::clusters::dev_att::DeviceAttestation::dac_priv_key(attestation));
     let rand = crypto.rand()?;
@@ -603,22 +605,23 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag + N
     }
     let endpoints = endpoints_for(&shape, settings.thread, external);
     let node = Node { endpoints: &endpoints };
-    let im = InteractionModel::new_with_net_ctl(
+    let im = InteractionModel::new(
         &matter,
         &crypto,
         &buffers,
         data_model(
+            &matter,
             node,
             rand,
             nest.clone(),
             shape.equipment,
             shape.switches.clone(),
+            netstore::Shared(&networks),
             &controller,
             &ota,
             settings.thread,
         ),
         &kv,
-        &controller,
         &state,
     );
     futures_lite::future::block_on(im.startup())?;
@@ -747,9 +750,9 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag + N
                 Err(e) => logf!("matter: pairing replacement cleanup will retry: {e:?}"),
             }
             if settings.thread {
-                let configured = state.networks().access(|networks| {
+                let configured = networks.lock(|networks| {
                     let mut any = false;
-                    networks.networks(&mut |_| {
+                    networks.borrow().networks(&mut |_| {
                         any = true;
                         Ok(())
                     })?;
@@ -884,7 +887,7 @@ const THREAD_ROOT: Endpoint<'static> = Endpoint::new_with_clients(
     devices!(DEV_TYPE_ROOT_NODE, DEV_TYPE_OTA_REQUESTOR),
     clusters!(sys;
         OtaRequestorHandler::CLUSTER,
-        NetworkType::Thread.cluster(),
+        rs_matter::dm::clusters::net_comm::cluster(NetworkType::Thread),
         rs_matter::dm::clusters::thread_diag::FULL_CLUSTER
             .with_features(rs_matter::dm::clusters::thread_diag::Feature::MAC_COUNTS.bits())
             .with_attrs(|attr, _, _| !attr.quality.contains(rs_matter::dm::Quality::OPTIONAL)
@@ -1094,12 +1097,14 @@ impl IdentifyHooks for WakeScreen {
 
 /// The cluster handlers, by cluster; each serves every endpoint it is on.
 #[allow(clippy::too_many_arguments)]
-fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag>(
+fn data_model<'a, N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag + NetChangeNotif>(
+    matter: &'a Matter<'a>,
     node: Node<'a>,
     mut rand: impl rand::Rng + Copy + 'a,
     nest: Arc<Nest>,
     equipment: Equipment,
     switches: Vec<Switch>,
+    networks: netstore::Shared<'a, N>,
     controller: &'a C,
     ota: &'a ota::Ota,
     thread: bool,
@@ -1135,20 +1140,24 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag>(
     names.extend(switches.iter().map(|s| (s.endpoint, s.name)));
     (
         node,
-        endpoints::EthSysHandlerBuilder::new()
-            .netif_diag(&netifs::Netifs)
-            .build(rand)
+        EmptyHandler
             .chain(
                 if thread { |e, _| e == 0 } else { |_, _| false },
-                endpoints::ThreadSysHandlerBuilder::new(controller, controller).netif_diag(&netifs::Netifs).build(rand),
+                endpoints::ThreadSysHandlerBuilder::new(networks, controller, controller)
+                    .netif_diag(&netifs::Netifs)
+                    .build(matter, rand),
             )
             .chain(
                 if thread { |_, _| false } else { |e, _| e == 0 },
-                endpoints::WifiSysHandlerBuilder::new(controller, controller).netif_diag(&netifs::Netifs).build(rand),
+                endpoints::WifiSysHandlerBuilder::new(networks, controller, controller)
+                    .netif_diag(&netifs::Netifs)
+                    .build(matter, rand),
             )
             .chain(
                 |e, c| e == ota::ENDPOINT && c == OtaRequestorHandler::CLUSTER.id,
-                Async(OtaRequestorHandler::new(Dataver::new_rand(&mut rand), &ota.providers, &ota.state).adapt()),
+                Async(
+                    OtaRequestorHandler::new(Dataver::new_rand(&mut rand), matter, &ota.providers, &ota.state).adapt(),
+                ),
             )
             .chain(
                 |e, c| e != 0 && c == desc::DescHandler::CLUSTER.id,
@@ -1162,6 +1171,7 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag>(
                 |e, c| e == THERMOSTAT && c == Thermostat::CLUSTER.id,
                 Async(thermostat_cluster::HandlerAdaptor(Thermostat::new(
                     Dataver::new_rand(&mut rand),
+                    matter,
                     nest.clone(),
                     equipment,
                 ))),
@@ -1170,6 +1180,7 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag>(
                 |e, c| e == water_heater::WATER_HEATER && c == water_heater::HotWater::CLUSTER.id,
                 Async(thermostat_cluster::HandlerAdaptor(water_heater::HotWater::new(
                     Dataver::new_rand(&mut rand),
+                    matter,
                     nest.clone(),
                 ))),
             )
@@ -1281,7 +1292,7 @@ fn data_model<'a, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag>(
             )
             .chain(
                 |e, c| e == extras::THEME && (c == theme_deploy::CLUSTER.id || c == theme_deploy::MAILBOX.id),
-                Async(theme_deploy::Deploy::new(Dataver::new_rand(&mut rand), nest.bridge.clone())),
+                Async(theme_deploy::Deploy::new(Dataver::new_rand(&mut rand), matter, nest.bridge.clone())),
             )
             .chain(
                 |e, c| {
@@ -1487,7 +1498,7 @@ fn link_local() -> Option<(String, u32, Vec<std::net::Ipv6Addr>)> {
 }
 
 /// rs-matter's own log lines into nestlocal's log: warnings, and its pairing
-/// code and QR text (logged at info by the crate root). Not the interaction
+/// code and QR text (logged at info by rs_matter_node's root). Not the interaction
 /// model's per-request errors: a controller reading a cluster the unit does
 /// not have is routine, and logs one line per attribute.
 struct Log;
@@ -1496,8 +1507,8 @@ static LOG: Log = Log;
 
 impl log::Log for Log {
     fn enabled(&self, m: &log::Metadata) -> bool {
-        (m.level() <= log::Level::Warn && !m.target().starts_with("rs_matter::im"))
-            || (m.level() == log::Level::Info && m.target() == "rs_matter")
+        (m.level() <= log::Level::Warn && !m.target().starts_with("rs_matter_im"))
+            || (m.level() == log::Level::Info && m.target() == "rs_matter_node")
     }
 
     fn log(&self, r: &log::Record) {
@@ -1513,15 +1524,22 @@ impl log::Log for Log {
 mod tests {
     use super::*;
     use crate::cloud::json::Fields;
+    use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
     use rs_matter::dm::{
-        AttrDetails, AttrId, ClusterId, CmdDetails, EmptyHandler, EndptId, EventId, EventNumber, InvokeContext,
-        MatchContext, Metadata, OperationContext, OwnAttrChangeNotifier, OwnEventEmitter, ReadContext, WriteContext,
+        AttrDetails, AttrId, ClusterId, CmdDetails, DeviceLoad, EndptId, EventId, EventNumber, EventTLVWrite, ImStats,
+        InvokeContext, LifecycleOp, MatchContext, Metadata, OperationContext, OwnAttrChangeNotifier, OwnEventEmitter,
+        ReadContext, TransactionId, WriteContext,
     };
-    use rs_matter::im::events::EventTLVWrite;
-    use rs_matter::im::{DeviceLoad, EventPriority, IMBuffer, ImStats};
+    use rs_matter::im::EventPriority;
     use rs_matter::tlv::TLVElement;
-    use rs_matter::transport::exchange::Exchange;
-    use rs_matter::utils::storage::pooled::Buffers;
+    use rs_matter::utils::epoch::UtcTime;
+    use rs_matter::utils::storage::pooled::ByteBuffers;
+
+    /// A node for the handlers that look up the session of an operation:
+    /// it has none, as the contexts here have no peer.
+    pub(super) fn test_matter() -> &'static Matter<'static> {
+        Box::leak(Box::new(Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 0)))
+    }
 
     #[test]
     fn bluez_transport_can_spawn_tokio_tasks() {
@@ -1577,7 +1595,7 @@ mod tests {
                 dataver: None,
                 wildcard: false,
                 array: false,
-                cluster_status: Default::default(),
+                cluster_status: rs_matter::utils::sync::blocking::Mutex::new(core::cell::Cell::new(None)),
             },
             cmd: CmdDetails::new(endpoint, 0, 0, 1, false, None),
         }
@@ -1595,23 +1613,26 @@ mod tests {
         async fn wait_report_failed(&self) {
             unreachable!()
         }
+        fn next_keep_alive_at(&self) -> Option<rs_matter::utils::timers::Instant> {
+            unreachable!()
+        }
     }
 
     struct NoBuffers;
 
-    impl Buffers<IMBuffer> for NoBuffers {
-        type Buffer<'a> = &'a mut IMBuffer;
-        async fn get(&self) -> Option<Self::Buffer<'_>> {
+    impl ByteBuffers for NoBuffers {
+        type Buffer<'a> = &'a mut [u8];
+        async fn get(&self, _: usize) -> Option<Self::Buffer<'_>> {
             unreachable!()
         }
-        fn get_immediate(&self) -> Option<Self::Buffer<'_>> {
+        fn get_immediate(&self, _: usize) -> Option<Self::Buffer<'_>> {
             unreachable!()
         }
     }
 
     #[allow(unreachable_code)]
     impl HandlerContext for Ctx {
-        fn matter(&self) -> &Matter<'_> {
+        fn utc_time(&self) -> UtcTime {
             unreachable!()
         }
         fn crypto(&self) -> impl Crypto + '_ {
@@ -1620,22 +1641,22 @@ mod tests {
         fn kv(&self) -> impl rs_matter::persist::KvBlobStoreAccess + '_ {
             unreachable!() as &rs_matter::persist::MatterKvBlobStoreAccess<'static, DirKvBlobStore>
         }
-        fn networks(&self) -> impl rs_matter::dm::clusters::net_comm::NetworksAccess + '_ {
-            rs_matter::dm::clusters::net_comm::DummyNetworkAccess
-        }
         fn metadata(&self) -> impl Metadata + '_ {
-            unreachable!() as Node<'static>
+            Node { endpoints: &[] }
         }
         fn handler(&self) -> impl rs_matter::dm::AsyncHandler + '_ {
             EmptyHandler
         }
-        fn buffers(&self) -> impl Buffers<IMBuffer> + '_ {
+        fn buffers(&self) -> impl ByteBuffers + '_ {
             NoBuffers
         }
         fn im_stats(&self) -> impl ImStats + '_ {
             NoStats
         }
         fn notify_fabric_removed(&self, _: std::num::NonZeroU8) {}
+        fn broadcast_lifecycle(&self, _: LifecycleOp) -> Result<(), Error> {
+            unreachable!()
+        }
     }
 
     impl AttrChangeNotifier for Ctx {
@@ -1686,12 +1707,9 @@ mod tests {
     }
 
     impl OperationContext for Ctx {
-        fn exchange(&self) -> &Exchange<'_> {
-            unreachable!()
-        }
-        // No session: no peer node.
-        fn accessor(&self) -> Result<rs_matter::acl::Accessor<'_>, Error> {
-            Err(ErrorCode::NotFound.into())
+        // A session test_matter() does not have: no peer node.
+        fn transaction_id(&self) -> TransactionId {
+            TransactionId::from_raw(1)
         }
     }
 
@@ -1871,7 +1889,7 @@ mod tests {
             discriminator: 3840,
         };
         let info = BasicInfoConfig::new();
-        let matter = Matter::new(&info, comm, &TEST_DEV_ATT, MATTER_PORT);
+        let matter = Matter::new(&info, comm.into(), &TEST_DEV_ATT, MATTER_PORT);
         let kv = matter.kv(DirKvBlobStore::new(dir.clone()));
         matter.startup(&kv).unwrap();
         let version = || matter.with_state(|state| state.basic_info_settings.configuration_version);
@@ -1899,13 +1917,13 @@ mod tests {
         use log::{Level, Log as _, Metadata};
         let enabled =
             |level: Level, target: &str| LOG.enabled(&Metadata::builder().level(level).target(target).build());
-        assert!(enabled(Level::Warn, "rs_matter::transport"));
-        assert!(enabled(Level::Error, "rs_matter::sc::pase"));
-        assert!(enabled(Level::Info, "rs_matter"));
+        assert!(enabled(Level::Warn, "rs_matter_transport"));
+        assert!(enabled(Level::Error, "rs_matter_sc::pase"));
+        assert!(enabled(Level::Info, "rs_matter_node"));
         // A controller reading a cluster the unit lacks is routine.
-        assert!(!enabled(Level::Error, "rs_matter::im::busy"));
-        assert!(!enabled(Level::Info, "rs_matter::transport"));
-        assert!(!enabled(Level::Debug, "rs_matter"));
+        assert!(!enabled(Level::Error, "rs_matter_im::busy"));
+        assert!(!enabled(Level::Info, "rs_matter_transport"));
+        assert!(!enabled(Level::Debug, "rs_matter_node"));
     }
 
     #[test]
@@ -1940,7 +1958,7 @@ mod tests {
             discriminator: 3840,
         };
         let info = BasicInfoConfig::new();
-        let matter = Matter::new(&info, comm(), &TEST_DEV_ATT, MATTER_PORT);
+        let matter = Matter::new(&info, comm().into(), &TEST_DEV_ATT, MATTER_PORT);
         let kv = matter.kv(DirKvBlobStore::new(dir.clone()));
         matter.startup(&kv).unwrap();
         assert!(label_node(&matter, &kv, "Nest FamRm"));
@@ -1950,7 +1968,7 @@ mod tests {
             "Nest FamRm",
             "a name refused leaves the label"
         );
-        let restarted = Matter::new(&info, comm(), &TEST_DEV_ATT, MATTER_PORT);
+        let restarted = Matter::new(&info, comm().into(), &TEST_DEV_ATT, MATTER_PORT);
         restarted.startup(restarted.kv(DirKvBlobStore::new(dir.clone()))).unwrap();
         assert_eq!(restarted.with_state(|state| state.basic_info_settings.node_label.to_string()), "Nest FamRm");
         std::fs::remove_dir_all(&dir).unwrap();

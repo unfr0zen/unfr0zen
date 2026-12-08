@@ -46,9 +46,11 @@ pub fn render(size: [f32; 2], scale: f32, frames: usize, out: &Path, mut ui: imp
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     // Every frame's textures, in order: the fonts' atlas grows over them.
-    for output in &outputs {
-        for (id, delta) in &output.textures_delta.set {
-            renderer.update_texture(&device, &queue, *id, delta);
+    for output in &mut outputs {
+        for (id, deltas) in output.textures_delta.set.drain() {
+            for delta in &deltas {
+                renderer.update_texture(&device, &queue, id, delta);
+            }
         }
     }
     let last = outputs.pop().unwrap();
@@ -86,7 +88,7 @@ pub fn render(size: [f32; 2], scale: f32, frames: usize, out: &Path, mut ui: imp
     queue.submit([encoder.finish()]);
     buffer.slice(..).map_async(wgpu::MapMode::Read, |result| result.expect("map the snapshot"));
     device.poll(wgpu::PollType::wait_indefinitely()).expect("the GPU finishes");
-    let data = buffer.slice(..).get_mapped_range();
+    let data = buffer.slice(..).get_mapped_range().expect("read the snapshot");
     let mut pixels = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height as usize {
         pixels.extend_from_slice(&data[y * row as usize..][..(width * 4) as usize]);

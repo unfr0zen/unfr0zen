@@ -473,7 +473,7 @@ impl Form {
             (Radio::Zigbee, crate::tr!("form.zigbee"), crate::tr!("setup.zigbee_about"), &[]),
         ];
         // Side by side, each card takes the tallest one's height from the last frame.
-        let height_id = ui.id().with("radio_card_height");
+        let height_id = ui.scope_id().with("radio_card_height");
         let tallest = ui.data(|d| d.get_temp::<f32>(height_id)).unwrap_or(0.0);
         let mut measured = 0.0f32;
         let mut choice = |ui: &mut egui::Ui, (mode, title, about, badges), min_height| {
@@ -1009,6 +1009,7 @@ fn with_serial(serial: &Option<String>, root: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TestFrame as _;
 
     /// The texts the integrations step draws for the form, and where.
     fn integrations_texts(form: &mut Form) -> Vec<(String, f32)> {
@@ -1017,7 +1018,7 @@ mod tests {
         crate::install_style(&context);
         let mut texts = Vec::new();
         for _ in 0..3 {
-            let output = context.run_ui(egui::RawInput::default(), |ui| form.integrations_ui(ui));
+            let output = context.run_frame(egui::RawInput::default(), |ui| form.integrations_ui(ui));
             texts = output
                 .shapes
                 .iter()
@@ -1044,7 +1045,7 @@ mod tests {
                     events,
                     ..Default::default()
                 };
-                context.run_ui(input, |ui| form.matter_and_radio_ui(ui))
+                context.run_frame(input, |ui| form.matter_and_radio_ui(ui))
             };
             let click_choice = |form: &mut Form, title: &str| {
                 let output = frame(form, vec![]);
@@ -1136,7 +1137,7 @@ mod tests {
             crate::install_fonts(&context);
             crate::install_style(&context);
             let mut form = Form { ssh, ssh_password_login, usb_shell, ..Form::default() };
-            let output = context.run_ui(
+            let output = context.run_frame(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 2000.0))),
                     ..Default::default()

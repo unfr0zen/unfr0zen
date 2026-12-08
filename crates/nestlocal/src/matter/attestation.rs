@@ -10,7 +10,6 @@
 use rs_matter::crypto::{CanonPkcPublicKeyRef, CanonPkcSecretKeyRef};
 use rs_matter::dm::clusters::dev_att::DeviceAttestation;
 use rs_matter::dm::devices::test::{TestDeviceAttestation, TEST_DEV_ATT};
-use rs_matter::utils::sync::DynBase;
 
 static TEST: TestDeviceAttestation = TEST_DEV_ATT;
 
@@ -49,8 +48,6 @@ pub fn of(device: &str) -> &'static Attestation {
     let product = crate::update::package::product(device);
     ALL.iter().find(|a| a.product == product).expect("every product has a DAC")
 }
-
-impl DynBase for Attestation {}
 
 impl DeviceAttestation for Attestation {
     fn cert_declaration(&self) -> &[u8] {

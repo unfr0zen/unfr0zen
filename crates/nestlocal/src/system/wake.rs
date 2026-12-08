@@ -401,7 +401,7 @@ async fn register(bus: &zbus::Connection, port: u16) -> Result<(), String> {
 
 async fn call<B>(bus: &zbus::Connection, path: &str, interface: &str, method: &str, body: &B) -> Result<(), String>
 where
-    B: serde::Serialize + zbus::zvariant::DynamicType,
+    B: serde::Serialize + zbus::DynamicType,
 {
     let reply = bus.call_method(Some(SCPM), path, Some(interface), method, body);
     match tokio::time::timeout(CALL_TIMEOUT, reply).await {

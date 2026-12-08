@@ -39,6 +39,9 @@ fn holds_da14580(config: &flags::Config) -> bool {
 }
 
 /// rustls's cryptography: ring, for the server and the broker alike.
+/// rustls deprecates its ring provider for lacking post-quantum key
+/// exchange, which it offers with aws-lc-rs alone.
+#[allow(deprecated)]
 pub fn install_crypto() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }

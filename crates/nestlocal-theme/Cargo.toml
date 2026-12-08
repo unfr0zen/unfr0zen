@@ -18,6 +18,8 @@ luajit = ["mlua/luajit"]
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 # client-ng's GPU painter: femtovg on GLES2, through nlclient's own context.
+# 0.27: 0.29's shaders exceed the gen 3 GPU's instruction limit, and linking
+# them fails ("LinkShaders: Too many instructions").
 femtovg = { version = "0.27", default-features = false, features = ["textlayout", "image-loading"] }
 fontdue = "0.9"
 glow = "0.18"
@@ -25,6 +27,6 @@ glow = "0.18"
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
 mlua = { version = "0.12", features = ["vendored"] }
-png = "0.17"
+png = "0.18"
 serde_json = "1"
-tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }

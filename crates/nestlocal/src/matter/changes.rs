@@ -304,7 +304,7 @@ mod tests {
             ("\"current_humidity\"", "impl relative_humidity_measurement::ClusterHandler for Humidity"),
             ("\"backplate_temperature\"", "impl temperature_measurement::ClusterHandler for Backplate"),
             ("\"battery_level\"", "impl power_source::ClusterHandler for Battery"),
-            ("\"current_temperature\"", "impl ClusterHandler for Thermostat"),
+            ("\"current_temperature\"", "impl ClusterHandler for Thermostat<'_>"),
             // The state's copy of battery_level: read by no cluster.
             ("\"battery\"", "no cluster"),
             ("external_reading()", "impl mode_select::ClusterHandler for ExternalTemperature"),

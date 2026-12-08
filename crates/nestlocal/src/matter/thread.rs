@@ -3,13 +3,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use rs_matter::dm::clusters::net_comm::{
-    NetCtl, NetCtlError, NetCtlStatus, NetworkCommissioningStatusEnum, NetworkScanInfo, NetworkType,
-    ThreadCapabilitiesBitmap, WirelessCreds,
+    NetCtl, NetCtlError, NetCtlStatus, NetworkCommissioningStatusEnum, NetworkCommissioningStatusMap as _,
+    NetworkScanInfo, NetworkType, ThreadCapabilitiesBitmap, WirelessCreds,
 };
 use rs_matter::dm::clusters::wifi_diag::{WifiDiag, WirelessDiag};
 use rs_matter::dm::networks::NetChangeNotif;
 use rs_matter::error::{Error, ErrorCode};
-use rs_matter::utils::sync::DynBase;
 
 use rs_matter::dm::networks::wireless::{Thread, WirelessNetwork, WirelessNetworks};
 use rs_matter::tlv::{FromTLV, ToTLV};
@@ -27,6 +26,8 @@ pub struct Network {
 }
 
 impl WirelessNetwork for Network {
+    const NET_TYPE: NetworkType = NetworkType::Thread;
+
     fn id(&self) -> &[u8] {
         self.inner.ext_pan_id()
     }
@@ -252,7 +253,6 @@ impl NetCtlStatus for Controller {
         Ok(None)
     }
 }
-impl DynBase for Controller {}
 impl WirelessDiag for Controller {
     fn connected(&self) -> Result<bool, Error> {
         Ok(self.status.lock().unwrap().connected)

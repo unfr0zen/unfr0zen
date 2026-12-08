@@ -6,13 +6,11 @@
 //! fades in over the live page and shrinking it as it fades out. Without a GPU
 //! the backdrop only dims.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use eframe::egui_wgpu::{self, wgpu, CallbackResources, CallbackTrait, ScreenDescriptor};
 use egui::layers::PaintList;
-use egui::{
-    Color32, ColorImage, Context, Id, LayerId, Modal, Order, PaintCallbackInfo, Rect, UserData, ViewportCommand,
-};
+use egui::{Color32, ColorImage, Context, Id, LayerId, Modal, Order, PaintCallbackInfo, Rect};
 
 /// Seconds of the fade in and out.
 const FADE: f32 = 0.12;
@@ -253,10 +251,11 @@ impl CallbackTrait for Paint {
         };
         let new = gpu.generation != self.generation;
         if new {
-            let [width, height] = self.image.size;
-            let reuse = gpu.targets.as_ref().is_some_and(|t| t.size == self.image.size && t.texel == self.texel);
+            let [width, height] = self.image.resolution();
+            let reuse =
+                gpu.targets.as_ref().is_some_and(|t| t.size == self.image.resolution() && t.texel == self.texel);
             if !reuse {
-                gpu.targets = Some(gpu.targets(device, self.image.size, self.texel));
+                gpu.targets = Some(gpu.targets(device, self.image.resolution(), self.texel));
             }
             let targets = gpu.targets.as_ref().expect("just made");
             queue.write_texture(
@@ -274,8 +273,8 @@ impl CallbackTrait for Paint {
         let Some(targets) = &gpu.targets else { return Vec::new() };
         queue.write_buffer(&gpu.uniforms[2], 0, &params([0.0; 2], 0.0, self.opacity, self.uv_min, self.uv_size));
         if new || gpu.sigma != self.sigma {
-            let width = (self.image.size[0] as f32 / self.texel).ceil().max(1.0);
-            let height = (self.image.size[1] as f32 / self.texel).ceil().max(1.0);
+            let width = (self.image.resolution()[0] as f32 / self.texel).ceil().max(1.0);
+            let height = (self.image.resolution()[1] as f32 / self.texel).ceil().max(1.0);
             let whole = ([0.0, 0.0], [1.0, 1.0]);
             queue.write_buffer(&gpu.uniforms[0], 0, &params([1.0 / width, 0.0], self.sigma, 1.0, whole.0, whole.1));
             queue.write_buffer(&gpu.uniforms[1], 0, &params([0.0, 1.0 / height], self.sigma, 1.0, whole.0, whole.1));
@@ -316,7 +315,7 @@ impl CallbackTrait for Paint {
 
 /// Where the frame's modals note their layers for `Backdrop::show`.
 fn layers_id() -> Id {
-    Id::new("backdrop_modal_layers")
+    Id::unique("backdrop_modal_layers")
 }
 
 /// A modal that leaves its backdrop to `Backdrop`.
@@ -328,7 +327,7 @@ pub fn modal(ctx: &Context, name: &str) -> Modal {
         .corner_radius(18)
         .inner_margin(egui::Margin::same(24))
         .shadow(ctx.global_style().visuals.popup_shadow);
-    let modal = Modal::new(Id::new(name)).backdrop_color(Color32::TRANSPARENT).frame(frame);
+    let modal = Modal::new(Id::unique(name)).backdrop_color(Color32::TRANSPARENT).frame(frame);
     let layer = modal.area.layer();
     ctx.data_mut(|data| data.get_temp_mut_or_default::<Vec<LayerId>>(layers_id()).push(layer));
     modal
@@ -339,6 +338,8 @@ pub struct Backdrop {
     /// A GPU is there to do the blur.
     blur: bool,
     snapshot: Option<Arc<ColorImage>>,
+    /// Where the capture's callback leaves it.
+    captured: Arc<Mutex<Option<Arc<ColorImage>>>>,
     generation: u64,
     was_open: bool,
     /// Frames left that the modals stay off screen for the capture.
@@ -366,19 +367,17 @@ impl Backdrop {
         let layers = ctx.data_mut(|data| data.remove_temp::<Vec<LayerId>>(layers_id())).unwrap_or_default();
         let open = !layers.is_empty();
 
-        let captured = ctx.input(|input| {
-            input.events.iter().rev().find_map(|event| match event {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })
-        });
-        if let Some(image) = captured {
+        if let Some(image) = self.captured.lock().unwrap().take() {
             self.snapshot = Some(image);
             self.generation += 1;
         }
 
         if self.blur && open && !self.was_open && self.snapshot.is_none() {
-            ctx.send_viewport_cmd(ViewportCommand::Screenshot(UserData::default()));
+            let (captured, repaint) = (self.captured.clone(), ctx.clone());
+            ctx.request_screenshot(move |image| {
+                *captured.lock().unwrap() = Some(image);
+                repaint.request_repaint();
+            });
             self.capturing = CAPTURE_FRAMES;
         }
         self.was_open = open;
@@ -394,15 +393,15 @@ impl Backdrop {
             return;
         }
 
-        let dim = ctx.animate_bool_with_time(Id::new("backdrop_dim"), open, FADE);
+        let dim = ctx.animate_bool_with_time(Id::unique("backdrop_dim"), open, FADE);
         // Its own fade: the capture lands some frames after the dimming starts.
-        let blur = ctx.animate_bool_with_time(Id::new("backdrop_blur"), open && self.snapshot.is_some(), FADE);
+        let blur = ctx.animate_bool_with_time(Id::unique("backdrop_blur"), open && self.snapshot.is_some(), FADE);
         if dim == 0.0 && blur == 0.0 {
             self.snapshot = None;
             return;
         }
         // Above the panels and below the modals, which are foreground areas.
-        let painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::new("backdrop")));
+        let painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::unique("backdrop")));
         let window = ctx.content_rect();
         if let Some(image) = self.snapshot.as_ref().filter(|_| blur > 0.0) {
             painter.add(egui_wgpu::Callback::new_paint_callback(
@@ -428,7 +427,8 @@ impl Backdrop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Pos2, ViewportId};
+    use crate::TestFrame as _;
+    use egui::{Pos2, ViewportCommand};
 
     struct Frame {
         modal_painted: bool,
@@ -440,31 +440,35 @@ mod tests {
     fn frames(blur: bool, blurred: Rect) -> Vec<Frame> {
         let context = Context::default();
         let mut backdrop = Backdrop { blur, ..Backdrop::default() };
+        let mut asked = None;
         (0..6)
             .map(|frame| {
-                let events = if blur && frame == 3 {
-                    vec![egui::Event::Screenshot {
-                        viewport_id: ViewportId::ROOT,
-                        user_data: UserData::default(),
-                        image: Arc::new(ColorImage::new([1, 1], vec![Color32::BLACK])),
-                    }]
-                } else {
-                    Vec::new()
-                };
-                let output = context.run_ui(
-                    egui::RawInput { time: Some(frame as f64 / 60.0), events, ..Default::default() },
-                    |ui| {
+                if frame == 3 {
+                    if let Some(callback) = asked.take() {
+                        egui::ScreenshotCallback::complete(
+                            callback,
+                            Arc::new(ColorImage::new([1, 1], vec![Color32::BLACK])),
+                        );
+                    }
+                }
+                let output =
+                    context.run_frame(egui::RawInput { time: Some(frame as f64 / 60.0), ..Default::default() }, |ui| {
                         if frame >= 1 {
                             modal(ui.ctx(), "test").show(ui.ctx(), |ui| ui.label("modal"));
                         }
                         backdrop.show(ui.ctx(), blurred);
-                    },
-                );
+                    });
+                let callback = output.viewport_output.values().find_map(|viewport| {
+                    viewport.commands.iter().find_map(|command| match command {
+                        ViewportCommand::Screenshot(callback) => Some(callback.clone()),
+                        _ => None,
+                    })
+                });
+                let capture_asked = callback.is_some();
+                asked = asked.take().or(callback);
                 Frame {
                     modal_painted: output.shapes.iter().any(|shape| matches!(shape.shape, egui::Shape::Text(_))),
-                    capture_asked: output.viewport_output.values().any(|viewport| {
-                        viewport.commands.iter().any(|command| matches!(command, ViewportCommand::Screenshot(_)))
-                    }),
+                    capture_asked,
                     blur: output.shapes.iter().find_map(|shape| match &shape.shape {
                         egui::Shape::Callback(callback) => Some(callback.rect),
                         _ => None,

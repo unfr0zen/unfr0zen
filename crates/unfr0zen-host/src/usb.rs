@@ -203,7 +203,7 @@ mod windows {
     const TRANSMIT_QUEUE: u32 = 64 * 1024;
 
     pub(super) fn grow_receive_queue(port: &serialport::COMPort, name: &str) {
-        if unsafe { SetupComm(port.as_raw_handle() as isize, RECEIVE_QUEUE, TRANSMIT_QUEUE) } == 0 {
+        if unsafe { SetupComm(port.as_raw_handle(), RECEIVE_QUEUE, TRANSMIT_QUEUE) } == 0 {
             log::warn!("{name}: receive queue left at the driver's size: {}", std::io::Error::last_os_error());
         }
     }
@@ -212,7 +212,7 @@ mod windows {
     pub(super) fn report_receive_errors(port: &serialport::COMPort) {
         let mut errors = 0;
         let mut status = COMSTAT { _bitfield: 0, cbInQue: 0, cbOutQue: 0 };
-        if unsafe { ClearCommError(port.as_raw_handle() as isize, &mut errors, &mut status) } != 0 && errors != 0 {
+        if unsafe { ClearCommError(port.as_raw_handle(), &mut errors, &mut status) } != 0 && errors != 0 {
             log::warn!(
                 "Serial driver dropped received data: error flags {errors:#x} (0x1 queue overflow, 0x2 overrun)"
             );

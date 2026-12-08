@@ -33,7 +33,7 @@ use rs_matter::dm::{
 };
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::tlv::{Nullable, NullableBuilder, Octets, OctetsBuilder, TLVArray, TLVBuilderParent};
-use rs_matter::with;
+use rs_matter::{with, Matter};
 
 use super::schedules::{self as msch, day_bit, Pending, Schedules, Transition, SCHEDULES};
 use super::{failed, Nest};
@@ -67,15 +67,16 @@ fn set(nest: &Nest, name: &str, arg: &str) -> Result<(), Error> {
 }
 
 /// The water heater's Thermostat cluster.
-pub struct HotWater {
+pub struct HotWater<'a> {
     dataver: Dataver,
+    matter: &'a Matter<'a>,
     nest: Arc<Nest>,
     schedules: Schedules,
 }
 
-impl HotWater {
-    pub fn new(dataver: Dataver, nest: Arc<Nest>) -> Self {
-        Self { dataver, nest, schedules: Schedules::default() }
+impl<'a> HotWater<'a> {
+    pub fn new(dataver: Dataver, matter: &'a Matter<'a>, nest: Arc<Nest>) -> Self {
+        Self { dataver, matter, nest, schedules: Schedules::default() }
     }
 
     /// Schedules as the unit has it: the hot water schedule, an on and an
@@ -261,7 +262,7 @@ fn pair(marks: &[(u32, bool)]) -> Option<Vec<(u32, u32)>> {
         .collect()
 }
 
-impl thermostat::ClusterHandler for HotWater {
+impl thermostat::ClusterHandler for HotWater<'_> {
     const CLUSTER: Cluster<'static> = thermostat::FULL_CLUSTER
         .with_features(thermostat::Feature::HEATING.bits() | thermostat::Feature::MATTER_SCHEDULE_CONFIGURATION.bits())
         .with_attrs(with!(
@@ -411,9 +412,9 @@ impl thermostat::ClusterHandler for HotWater {
         builder: NullableBuilder<P, OctetsBuilder<P>>,
     ) -> Result<P, Error> {
         if !self.current().is_empty() {
-            builder.non_null()?.set(Octets(SCHEDULE))
+            Ok(builder.non_null()?.set(Octets(SCHEDULE))?)
         } else {
-            builder.null()
+            Ok(builder.null()?)
         }
     }
 
@@ -422,7 +423,7 @@ impl thermostat::ClusterHandler for HotWater {
         ctx: impl ReadContext,
         builder: ArrayAttributeRead<ScheduleStructArrayBuilder<P>, ScheduleStructBuilder<P>>,
     ) -> Result<P, Error> {
-        let writer = msch::writer(&ctx, ctx.attr().fab_idx);
+        let writer = msch::writer(&ctx, self.matter, ctx.attr().fab_idx);
         msch::read(&self.schedules.shown(&writer, || self.current()), builder)
     }
 
@@ -432,7 +433,7 @@ impl thermostat::ClusterHandler for HotWater {
         value: ArrayAttributeWrite<TLVArray<'_, thermostat::ScheduleStruct<'_>>, thermostat::ScheduleStruct<'_>>,
     ) -> Result<(), Error> {
         self.schedules
-            .write(&msch::writer(&ctx, ctx.attr().fab_idx), 1, value)
+            .write(&msch::writer(&ctx, self.matter, ctx.attr().fab_idx), 1, value)
             .inspect_err(|e| crate::logf!("matter: hot water Schedules write refused, {e:?}"))
     }
 
@@ -468,7 +469,7 @@ impl thermostat::ClusterHandler for HotWater {
             ctx.notify_own_attr_changed(SCHEDULES);
         };
         self.schedules.atomic_request(
-            &ctx,
+            msch::writer(&ctx, self.matter, ctx.cmd().fab_idx),
             &request,
             response,
             || self.current(),
@@ -692,7 +693,7 @@ impl mode::ClusterHandler for Mode {
 mod tests {
     use super::*;
     use crate::fields;
-    use crate::matter::tests::{ctx, field, nest};
+    use crate::matter::tests::{ctx, field, nest, test_matter};
     use rs_matter::dm::clusters::decl::thermostat::ClusterHandler as _;
     use rs_matter::dm::clusters::decl::water_heater_management::ClusterHandler as _;
     use rs_matter::dm::clusters::decl::water_heater_mode::ClusterHandler as _;
@@ -740,20 +741,20 @@ mod tests {
 
     #[test]
     fn schedules_shows_each_period_as_heat_then_off() {
-        let h = HotWater::new(Dataver::new(0), unit(fields! {"has_hot_water_control" => true}));
+        let h = HotWater::new(Dataver::new(0), test_matter(), unit(fields! {"has_hot_water_control" => true}));
         assert_eq!(
             h.current()[0].transitions,
             [on(MONDAY, 360), off(MONDAY, 480), on(SUNDAY, 1380), off(MONDAY, 60)],
             "past midnight, the off is the next day's"
         );
-        let none = HotWater::new(Dataver::new(0), nest(fields! {}, fields! {}));
+        let none = HotWater::new(Dataver::new(0), test_matter(), nest(fields! {}, fields! {}));
         assert_eq!(none.current(), []);
     }
 
     #[test]
     fn a_commit_replaces_the_week_of_periods() {
         let n = unit(fields! {"has_hot_water_control" => true});
-        let h = HotWater::new(Dataver::new(0), n.clone());
+        let h = HotWater::new(Dataver::new(0), test_matter(), n.clone());
         // Tuesday 06:00-07:30 twice a week (Tuesday and Sunday's bits), and
         // Monday 23:30 until 00:30 Tuesday.
         let week = vec![on(TUESDAY | SUNDAY, 360), off(TUESDAY | SUNDAY, 450), on(MONDAY, 1410), off(TUESDAY, 30)];
@@ -771,7 +772,7 @@ mod tests {
     #[test]
     fn a_commit_refuses_what_is_no_week_of_periods() {
         let n = unit(fields! {"has_hot_water_control" => true});
-        let h = HotWater::new(Dataver::new(0), n.clone());
+        let h = HotWater::new(Dataver::new(0), test_matter(), n.clone());
         let before = days(&n);
         let seven: Vec<_> = (0..7u16).flat_map(|i| [on(MONDAY, i * 60), off(MONDAY, i * 60 + 30)]).collect();
         for (week, code) in [
@@ -804,7 +805,7 @@ mod tests {
     #[test]
     fn on_transitions_may_leave_out_heat_or_carry_a_setpoint() {
         let n = unit(fields! {"has_hot_water_control" => true});
-        let h = HotWater::new(Dataver::new(0), n.clone());
+        let h = HotWater::new(Dataver::new(0), test_matter(), n.clone());
         let by_default = Transition { mode: None, ..on(TUESDAY, 360) };
         let with_setpoint = Transition { heat: Some(6000), ..on(TUESDAY, 600) };
         h.commit(&schedule(vec![by_default, off(TUESDAY, 420), with_setpoint, off(TUESDAY, 660)])).unwrap();
@@ -814,7 +815,7 @@ mod tests {
     #[test]
     fn a_day_takes_its_six_periods_and_the_night_before() {
         let n = unit(fields! {"has_hot_water_control" => true});
-        let h = HotWater::new(Dataver::new(0), n.clone());
+        let h = HotWater::new(Dataver::new(0), test_matter(), n.clone());
         let mut week = vec![on(MONDAY, 1380), off(TUESDAY, 60)];
         week.extend((0..6u16).flat_map(|i| [on(TUESDAY, 120 + i * 120), off(TUESDAY, 180 + i * 120)]));
         h.commit(&schedule(week)).unwrap();
@@ -825,7 +826,10 @@ mod tests {
     #[test]
     fn system_mode_and_water_heater_mode_follow_the_hot_water_switch() {
         let n = unit(fields! {"has_hot_water_control" => true, "hot_water_mode" => "schedule"});
-        let (h, m) = (HotWater::new(Dataver::new(0), n.clone()), Mode { dataver: Dataver::new(0), nest: n.clone() });
+        let (h, m) = (
+            HotWater::new(Dataver::new(0), test_matter(), n.clone()),
+            Mode { dataver: Dataver::new(0), nest: n.clone() },
+        );
         assert_eq!(
             (h.system_mode(ctx(8)).unwrap(), m.current_mode(ctx(8)).unwrap()),
             (SystemModeEnum::Heat, MODE_TIMED)
@@ -900,7 +904,7 @@ mod tests {
             _: F,
         ) -> Result<rs_matter::dm::EventNumber, Error>
         where
-            F: FnOnce(rs_matter::im::events::EventTLVWrite<'_>) -> Result<(), Error>,
+            F: FnOnce(rs_matter::dm::EventTLVWrite<'_>) -> Result<(), Error>,
         {
             self.0.borrow_mut().push((endpoint, cluster, event));
             Ok(0)

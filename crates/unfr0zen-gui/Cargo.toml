@@ -12,10 +12,10 @@ path = "src/main.rs"
 unfr0zen-host = { path = "../unfr0zen-host" }
 unfr0zen-core = { path = "../unfr0zen-core" }
 crc32fast = "1"
-eframe = "0.35"
-egui = "0.35"
+eframe = "0.38"
+egui = "0.38"
 log = "0.4"
-rfd = "0.17"
+rfd = "0.18"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 single-instance = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -47,13 +47,13 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
 ] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm"] }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
-pollster = "0.4"
+pollster = "1"
 png = "0.18"
 
 [build-dependencies]

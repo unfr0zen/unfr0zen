@@ -16,10 +16,11 @@ use rs_matter::dm::clusters::decl::globals::AtomicRequestTypeEnum;
 use rs_matter::dm::clusters::decl::thermostat::{
     self, ScheduleDayOfWeekBitmap, ScheduleStructArrayBuilder, ScheduleStructBuilder, SystemModeEnum,
 };
-use rs_matter::dm::{ArrayAttributeRead, ArrayAttributeWrite, InvokeContext, OperationContext};
+use rs_matter::dm::{ArrayAttributeRead, ArrayAttributeWrite, OperationContext};
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::im::IMStatusCode;
 use rs_matter::tlv::{Nullable, Octets, TLVArray, TLVBuilderParent};
+use rs_matter::{acl::Accessor, Matter};
 
 use crate::logf;
 
@@ -178,14 +179,13 @@ impl Schedules {
     /// the unit has it.
     pub fn atomic_request<P: TLVBuilderParent>(
         &self,
-        ctx: &impl InvokeContext,
+        writer: Writer,
         request: &thermostat::AtomicRequestRequest<'_>,
         response: thermostat::AtomicResponseBuilder<P>,
         current: impl FnOnce() -> Vec<Pending>,
         apply: impl FnOnce(&[Pending], &[Pending]) -> Result<(), ErrorCode>,
         refused: impl FnOnce(),
     ) -> Result<P, Error> {
-        let writer = writer(ctx, ctx.cmd().fab_idx);
         let attributes = request.attribute_requests()?.iter().collect::<Result<Vec<u32>, _>>()?;
         if attributes.is_empty() || attributes.iter().enumerate().any(|(i, a)| attributes[..i].contains(a)) {
             return Err(ErrorCode::InvalidCommand.into());
@@ -264,8 +264,8 @@ pub fn read<P: TLVBuilderParent>(
 
 /// Who an operation comes from, for an atomic write: its fabric index and
 /// the peer's node and CATs (none without a session).
-pub fn writer(ctx: &impl OperationContext, fabric: u8) -> Writer {
-    (fabric, ctx.accessor().map(|a| a.subjects().to_string()).unwrap_or_default())
+pub fn writer<'a>(ctx: &impl OperationContext, matter: &'a Matter<'a>, fabric: u8) -> Writer {
+    (fabric, Accessor::for_operation(ctx, matter).map(|a| a.subjects().to_string()).unwrap_or_default())
 }
 
 /// thermostat/schedule.rs's day (0 Monday) as a ScheduleDayOfWeekBitmap bit.

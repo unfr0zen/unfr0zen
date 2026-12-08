@@ -7,7 +7,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rs_matter::acl::AuthMode;
+use rs_matter::acl::{Accessor, AuthMode};
 use rs_matter::dm::{
     Access, Attribute, Cluster, Dataver, Handler, MatchContext, NonBlockingHandler, OperationContext, Quality,
     ReadContext, ReadReply, Reply, WriteContext,
@@ -15,6 +15,7 @@ use rs_matter::dm::{
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::tlv::Octets;
 use rs_matter::with;
+use rs_matter::Matter;
 
 use crate::nlclient::theme_install::ThemeWire;
 use crate::thermostat::bridge::Bridge;
@@ -62,14 +63,14 @@ pub const CLUSTER: Cluster<'static> = Cluster {
 
 type Peer = (u64, u64); // compressed fabric ID and operational node ID
 
-fn peer(ctx: &impl OperationContext) -> Result<Peer, Error> {
-    let accessor = ctx.accessor()?;
+fn peer<'a>(ctx: &impl OperationContext, matter: &'a Matter<'a>) -> Result<Peer, Error> {
+    let accessor = Accessor::for_operation(ctx, matter)?;
     if accessor.auth_mode() != Some(AuthMode::Case) {
         return Err(ErrorCode::UnsupportedAccess.into());
     }
     let node = accessor.peer_node_id().ok_or(ErrorCode::UnsupportedAccess)?;
     let fabric = accessor.fab_idx()?;
-    let id = ctx.matter().with_state(|s| s.fabrics.get(fabric).map(|f| f.compressed_fabric_id()));
+    let id = matter.with_state(|s| s.fabrics.get(fabric).map(|f| f.compressed_fabric_id()));
     Ok((id.ok_or(ErrorCode::UnsupportedAccess)?, node))
 }
 
@@ -125,19 +126,20 @@ impl Mailboxes {
     }
 }
 
-pub struct Deploy {
+pub struct Deploy<'a> {
     dataver: Dataver,
+    matter: &'a Matter<'a>,
     bridge: Arc<Bridge>,
     mailboxes: Mutex<Mailboxes>,
 }
 
-impl Deploy {
-    pub fn new(dataver: Dataver, bridge: Arc<Bridge>) -> Self {
-        Self { dataver, bridge, mailboxes: Mutex::new(Mailboxes::default()) }
+impl<'a> Deploy<'a> {
+    pub fn new(dataver: Dataver, matter: &'a Matter<'a>, bridge: Arc<Bridge>) -> Self {
+        Self { dataver, matter, bridge, mailboxes: Mutex::new(Mailboxes::default()) }
     }
 }
 
-impl Handler for Deploy {
+impl Handler for Deploy<'_> {
     fn read(&self, ctx: impl ReadContext, reply: impl ReadReply) -> Result<(), Error> {
         let asked = ctx.attr();
         let Some(out) = reply.with_dataver(self.dataver.get())? else { return Ok(()) };
@@ -154,7 +156,7 @@ impl Handler for Deploy {
         match asked.attr_id {
             PROTOCOL => out.set(1u8),
             RESPONSE => {
-                let peer = peer(&ctx)?;
+                let peer = peer(&ctx, self.matter)?;
                 let mut mailboxes = self.mailboxes.lock().unwrap();
                 out.set(Octets::new(mailboxes.response(peer, Instant::now())))
             }
@@ -168,7 +170,7 @@ impl Handler for Deploy {
             return Err(ErrorCode::AttributeNotFound.into());
         }
         ctx.attr().check_dataver(self.dataver.get())?;
-        let peer = peer(&ctx)?;
+        let peer = peer(&ctx, self.matter)?;
         let request = ctx.data().octets()?;
         self.mailboxes
             .lock()
@@ -185,7 +187,7 @@ impl Handler for Deploy {
     }
 }
 
-impl NonBlockingHandler for Deploy {}
+impl NonBlockingHandler for Deploy<'_> {}
 
 #[cfg(test)]
 mod tests {
