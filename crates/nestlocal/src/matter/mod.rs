@@ -818,6 +818,7 @@ fn run_network<C: NetworkController>(
                     pase,
                     bluetooth: ble::sleep_blocked(),
                     busy: matter.is_icd_busy(),
+                    armed: matter.with_state(|s| s.failsafe.is_armed()),
                     fabrics: &fabrics,
                     committed: &committed,
                 };
