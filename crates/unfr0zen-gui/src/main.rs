@@ -25,6 +25,22 @@ pub(crate) use setup::{
 };
 #[cfg(test)]
 mod snapshot;
+
+/// A frame of a test's context, its texture updates dropped: egui asserts
+/// that a frame's are applied, and the tests have no renderer for them.
+#[cfg(test)]
+pub(crate) trait TestFrame {
+    fn run_frame(&self, input: egui::RawInput, ui: impl FnMut(&mut egui::Ui)) -> egui::FullOutput;
+}
+
+#[cfg(test)]
+impl TestFrame for egui::Context {
+    fn run_frame(&self, input: egui::RawInput, ui: impl FnMut(&mut egui::Ui)) -> egui::FullOutput {
+        let mut output = self.run_ui(input, ui);
+        output.textures_delta.clear();
+        output
+    }
+}
 mod terminal;
 mod when;
 
@@ -127,8 +143,6 @@ fn main() -> eframe::Result<()> {
                 cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
                 install_fonts(&cc.egui_ctx);
                 no_zoom_keys(&cc.egui_ctx);
-                #[cfg(debug_assertions)]
-                no_id_shift_outlines(&cc.egui_ctx);
                 install_style(&cc.egui_ctx);
                 #[cfg(target_os = "macos")]
                 macos_about::install();
@@ -213,7 +227,7 @@ fn install_style(ctx: &egui::Context) {
 /// egui takes the inactive border's width out of a row's padding but draws no
 /// frame on an inactive row, so with the theme's border a row grows under the
 /// pointer and overflows the list.
-pub(crate) fn dropdown(id: &str, width: f32) -> egui::ComboBox {
+pub(crate) fn dropdown(id: &str, width: f32) -> egui::ComboBox<'_> {
     egui::ComboBox::from_id_salt(id).width(width).popup_style(egui::style::StyleModifier::new(|style| {
         style.visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
         style.visuals.selection.bg_fill = ACCENT;
@@ -225,15 +239,6 @@ pub(crate) fn dropdown(id: &str, width: f32) -> egui::ComboBox {
 /// window's one size.
 fn no_zoom_keys(ctx: &egui::Context) {
     ctx.options_mut(|options| options.zoom_with_keyboard = false);
-}
-
-/// Leaves out the red outline and log line debug builds give a widget whose
-/// auto id changed in place: a row coming or going shifts the ids of those
-/// after it, which keeps no state of theirs from working here. Release builds
-/// have neither, nor this option.
-#[cfg(debug_assertions)]
-fn no_id_shift_outlines(ctx: &egui::Context) {
-    ctx.all_styles_mut(|style| style.debug.warn_if_rect_changes_id = false);
 }
 
 /// The window's type: DM Sans, one variable font giving the text's regular
@@ -1158,7 +1163,7 @@ impl App {
             // Undecorated outside macOS: the bar moves the window. Sensed
             // first, so the buttons drawn on it take their clicks.
             if !cfg!(target_os = "macos") {
-                let bar = ui.interact(ui.max_rect(), ui.id().with("drag"), egui::Sense::drag());
+                let bar = ui.interact(ui.max_rect(), ui.scope_id().with("drag"), egui::Sense::drag());
                 if bar.drag_started_by(egui::PointerButton::Primary) {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
@@ -1177,6 +1182,7 @@ impl App {
                 name.sections = (0..NAME.len())
                     .map(|index| egui::text::LayoutSection {
                         leading_space: 0.0,
+                        wrap_indent: 0.0,
                         byte_range: egui::text::ByteIndex(index)..egui::text::ByteIndex(index + 1),
                         format: egui::TextFormat::simple(font.clone(), name_color(index, time)),
                     })
@@ -2267,7 +2273,7 @@ fn page_header(ui: &mut egui::Ui, title: &str, about: &str) {
 
 /// The sidebar row for `page`.
 fn nav_id(page: Page) -> egui::Id {
-    egui::Id::new(("nav", page))
+    egui::Id::unique(("nav", page))
 }
 
 /// The page's icon, a line drawing 12 px across centred on `c`.
@@ -2361,12 +2367,12 @@ fn command_devices(task: &Task) -> &'static [Device] {
 
 /// The id of the delete icon on a backup's row.
 fn delete_id(path: &Path) -> egui::Id {
-    egui::Id::new(("delete_backup", path))
+    egui::Id::unique(("delete_backup", path))
 }
 
 /// The id of the icon on a backup's row that opens its folder.
 fn reveal_id(path: &Path) -> egui::Id {
-    egui::Id::new(("reveal_backup", path))
+    egui::Id::unique(("reveal_backup", path))
 }
 
 /// What takes a backup row's icons, drawn on a 12 px grid, to 10 px across.
@@ -2465,16 +2471,19 @@ pub(crate) fn name_heading(ui: &mut egui::Ui, text: &str) {
     // the letters as a glint passes.
     job.sections = std::iter::once(egui::text::LayoutSection {
         leading_space: 0.0,
+        wrap_indent: 0.0,
         byte_range: egui::text::ByteIndex(0)..egui::text::ByteIndex(start),
         format: egui::TextFormat::simple(font.clone(), ui.visuals().strong_text_color()),
     })
     .chain((0..NAME.len()).map(|index| egui::text::LayoutSection {
         leading_space: 0.0,
+        wrap_indent: 0.0,
         byte_range: egui::text::ByteIndex(start + index)..egui::text::ByteIndex(start + index + 1),
         format: egui::TextFormat::simple(font.clone(), name_color(index, time)),
     }))
     .chain(std::iter::once(egui::text::LayoutSection {
         leading_space: 0.0,
+        wrap_indent: 0.0,
         byte_range: egui::text::ByteIndex(start + NAME.len())..egui::text::ByteIndex(text.len()),
         format: egui::TextFormat::simple(font.clone(), ui.visuals().strong_text_color()),
     }))
@@ -2784,7 +2793,7 @@ mod tests {
         install_fonts(&context);
         let mut output = None;
         for _ in 0..frames {
-            output = Some(context.run_ui(
+            output = Some(context.run_frame(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]))),
                     ..Default::default()
@@ -2802,7 +2811,7 @@ mod tests {
             ..Default::default()
         };
         input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
-        context.run_ui(input, |ui| app.frame_ui(ui))
+        context.run_frame(input, |ui| app.frame_ui(ui))
     }
 
     fn commands(output: &egui::FullOutput) -> &[egui::ViewportCommand] {
@@ -2834,7 +2843,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            context.run_ui(input, |ui| app.frame_ui(ui))
+            context.run_frame(input, |ui| app.frame_ui(ui))
         };
         frame(&mut app, Vec::new());
         let output = frame(&mut app, Vec::new());
@@ -3453,7 +3462,7 @@ mod tests {
         let context = egui::Context::default();
         install_fonts(&context);
         let frame = |app: &mut App, events: Vec<egui::Event>| {
-            context.run_ui(
+            context.run_frame(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WINDOW[0], WINDOW[1]))),
                     events,
@@ -3503,7 +3512,7 @@ mod tests {
         // The app's theme gives inactive widgets this border.
         context.all_styles_mut(|style| style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, LINE));
         let mut frame = |events: Vec<egui::Event>| {
-            context.run_ui(
+            context.run_frame(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WINDOW[0], WINDOW[1]))),
                     events,
@@ -3751,7 +3760,7 @@ mod tests {
         install_fonts(&context);
         let mut app = App::default();
         let frame = |app: &mut App, events: Vec<egui::Event>| {
-            context.run_ui(
+            context.run_frame(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WINDOW[0], WINDOW[1]))),
                     events,
@@ -3816,7 +3825,7 @@ mod tests {
             // The Boot page's hint is the one it shows with no unit on USB.
             let bus = if page == Page::SetUp { on_usb(Device::Diamond3) } else { Watcher::default() };
             let mut app = App { bus, page, step: setup::Step::Review, ..App::default() };
-            let frame = |app: &mut App, time, events| context.run_ui(egui::RawInput {
+            let frame = |app: &mut App, time, events| context.run_frame(egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WINDOW[0], WINDOW[1]))),
                 time: Some(time),
                 events,
@@ -3849,12 +3858,9 @@ mod tests {
                 repeat: false,
                 modifiers: egui::Modifiers::COMMAND,
             };
-            let _ = context.run_ui(
-                egui::RawInput { modifiers: egui::Modifiers::COMMAND, events: vec![event], ..Default::default() },
-                |_| {},
-            );
+            let _ = context.run_frame(egui::RawInput { events: vec![event], ..Default::default() }, |_| {});
             // A new zoom takes effect as the next frame begins.
-            let _ = context.run_ui(egui::RawInput::default(), |_| {});
+            let _ = context.run_frame(egui::RawInput::default(), |_| {});
             context.zoom_factor()
         };
         assert!(press(&egui::Context::default()) > 1.0, "egui zooms unless told not to");
@@ -3863,50 +3869,13 @@ mod tests {
         assert_eq!(press(&context), 1.0);
     }
 
-    #[cfg(debug_assertions)]
-    #[test]
-    fn a_widget_whose_id_shifts_draws_no_debug_outline() {
-        // The same rect under another id, as when a widget before it comes or goes.
-        let outlines = |context: &egui::Context| {
-            (0..3)
-                .map(|frame| {
-                    let output = context.run_ui(
-                        egui::RawInput {
-                            screen_rect: Some(egui::Rect::from_min_size(
-                                egui::Pos2::ZERO,
-                                egui::vec2(WINDOW[0], WINDOW[1]),
-                            )),
-                            ..Default::default()
-                        },
-                        |ui| {
-                            let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(50.0, 20.0));
-                            let _ = ui.interact(rect, egui::Id::new(frame), egui::Sense::click());
-                        },
-                    );
-                    output
-                        .shapes
-                        .iter()
-                        .filter(|shape| {
-                            matches!(&shape.shape,
-                egui::epaint::Shape::Rect(r) if r.stroke.color == egui::Color32::RED)
-                        })
-                        .count()
-                })
-                .sum::<usize>()
-        };
-        assert!(outlines(&egui::Context::default()) > 0, "debug builds outline it unless told not to");
-        let context = egui::Context::default();
-        no_id_shift_outlines(&context);
-        assert_eq!(outlines(&context), 0);
-    }
-
     #[test]
     fn a_glint_leaves_the_title_bar_where_it_is() {
         let context = egui::Context::default();
         install_fonts(&context);
         let mut app = App::default();
         let mut at = |time: f64| {
-            let output = context.run_ui(
+            let output = context.run_frame(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WINDOW[0], WINDOW[1]))),
                     time: Some(time),
@@ -4187,7 +4156,7 @@ mod tests {
         let context = egui::Context::default();
         install_fonts(&context);
         let frame = |app: &mut App, events: Vec<egui::Event>| {
-            context.run_ui(
+            context.run_frame(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WINDOW[0], WINDOW[1]))),
                     events,

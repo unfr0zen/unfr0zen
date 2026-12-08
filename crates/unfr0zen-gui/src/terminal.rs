@@ -283,7 +283,7 @@ impl Terminal {
         });
         ui.add_space(12.0);
         // The terminal takes the keys while it has focus; a click gives it.
-        let id = ui.id().with("terminal");
+        let id = ui.scope_id().with("terminal");
         let focused = ui.memory(|m| m.has_focus(id));
         let stroke = if focused && self.connected() {
             egui::Stroke::new(1.0, crate::ACCENT)
@@ -681,6 +681,7 @@ impl Scrollback {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TestFrame as _;
 
     #[test]
     fn the_line_is_overwritten_after_a_carriage_return_and_erased_on_request() {
@@ -805,7 +806,7 @@ mod tests {
         terminal.scrollback.lock().unwrap().closed = Some("port closed: gone".into());
         let context = egui::Context::default();
         crate::install_fonts(&context);
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_frame(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| terminal.ui(ui, true));
         });
         assert_eq!(terminal.error.as_deref(), Some("port closed: gone"));

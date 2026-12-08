@@ -581,6 +581,7 @@ pub fn legend(ui: &mut egui::Ui, map: &Map, colors: Colors) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TestFrame as _;
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("unfr0zen-nandmap-{}", std::process::id()));
@@ -961,7 +962,7 @@ mod tests {
             erased: color,
             bad: color,
         };
-        let output = egui::Context::default().run_ui(
+        let output = egui::Context::default().run_frame(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width(1.0), 200.0))),
                 ..Default::default()
@@ -1015,7 +1016,7 @@ mod tests {
             };
             let mut output = None;
             for _ in 0..2 {
-                output = Some(context.run_ui(
+                output = Some(context.run_frame(
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width(2.0), 200.0))),
                         ..Default::default()
