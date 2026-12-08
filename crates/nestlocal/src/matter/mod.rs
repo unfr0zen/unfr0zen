@@ -63,20 +63,15 @@ use rs_matter::dm::clusters::decl::relative_humidity_measurement::ClusterHandler
 use rs_matter::dm::clusters::decl::temperature_measurement::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::thermostat::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::thermostat_user_interface_configuration::ClusterHandler as _;
-use rs_matter::dm::clusters::{
-    net_comm::{NetCtl, NetCtlStatus, NetworkType, Networks},
-    thread_diag::ThreadDiag,
-    wifi_diag::WifiDiag,
-};
+use rs_matter::dm::clusters::net_comm::{NetworkType, Networks};
 use rs_matter::dm::devices::{
     DEV_TYPE_FAN, DEV_TYPE_MODE_SELECT, DEV_TYPE_OTA_REQUESTOR, DEV_TYPE_POWER_SOURCE, DEV_TYPE_ROOT_NODE,
     DEV_TYPE_THERMOSTAT,
 };
 use rs_matter::dm::endpoints;
-use rs_matter::dm::networks::NetChangeNotif;
 use rs_matter::dm::AttrChangeNotifier;
 use rs_matter::dm::HandlerContext;
-use rs_matter::dm::{Async, DataModel, Dataver, DeviceType, EmptyHandler, Endpoint, Node};
+use rs_matter::dm::{Async, AsyncHandler, DataModel, Dataver, DeviceType, EmptyHandler, Endpoint, Node};
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::im::{InteractionModel, InteractionModelState};
 use rs_matter::pairing::DiscoveryCapabilities;
@@ -538,11 +533,22 @@ fn prepare_storage(path: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
-fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag + NetChangeNotif>(
+trait NetworkController {
+    type Store: Networks;
+
+    fn root<'a>(
+        &'a self,
+        matter: &'a Matter<'a>,
+        networks: netstore::Shared<'a, Self::Store>,
+        rand: impl rand::Rng,
+    ) -> impl AsyncHandler + 'a;
+}
+
+fn run_network<C: NetworkController>(
     settings: &Settings,
     nest: Arc<Nest>,
     changes: &Changes,
-    networks: N,
+    networks: C::Store,
     controller: C,
 ) -> Result<bool, Error> {
     let attestation = attestation::of(crate::device::current().name);
@@ -617,10 +623,8 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag + N
             nest.clone(),
             shape.equipment,
             shape.switches.clone(),
-            netstore::Shared(&networks),
-            &controller,
+            controller.root(&matter, netstore::Shared(&networks), rand),
             &ota,
-            settings.thread,
         ),
         &kv,
         &state,
@@ -1098,17 +1102,15 @@ impl IdentifyHooks for WakeScreen {
 
 /// The cluster handlers, by cluster; each serves every endpoint it is on.
 #[allow(clippy::too_many_arguments)]
-fn data_model<'a, N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag + NetChangeNotif>(
+fn data_model<'a>(
     matter: &'a Matter<'a>,
     node: Node<'a>,
     mut rand: impl rand::Rng + Copy + 'a,
     nest: Arc<Nest>,
     equipment: Equipment,
     switches: Vec<Switch>,
-    networks: netstore::Shared<'a, N>,
-    controller: &'a C,
+    root: impl AsyncHandler + 'a,
     ota: &'a ota::Ota,
-    thread: bool,
 ) -> impl DataModel + 'a {
     use extras::{BACKPLATE, BATTERY, EXTERNAL_TEMPERATURE, FAN, FAN_SCHEDULE, FAN_TIMER, TEMPERATURE_SOURCE};
     let mut names = vec![
@@ -1142,18 +1144,7 @@ fn data_model<'a, N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag 
     (
         node,
         EmptyHandler
-            .chain(
-                if thread { |e, _| e == 0 } else { |_, _| false },
-                endpoints::ThreadSysHandlerBuilder::new(networks, controller, controller)
-                    .netif_diag(&netifs::Netifs)
-                    .build(matter, rand),
-            )
-            .chain(
-                if thread { |_, _| false } else { |e, _| e == 0 },
-                endpoints::WifiSysHandlerBuilder::new(networks, controller, controller)
-                    .netif_diag(&netifs::Netifs)
-                    .build(matter, rand),
-            )
+            .chain(|e, _| e == 0, root)
             .chain(
                 |e, c| e == ota::ENDPOINT && c == OtaRequestorHandler::CLUSTER.id,
                 Async(
