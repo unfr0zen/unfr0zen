@@ -12,7 +12,7 @@
 //! location.timezone_long (weather::Outdoor::set_zone).
 
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::net::UdpSocket;
 
@@ -59,13 +59,16 @@ async fn sntp_within(server: &str, answer: Duration) -> std::io::Result<SystemTi
     socket.connect(addr).await?;
     let mut request = [0u8; 48];
     request[0] = 0x23; // version 4, client
-    let sent = SystemTime::now();
+
+    // The round trip on the monotonic clock: the wall clock may be slewed
+    // or stepped while the answer is on its way.
+    let sent = Instant::now();
     socket.send(&request).await?;
     let mut response = [0u8; 48];
     let n = tokio::time::timeout(answer, socket.recv(&mut response))
         .await
         .map_err(|_| std::io::Error::other(format!("{server}: no answer")))??;
-    let rtt = SystemTime::now().duration_since(sent).unwrap_or_default();
+    let rtt = sent.elapsed();
     if n < 48 || response[0] & 7 != 4 || response[1] == 0 {
         return Err(std::io::Error::other(format!("{server}: not a server answer")));
     }
