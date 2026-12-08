@@ -315,11 +315,6 @@ fn run(
                 }
                 continue;
             }
-            if attempt.expired(Instant::now()) {
-                leave(&mut ezsp)?;
-                up = false;
-                continue;
-            }
             attempt.deadline = None;
             crate::nlclient::settings_ui::status("zigbee", "Paired successfully");
             server.interview_until = Some(Instant::now() + INTERVIEW);
@@ -615,21 +610,22 @@ fn key_exchange(status: u8) -> KeyExchange {
 /// device does once joined (Base Device Behavior, and Silabs' network
 /// steering): the stack reads the trust centre's stack revision from its
 /// node descriptor, and only from an R21 or later one asks for a key and
-/// verifies it. With a trust centre older than R21 the unit keeps the
-/// global key; when the exchange fails it leaves. Callbacks for others,
-/// such as the coordinator's first questions, are put back for the server
-/// when the unit stays. False when the unit left.
+/// verifies it. With a trust centre older than R21, or one that refuses or
+/// never finishes the exchange, the unit stays on the network with the
+/// global key: leaving would have it join again and fail alike, each time
+/// the join is retried. Callbacks for others, such as the coordinator's
+/// first questions, are put back for the server. False when the network
+/// went down during the exchange.
 fn update_trust_center_link_key(ezsp: &mut Ezsp) -> Result<bool, String> {
     /// bdbcTCLinkKeyExchangeAttemptsMax: for each of the node descriptor,
     /// key request and key verification.
     const ATTEMPTS: u8 = 3;
     /// How long the whole exchange may take: longer than the stack's
-    /// attempts at each step, which end in a final status. Leaving before
-    /// that has the stack refuse the next join's exchange as one running.
+    /// attempts at each step, which end in a final status.
     const EXCHANGE: Duration = Duration::from_secs(30);
     if let Err(e) = ezsp.expect(id::UPDATE_TC_LINK_KEY, &[ATTEMPTS]) {
-        logf!("zigbee: asking the trust centre for a link key: {e}; leaving the network");
-        return leave(ezsp);
+        logf!("zigbee: asking the trust centre for a link key: {e}; keeping the global link key");
+        return Ok(true);
     }
     let deadline = Instant::now() + EXCHANGE;
     let mut others = Vec::new();
@@ -659,25 +655,19 @@ fn update_trust_center_link_key(ezsp: &mut Ezsp) -> Result<bool, String> {
         }
     };
     match outcome {
-        Some((KeyExchange::Verified, _)) => {
-            logf!("zigbee: the trust centre gave the unit a link key of its own");
-            ezsp.hold(others);
-            Ok(true)
-        }
+        Some((KeyExchange::Verified, _)) => logf!("zigbee: the trust centre gave the unit a link key of its own"),
         Some((KeyExchange::PreR21, _)) => {
-            logf!("zigbee: the trust centre predates Zigbee 3.0: keeping the global link key");
-            ezsp.hold(others);
-            Ok(true)
+            logf!("zigbee: the trust centre predates Zigbee 3.0: keeping the global link key")
         }
         Some((_, status)) => {
-            logf!("zigbee: the trust centre link key exchange failed (status {status:#04x}); leaving the network");
-            leave(ezsp)
+            logf!(
+                "zigbee: the trust centre link key exchange failed (status {status:#04x}); keeping the global link key"
+            )
         }
-        None => {
-            logf!("zigbee: the trust centre did not finish the link key exchange; leaving the network");
-            leave(ezsp)
-        }
+        None => logf!("zigbee: the trust centre did not finish the link key exchange; keeping the global link key"),
     }
+    ezsp.hold(others);
+    Ok(true)
 }
 
 /// Leaves the network the radio is on, or forgets one it kept but cannot
