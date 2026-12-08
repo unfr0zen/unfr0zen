@@ -16,7 +16,7 @@ use rs_matter::transport::network::{
     BtAddr,
 };
 use rs_matter::{BasicCommData, Matter};
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 const APP: &str = "/org/unfr0zen/matter";
 const SERVICE_PATH: &str = "/org/unfr0zen/matter/service";
@@ -49,7 +49,7 @@ fn peer(path: &ObjectPath<'_>) -> zbus::fdo::Result<BtAddr> {
 /// The peer and the ATT MTU, where BlueZ gives them: the Thermostat E's BlueZ
 /// 5.47 gives a write's device without its MTU, and a subscription's MTU (as
 /// "MTU") without its device.
-fn options(values: &HashMap<&str, Value<'_>>) -> zbus::fdo::Result<(Option<BtAddr>, Option<u16>)> {
+fn options(values: &HashMap<&str, Variant<'_>>) -> zbus::fdo::Result<(Option<BtAddr>, Option<u16>)> {
     let bad = || zbus::fdo::Error::InvalidArgs("invalid device or MTU".into());
     let peer = values
         .get("device")
@@ -91,7 +91,7 @@ impl C1 {
     fn flags(&self) -> Vec<&str> {
         vec!["write"]
     }
-    async fn write_value(&self, value: Vec<u8>, args: HashMap<&str, Value<'_>>) -> zbus::fdo::Result<()> {
+    async fn write_value(&self, value: Vec<u8>, args: HashMap<&str, Variant<'_>>) -> zbus::fdo::Result<()> {
         let (peer, mtu) = options(&args)?;
         let peer = peer.ok_or_else(|| zbus::fdo::Error::InvalidArgs("the write names no device".into()))?;
         self.0
@@ -124,10 +124,7 @@ impl C2 {
         self.acquired.load(Ordering::SeqCst)
     }
     fn confirm(&self) {}
-    async fn acquire_notify(
-        &self,
-        args: HashMap<&str, Value<'_>>,
-    ) -> zbus::fdo::Result<(zbus::zvariant::OwnedFd, u16)> {
+    async fn acquire_notify(&self, args: HashMap<&str, Variant<'_>>) -> zbus::fdo::Result<(zbus::OwnedFd, u16)> {
         let (peer, mtu) = options(&args)?;
         if self.acquired.swap(true, Ordering::SeqCst) {
             return Err(zbus::fdo::Error::Failed("Matter BLE already has a subscriber".into()));
@@ -183,8 +180,8 @@ impl Advertisement {
         vec![SERVICE_UUID]
     }
     #[zbus(property)]
-    fn service_data(&self) -> HashMap<String, OwnedValue> {
-        HashMap::from([(SERVICE_UUID.into(), Value::from(self.data.clone()).try_into().unwrap())])
+    fn service_data(&self) -> HashMap<String, OwnedVariant> {
+        HashMap::from([(SERVICE_UUID.into(), Variant::from(self.data.clone()).try_into().unwrap())])
     }
     fn release(&self) {}
 }
@@ -240,7 +237,7 @@ pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial:
     manager
         .call::<_, _, ()>(
             "RegisterApplication",
-            &(ObjectPath::try_from(APP).unwrap(), HashMap::<String, OwnedValue>::new()),
+            &(ObjectPath::try_from(APP).unwrap(), HashMap::<String, OwnedVariant>::new()),
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -276,7 +273,7 @@ pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial:
             let path = ObjectPath::try_from(AD_PATH).unwrap();
             if advertise {
                 advertising_manager
-                    .call::<_, _, ()>("RegisterAdvertisement", &(path, HashMap::<String, OwnedValue>::new()))
+                    .call::<_, _, ()>("RegisterAdvertisement", &(path, HashMap::<String, OwnedVariant>::new()))
                     .await
                     .map_err(|e| e.to_string())?;
             } else {
@@ -342,13 +339,13 @@ mod tests {
     fn peer_options_accept_an_address_and_reject_invalid_mtu() {
         let path = ObjectPath::try_from("/org/bluez/hci0/dev_12_34_56_78_9A_BC").unwrap();
         let address = BtAddr([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]);
-        let mut args = HashMap::from([("device", Value::from(path)), ("link", Value::from("LE"))]);
+        let mut args = HashMap::from([("device", Variant::from(path)), ("link", Variant::from("LE"))]);
         assert_eq!(options(&args).unwrap(), (Some(address), None), "BlueZ 5.47's write");
-        args.insert("mtu", Value::from(247u16));
+        args.insert("mtu", Variant::from(247u16));
         assert_eq!(options(&args).unwrap(), (Some(address), Some(247)));
-        args.insert("mtu", Value::from(22u16));
+        args.insert("mtu", Variant::from(22u16));
         assert!(options(&args).is_err());
-        let subscription = HashMap::from([("MTU", Value::from(517u16))]);
+        let subscription = HashMap::from([("MTU", Variant::from(517u16))]);
         assert_eq!(options(&subscription).unwrap(), (None, Some(517)), "BlueZ 5.47's subscription");
         assert!(peer(&ObjectPath::try_from("/org/bluez/hci0/dev_12_34").unwrap()).is_err());
     }

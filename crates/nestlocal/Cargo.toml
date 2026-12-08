@@ -63,7 +63,7 @@ futures-lite = "2"
 if-addrs = "0.15"
 rand = { version = "0.10", features = ["std", "std_rng", "thread_rng"] }
 socket2 = "0.6"
-zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service", "object-manager"] }
 
 [dev-dependencies]
 tempfile = "3"
