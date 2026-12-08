@@ -531,6 +531,13 @@ fn block_on_transport<F: std::future::Future>(future: F, bluez: bool) -> Result<
     }
 }
 
+fn prepare_storage(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
 fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag + NetChangeNotif>(
     settings: &Settings,
     nest: Arc<Nest>,
@@ -561,13 +568,7 @@ fn run_network<N: Networks, C: NetCtl + NetCtlStatus + ThreadDiag + WifiDiag + N
         discriminator: settings.discriminator,
     };
     let matter = Matter::new(info, comm.clone().into(), attestation, MATTER_PORT);
-    std::fs::create_dir_all(&settings.storage).map_err(|_| ErrorCode::StdIoError)?;
-    #[cfg(unix)]
-    if settings.thread {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&settings.storage, std::fs::Permissions::from_mode(0o700))
-            .map_err(|_| ErrorCode::StdIoError)?;
-    }
+    prepare_storage(&settings.storage).map_err(|_| ErrorCode::StdIoError)?;
     let kv = matter.kv(DirKvBlobStore::new(settings.storage.clone()));
     matter.startup(&kv)?;
     if let Some(label) = nest.bridge.matter_label_due() {
@@ -1599,6 +1600,19 @@ mod tests {
             },
             cmd: CmdDetails::new(endpoint, 0, 0, 1, false, None),
         }
+    }
+
+    #[test]
+    fn matter_storage_is_private_on_creation_and_upgrade() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("matter");
+        prepare_storage(&storage).unwrap();
+        let mode = || std::fs::metadata(&storage).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o700);
+        std::fs::set_permissions(&storage, std::fs::Permissions::from_mode(0o755)).unwrap();
+        prepare_storage(&storage).unwrap();
+        assert_eq!(mode(), 0o700);
     }
 
     struct NoStats;
