@@ -36,7 +36,7 @@ use rs_matter::error::{Error, ErrorCode};
 #[cfg(test)]
 use rs_matter::im::IMStatusCode;
 use rs_matter::tlv::{Nullable, NullableBuilder, Octets, OctetsBuilder, TLVArray, TLVBuilderParent};
-use rs_matter::with;
+use rs_matter::{with, Matter};
 
 use super::schedules::{self as msch, day_bit, Pending, Schedules, Transition, Writer, SCHEDULES};
 use super::{centi, failed, Nest, View};
@@ -241,16 +241,17 @@ impl Catalog {
     }
 }
 
-pub struct Thermostat {
+pub struct Thermostat<'a> {
     dataver: Dataver,
+    matter: &'a Matter<'a>,
     nest: Arc<Nest>,
     equipment: Equipment,
     schedules: Schedules,
 }
 
-impl Thermostat {
-    pub fn new(dataver: Dataver, nest: Arc<Nest>, equipment: Equipment) -> Self {
-        Self { dataver, nest, equipment, schedules: Schedules::default() }
+impl<'a> Thermostat<'a> {
+    pub fn new(dataver: Dataver, matter: &'a Matter<'a>, nest: Arc<Nest>, equipment: Equipment) -> Self {
+        Self { dataver, matter, nest, equipment, schedules: Schedules::default() }
     }
 
     fn snapshot(&self) -> Result<crate::cloud::store::Object, ErrorCode> {
@@ -678,7 +679,7 @@ impl Thermostat {
     }
 }
 
-impl ClusterHandler for Thermostat {
+impl ClusterHandler for Thermostat<'_> {
     /// Every feature; the node has the unit's (`Equipment::cluster`).
     const CLUSTER: Cluster<'static> = thermostat::FULL_CLUSTER
         .with_features(
@@ -930,9 +931,9 @@ impl ClusterHandler for Thermostat {
         builder: NullableBuilder<P, OctetsBuilder<P>>,
     ) -> Result<P, Error> {
         if self.nest.view().state_str("preset") == "eco" {
-            builder.non_null()?.set(Octets(ECO))
+            Ok(builder.non_null()?.set(Octets(ECO))?)
         } else {
-            builder.null()
+            Ok(builder.null()?)
         }
     }
 
@@ -1089,18 +1090,18 @@ impl ClusterHandler for Thermostat {
         builder: NullableBuilder<P, OctetsBuilder<P>>,
     ) -> Result<P, Error> {
         if !self.nest.bridge.schedule_status().enabled {
-            return builder.null();
+            return Ok(builder.null()?);
         }
         if let Ok(o) = self.snapshot() {
             if let Some((mode, points)) = Self::bucket_schedule(&o.value) {
                 let catalog = o.local_schedules.unwrap_or_default();
                 let handle = catalog.handle(mode).as_bytes();
                 if !catalog.named.is_empty() || !points.is_empty() {
-                    return builder.non_null()?.set(Octets(handle));
+                    return Ok(builder.non_null()?.set(Octets(handle))?);
                 }
             }
         }
-        builder.null()
+        Ok(builder.null()?)
     }
 
     fn schedules<P: TLVBuilderParent>(
@@ -1108,7 +1109,7 @@ impl ClusterHandler for Thermostat {
         ctx: impl ReadContext,
         builder: ArrayAttributeRead<ScheduleStructArrayBuilder<P>, ScheduleStructBuilder<P>>,
     ) -> Result<P, Error> {
-        msch::read(&self.shown(&msch::writer(&ctx, ctx.attr().fab_idx)), builder)
+        msch::read(&self.shown(&msch::writer(&ctx, self.matter, ctx.attr().fab_idx)), builder)
     }
 
     fn set_schedules(
@@ -1117,7 +1118,7 @@ impl ClusterHandler for Thermostat {
         value: ArrayAttributeWrite<TLVArray<'_, thermostat::ScheduleStruct<'_>>, thermostat::ScheduleStruct<'_>>,
     ) -> Result<(), Error> {
         self.schedules
-            .write(&msch::writer(&ctx, ctx.attr().fab_idx), CAPACITY, value)
+            .write(&msch::writer(&ctx, self.matter, ctx.attr().fab_idx), CAPACITY, value)
             .inspect_err(|e| crate::logf!("matter: Schedules write refused, {e:?}"))
     }
 
@@ -1183,7 +1184,7 @@ impl ClusterHandler for Thermostat {
             ctx.notify_own_attr_changed(SCHEDULES);
         };
         self.schedules.atomic_request(
-            &ctx,
+            msch::writer(&ctx, self.matter, ctx.cmd().fab_idx),
             &request,
             response,
             || self.current(),
@@ -1214,17 +1215,17 @@ mod tests {
     use super::*;
     use crate::fields;
     use crate::matter::schedules::pending;
-    use crate::matter::tests::{ctx, ctx_on, field, nest};
+    use crate::matter::tests::{ctx, ctx_on, field, nest, test_matter};
     use rs_matter::dm::clusters::decl::thermostat::ScheduleDayOfWeekBitmap;
     use rs_matter::tlv::{FromTLV, TLVArray, TLVElement, TLVTag, TLVWriteParent};
     use rs_matter::utils::storage::WriteBuf;
     use serde_json::json;
 
     /// A unit with the equipment its fields give.
-    fn thermostat(dev: crate::cloud::json::Fields, sh: crate::cloud::json::Fields) -> Thermostat {
+    fn thermostat(dev: crate::cloud::json::Fields, sh: crate::cloud::json::Fields) -> Thermostat<'static> {
         let nest = nest(dev, sh);
         let equipment = Equipment::of(&nest);
-        Thermostat::new(Dataver::new(0), nest, equipment)
+        Thermostat::new(Dataver::new(0), test_matter(), nest, equipment)
     }
 
     fn code(result: Result<(), Error>) -> ErrorCode {
@@ -1570,7 +1571,7 @@ mod tests {
     #[test]
     fn writes_before_the_unit_reported_are_refused() {
         let bridge = crate::thermostat::bridge::tests::test_bridge();
-        let t = Thermostat::new(Dataver::new(0), std::sync::Arc::new(Nest { bridge }), Equipment::Both);
+        let t = Thermostat::new(Dataver::new(0), test_matter(), std::sync::Arc::new(Nest { bridge }), Equipment::Both);
         assert_eq!(code(t.set_system_mode(ctx(1), SystemModeEnum::Heat)), ErrorCode::ConstraintError);
         assert_eq!(code(t.set_occupied_heating_setpoint(ctx(1), 2000)), ErrorCode::ConstraintError);
     }
@@ -2272,7 +2273,7 @@ mod tests {
         assert_eq!(t.activate(b"s2"), Err(ErrorCode::InvalidInState));
         t.activate(b"s1").unwrap();
         assert_eq!(schedule::day(&t.nest.schedule().unwrap(), 0), [(390, 22.5)]);
-        let reloaded = Thermostat::new(Dataver::new(0), t.nest.clone(), t.equipment);
+        let reloaded = Thermostat::new(Dataver::new(0), test_matter(), t.nest.clone(), t.equipment);
         assert_eq!(reloaded.current(), t.current());
         reloaded.activate(b"nest").unwrap();
         assert_eq!(t.nest.schedule().unwrap(), original);

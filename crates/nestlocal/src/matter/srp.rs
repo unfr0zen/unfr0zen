@@ -224,7 +224,7 @@ mod tests {
             )),
             discriminator: 3840,
         };
-        let matter = Matter::new(&info, comm, &TEST_DEV_ATT, 5540);
+        let matter = Matter::new(&info, comm.into(), &TEST_DEV_ATT, 5540);
         assert!(services(&matter).unwrap().is_empty());
         matter.open_basic_comm_window(900, default_crypto(rand::rng(), DAC_PRIVKEY), &Notify).unwrap();
         let announced = services(&matter).unwrap();

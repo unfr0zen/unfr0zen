@@ -340,7 +340,7 @@ impl power_source::ClusterHandler for Battery {
     }
 
     fn description<P: TLVBuilderParent>(&self, _ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set("Battery")
+        Ok(builder.set("Battery")?)
     }
 
     /// It powers the thermostat.
@@ -350,10 +350,10 @@ impl power_source::ClusterHandler for Battery {
         builder: ArrayAttributeRead<ToTLVArrayBuilder<P, u16>, ToTLVBuilder<P, u16>>,
     ) -> Result<P, Error> {
         match builder {
-            ArrayAttributeRead::ReadAll(array) => array.push(&THERMOSTAT)?.end(),
-            ArrayAttributeRead::ReadOne(0, item) => item.set(&THERMOSTAT),
+            ArrayAttributeRead::ReadAll(array) => Ok(array.push(&THERMOSTAT)?.end()?),
+            ArrayAttributeRead::ReadOne(0, item) => Ok(item.set(&THERMOSTAT)?),
             ArrayAttributeRead::ReadOne(..) => Err(ErrorCode::ConstraintError.into()),
-            ArrayAttributeRead::ReadNone(array) => array.end(),
+            ArrayAttributeRead::ReadNone(array) => Ok(array.end()?),
         }
     }
 
@@ -470,7 +470,7 @@ impl mode_select::ClusterHandler for FanTimer {
     dataver!();
 
     fn description<P: TLVBuilderParent>(&self, _ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set("Fan timer duration")
+        Ok(builder.set("Fan timer duration")?)
     }
 
     fn standard_namespace(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
@@ -556,7 +556,7 @@ impl mode_select::ClusterHandler for HoldDuration {
     dataver!();
 
     fn description<P: TLVBuilderParent>(&self, _ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set("Hold duration")
+        Ok(builder.set("Hold duration")?)
     }
 
     fn standard_namespace(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
@@ -633,7 +633,7 @@ impl mode_select::ClusterHandler for HotWaterBoost {
     dataver!();
 
     fn description<P: TLVBuilderParent>(&self, _ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set("Hot water boost")
+        Ok(builder.set("Hot water boost")?)
     }
 
     fn standard_namespace(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
@@ -722,7 +722,7 @@ impl mode_select::ClusterHandler for ExternalTemperature {
     dataver!();
 
     fn description<P: TLVBuilderParent>(&self, _ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set("External temperature")
+        Ok(builder.set("External temperature")?)
     }
 
     fn standard_namespace(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
@@ -794,7 +794,11 @@ impl mode_select::ClusterHandler for TemperatureSource {
     dataver!();
 
     fn description<P: TLVBuilderParent>(&self, ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set(if ctx.attr().endpoint_id == PAIRED_SENSOR { "Temperature sensor" } else { "Temperature source" })
+        Ok(builder.set(if ctx.attr().endpoint_id == PAIRED_SENSOR {
+            "Temperature sensor"
+        } else {
+            "Temperature source"
+        })?)
     }
 
     fn standard_namespace(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
@@ -987,7 +991,7 @@ impl mode_select::ClusterHandler for FanSchedule {
     dataver!();
 
     fn description<P: TLVBuilderParent>(&self, ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set(self.setting(ctx.attr().endpoint_id)?.name)
+        Ok(builder.set(self.setting(ctx.attr().endpoint_id)?.name)?)
     }
 
     fn standard_namespace(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
@@ -1114,7 +1118,7 @@ impl mode_select::ClusterHandler for Screen {
     dataver!();
 
     fn description<P: TLVBuilderParent>(&self, ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set(self.setting(ctx.attr().endpoint_id)?.name)
+        Ok(builder.set(self.setting(ctx.attr().endpoint_id)?.name)?)
     }
 
     fn standard_namespace(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
@@ -1267,7 +1271,7 @@ impl mode_select::ClusterHandler for HeatPumpSettings {
     dataver!();
 
     fn description<P: TLVBuilderParent>(&self, ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set(self.setting(ctx.attr().endpoint_id)?.name)
+        Ok(builder.set(self.setting(ctx.attr().endpoint_id)?.name)?)
     }
 
     fn standard_namespace(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
@@ -1360,7 +1364,7 @@ impl mode_select::ClusterHandler for LockRange {
     dataver!();
 
     fn description<P: TLVBuilderParent>(&self, ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set(Self::command(ctx.attr().endpoint_id)?.2)
+        Ok(builder.set(Self::command(ctx.attr().endpoint_id)?.2)?)
     }
 
     fn standard_namespace(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
@@ -1559,7 +1563,7 @@ mod tests {
         let target = settings.setting(DHW_TARGET).unwrap();
         assert_eq!((target.first_mode, target.choices.len()), (28, 45));
         assert_eq!(settings.mode(DHW_TARGET).unwrap(), 50);
-        let heater = HotWater::new(Dataver::new(0), unit.clone());
+        let heater = HotWater::new(Dataver::new(0), super::super::tests::test_matter(), unit.clone());
         assert_eq!(heater.abs_min_heat_setpoint_limit(ctx(8)).unwrap(), 2800);
         assert_eq!(heater.abs_max_heat_setpoint_limit(ctx(8)).unwrap(), 7200);
         assert_eq!(heater.min_heat_setpoint_limit(ctx(8)).unwrap(), 2800);

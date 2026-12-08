@@ -234,7 +234,7 @@ mod tests {
     fn confirmed_pairing_forgets_controllers_before_the_new_window_and_after_restart() {
         let store = Store::new();
         let info = BasicInfoConfig::new();
-        let matter = Matter::new(&info, credentials(), &TEST_DEV_ATT, 5540);
+        let matter = Matter::new(&info, credentials().into(), &TEST_DEV_ATT, 5540);
         let kv = matter.kv(DirKvBlobStore::new(store.0.clone()));
         std::fs::write(store.0.join("k_0102"), b"saved network settings").unwrap();
         let first = add(&matter, &kv, true);
@@ -256,7 +256,7 @@ mod tests {
         assert!(!committed(&kv, second).unwrap());
         assert!(!store.0.join("pairing-replacement.json").exists());
         assert_eq!(std::fs::read(store.0.join("k_0102")).unwrap(), b"saved network settings");
-        let restarted = Matter::new(&info, credentials(), &TEST_DEV_ATT, 5540);
+        let restarted = Matter::new(&info, credentials().into(), &TEST_DEV_ATT, 5540);
         let restarted_kv = restarted.kv(DirKvBlobStore::new(store.0.clone()));
         restarted.startup(&restarted_kv).unwrap();
         assert!(!restarted.has_fabrics());
@@ -272,7 +272,7 @@ mod tests {
     fn provisional_credentials_are_not_reported_as_paired() {
         let store = Store::new();
         let info = BasicInfoConfig::new();
-        let matter = Matter::new(&info, credentials(), &TEST_DEV_ATT, 5540);
+        let matter = Matter::new(&info, credentials().into(), &TEST_DEV_ATT, 5540);
         let kv = matter.kv(DirKvBlobStore::new(store.0.clone()));
         assert!(!has_committed_fabrics(&matter, &kv).unwrap());
         add(&matter, &kv, false);
@@ -286,7 +286,7 @@ mod tests {
     fn provisional_or_failed_commissioning_keeps_previous_host() {
         let store = Store::new();
         let info = BasicInfoConfig::new();
-        let matter = Matter::new(&info, credentials(), &TEST_DEV_ATT, 5540);
+        let matter = Matter::new(&info, credentials().into(), &TEST_DEV_ATT, 5540);
         let kv = matter.kv(DirKvBlobStore::new(store.0.clone()));
         let old = add(&matter, &kv, true);
         let mut replacement = Replacement::load(&store.0).unwrap();
@@ -307,7 +307,7 @@ mod tests {
     fn successful_commissioning_removes_all_old_credentials_even_after_restart() {
         let store = Store::new();
         let info = BasicInfoConfig::new();
-        let matter = Matter::new(&info, credentials(), &TEST_DEV_ATT, 5540);
+        let matter = Matter::new(&info, credentials().into(), &TEST_DEV_ATT, 5540);
         let kv = matter.kv(DirKvBlobStore::new(store.0.clone()));
         let first = add(&matter, &kv, true);
         let second = add(&matter, &kv, true);
@@ -329,7 +329,7 @@ mod tests {
         assert!(replacement.finish(&matter, &kv).unwrap().is_empty());
         // A fresh process loading the real on-disk Matter store retains only
         // the new credentials, so the old host cannot return after reboot.
-        let restarted = Matter::new(&info, credentials(), &TEST_DEV_ATT, 5540);
+        let restarted = Matter::new(&info, credentials().into(), &TEST_DEV_ATT, 5540);
         let restarted_kv = restarted.kv(DirKvBlobStore::new(store.0.clone()));
         restarted.startup(&restarted_kv).unwrap();
         assert_eq!(restarted.with_state(|s| s.fabrics.iter().map(|f| f.fab_idx()).collect::<Vec<_>>()), vec![new]);
@@ -343,7 +343,7 @@ mod tests {
     fn enabling_pairing_again_keeps_the_first_baseline() {
         let store = Store::new();
         let info = BasicInfoConfig::new();
-        let matter = Matter::new(&info, credentials(), &TEST_DEV_ATT, 5540);
+        let matter = Matter::new(&info, credentials().into(), &TEST_DEV_ATT, 5540);
         let kv = matter.kv(DirKvBlobStore::new(store.0.clone()));
         let old = add(&matter, &kv, true);
         let mut replacement = Replacement::load(&store.0).unwrap();
@@ -371,7 +371,7 @@ mod tests {
     fn first_pairing_through_the_settings_screen_removes_nothing() {
         let store = Store::new();
         let info = BasicInfoConfig::new();
-        let matter = Matter::new(&info, credentials(), &TEST_DEV_ATT, 5540);
+        let matter = Matter::new(&info, credentials().into(), &TEST_DEV_ATT, 5540);
         let kv = matter.kv(DirKvBlobStore::new(store.0.clone()));
         let mut replacement = Replacement::load(&store.0).unwrap();
         replacement.begin(&matter, &kv).unwrap();
@@ -389,7 +389,7 @@ mod tests {
     fn a_previous_host_that_left_during_pairing_does_not_stop_the_replacement() {
         let store = Store::new();
         let info = BasicInfoConfig::new();
-        let matter = Matter::new(&info, credentials(), &TEST_DEV_ATT, 5540);
+        let matter = Matter::new(&info, credentials().into(), &TEST_DEV_ATT, 5540);
         let kv = matter.kv(DirKvBlobStore::new(store.0.clone()));
         let first = add(&matter, &kv, true);
         let second = add(&matter, &kv, true);
@@ -415,7 +415,7 @@ mod tests {
     fn a_corrupt_replacement_intent_is_set_aside_and_keeps_every_host() {
         let store = Store::new();
         let info = BasicInfoConfig::new();
-        let matter = Matter::new(&info, credentials(), &TEST_DEV_ATT, 5540);
+        let matter = Matter::new(&info, credentials().into(), &TEST_DEV_ATT, 5540);
         let kv = matter.kv(DirKvBlobStore::new(store.0.clone()));
         let old = add(&matter, &kv, true);
         std::fs::write(store.0.join("pairing-replacement.json"), b"[1, 2").unwrap();

@@ -8,7 +8,6 @@ use std::time::Duration;
 use rs_matter::dm::clusters::gen_diag::{InterfaceTypeEnum, NetifDiag, NetifInfo};
 use rs_matter::dm::networks::NetChangeNotif;
 use rs_matter::error::Error;
-use rs_matter::utils::sync::DynBase;
 
 pub struct Netifs;
 
@@ -69,8 +68,6 @@ fn netifs() -> Vec<Netif> {
         })
         .collect()
 }
-
-impl DynBase for Netifs {}
 
 impl NetifDiag for Netifs {
     fn netifs(&self, f: &mut dyn FnMut(&NetifInfo) -> Result<(), Error>) -> Result<(), Error> {

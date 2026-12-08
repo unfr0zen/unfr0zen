@@ -21,9 +21,10 @@ use embassy_futures::select::{select, Either};
 use rs_matter::bdx::BdxDownloadInitiator;
 use rs_matter::crypto::Crypto;
 use rs_matter::dm::clusters::ota_prov::{DownloadProtocolEnum, OtaApplyOutcome, StatusEnum};
-use rs_matter::dm::clusters::ota_req::{parse_bdx_url, OtaState, Provider, Providers};
-use rs_matter::dm::AttrChangeNotifier;
+use rs_matter::dm::clusters::ota_req::{parse_bdx_url, OtaState, Provider, Providers, OTA_MAX_BLOCK_SIZE};
+use rs_matter::dm::{AttrChangeNotifier, EventEmitter};
 use rs_matter::error::{Error, ErrorCode};
+use rs_matter::sc::ExchangeInitiator as _;
 use rs_matter::transport::exchange::Exchange;
 use rs_matter::Matter;
 use serde::{Deserialize, Serialize};
@@ -84,11 +85,11 @@ impl Applied {
 /// Reports an update applied before this start, then asks the default
 /// providers for updates now and then, and any provider that announces
 /// itself at once.
-pub async fn run<C: Crypto + Copy>(
+pub async fn run<C: Crypto + Copy, E: AttrChangeNotifier + EventEmitter>(
     matter: &Matter<'_>,
     crypto: C,
     ota: &Ota,
-    notifier: &dyn AttrChangeNotifier,
+    notifier: &E,
     updates: Option<Arc<Updates>>,
     storage: &Path,
 ) -> Result<(), Error> {
@@ -164,11 +165,11 @@ struct Offer {
 
 /// Asks the provider for an update and installs it: whether the unit is
 /// restarting into it.
-async fn update_from<C: Crypto + Copy>(
+async fn update_from<C: Crypto + Copy, E: AttrChangeNotifier + EventEmitter>(
     matter: &Matter<'_>,
     crypto: C,
     ota: &Ota,
-    notifier: &dyn AttrChangeNotifier,
+    notifier: &E,
     updates: &Arc<Updates>,
     provider: &Provider,
     applied: &Path,
@@ -241,10 +242,10 @@ fn bounded(secs: u32) -> Duration {
 
 /// Downloads the offer's image, keeps this unit's bundle, and once the
 /// provider says to, applies it: whether the unit is restarting into it.
-async fn install<C: Crypto + Copy>(
+async fn install<C: Crypto + Copy, E: AttrChangeNotifier + EventEmitter>(
     matter: &Matter<'_>,
     crypto: C,
-    session: &rs_matter::dm::clusters::ota_req::OtaUpdate<'_>,
+    session: &rs_matter::dm::clusters::ota_req::OtaUpdate<'_, E>,
     updates: &Arc<Updates>,
     provider: &Provider,
     offer: &Offer,
@@ -258,7 +259,8 @@ async fn install<C: Crypto + Copy>(
     let mut image = Unwrap::new(expected, std::io::BufWriter::new(bundle));
     let exchange =
         Exchange::initiate(matter, crypto, provider.fab_idx, node).await.map_err(|e| format!("BDX: {e:?}"))?;
-    let mut reader = exchange.download(file.as_bytes(), None).await.map_err(|e| format!("BDX: {e:?}"))?;
+    let mut reader =
+        exchange.download(file.as_bytes(), None, OTA_MAX_BLOCK_SIZE).await.map_err(|e| format!("BDX: {e:?}"))?;
     let mut buf = vec![0; 2048];
     let mut shown = 0;
     loop {
@@ -302,8 +304,8 @@ async fn install<C: Crypto + Copy>(
 
 /// Runs the engine on the downloaded bundle, off Matter's thread, keeping
 /// the provider and token for the report after the restart.
-async fn apply(
-    session: &rs_matter::dm::clusters::ota_req::OtaUpdate<'_>,
+async fn apply<E: AttrChangeNotifier + EventEmitter>(
+    session: &rs_matter::dm::clusters::ota_req::OtaUpdate<'_, E>,
     updates: &Arc<Updates>,
     provider: &Provider,
     offer: &Offer,
