@@ -3,7 +3,7 @@
 //! found in the stock executable, from its strings, imports and code; a build
 //! where any of them is missing or ambiguous is refused before any edit.
 use super::arm::{Arm, Value};
-use super::discovery::{imported, legal_layer_factory, referencing_instructions};
+use super::discovery::{imported, legal_layer_factory, occurrences, referencing_instructions};
 use super::elf::{align, bytes, half, word, Elf};
 use crate::{device, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -166,13 +166,10 @@ fn string(elf: &Elf, text: &[u8], whole: bool) -> Result<u32> {
     let mut found = Vec::new();
     for s in elf.sections.iter().filter(|s| s.kind == 1 && s.flags & 7 == 2) {
         let data = elf.contents(s);
-        let mut at = 0;
-        while let Some(i) = data[at..].windows(text.len()).position(|w| w == text) {
-            let start = at + i;
+        for start in occurrences(data, text) {
             if (start == 0 || data[start - 1] == 0) && (!whole || data.get(start + text.len()) == Some(&0)) {
                 found.push(s.address + start as u32);
             }
-            at = start + 1;
         }
     }
     one(found, &format!("the string {:?}", String::from_utf8_lossy(text)))
