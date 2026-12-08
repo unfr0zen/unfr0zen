@@ -250,17 +250,26 @@ fn getter(arm: &Arm, function: u32) -> Option<u32> {
 
 /// The hash-table field each function calling `callee` reads from its first
 /// argument before the call (`ldr rd,[r0,#field]`, rd r0 when `direct`).
+/// Each function is decoded once, however many of the calls it holds: the
+/// large ones hold dozens, and the OMAP units decode slowly.
 fn tables(elf: &Elf, arm: &Arm, callee: u32, direct: bool) -> BTreeMap<u32, BTreeSet<u32>> {
-    let mut found: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut calls: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for call in callers(elf, callee) {
-        let Some(words) = arm.enclosing(call).and_then(|f| Some((f, code(arm, f).ok()?))) else { continue };
-        let (function, words) = words;
-        let field = words
-            .into_iter()
-            .take_while(|&(at, _)| at < call)
-            .find_map(|(_, w)| load(w).filter(|&(d, n, _)| n == 0 && (!direct || d == 0)));
-        if let Some((_, _, field)) = field {
-            found.entry(field).or_default().insert(function);
+        if let Some(function) = arm.enclosing(call) {
+            calls.entry(function).or_default().push(call);
+        }
+    }
+    let mut found: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for (function, calls) in calls {
+        let Ok(words) = code(arm, function) else { continue };
+        for call in calls {
+            let field = words
+                .iter()
+                .take_while(|&&(at, _)| at < call)
+                .find_map(|&(_, w)| load(w).filter(|&(d, n, _)| n == 0 && (!direct || d == 0)));
+            if let Some((_, _, field)) = field {
+                found.entry(field).or_default().insert(function);
+            }
         }
     }
     found
