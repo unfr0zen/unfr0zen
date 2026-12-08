@@ -398,6 +398,21 @@ impl Slot {
         Ok(Some(*stack.last().unwrap()))
     }
 
+    /// The names in a directory; None when the path names none.
+    pub fn entries(&self, path: &str) -> Result<Option<Vec<String>>> {
+        let Some(dir) = self.lookup(path, true)?.filter(|&ino| self.mode(ino).is_some_and(|m| m & S_IFMT == S_IFDIR))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.dirents
+                .iter()
+                .filter(|((parent, _), entry)| *parent == dir && entry.ino != 0)
+                .map(|((_, name), _)| String::from_utf8_lossy(name).into_owned())
+                .collect(),
+        ))
+    }
+
     fn owner_mode(&self, ino: u32) -> (String, u32) {
         let node = self.latest(ino).expect("looked up");
         (format!("{}:{}", node.uid, node.gid), node.mode & 0o7777)

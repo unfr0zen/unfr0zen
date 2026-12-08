@@ -11,3 +11,4 @@ pub mod mtd;
 pub mod nand;
 pub mod omap;
 pub mod rootfs;
+pub mod stock;

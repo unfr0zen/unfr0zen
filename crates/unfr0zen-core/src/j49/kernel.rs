@@ -14,7 +14,7 @@ use crate::{device, Result, Slot};
 
 const UIMAGE_MAGIC: u32 = 0x2705_1956;
 
-fn check(status: u32, what: String) -> Result<()> {
+pub(crate) fn check(status: u32, what: String) -> Result<()> {
     if status == 0 {
         Ok(())
     } else {
@@ -23,7 +23,7 @@ fn check(status: u32, what: String) -> Result<()> {
 }
 
 /// Programs raw pages from `first`, skipping the all-0xff ones.
-fn program(nand: &mut dyn Nand, first: usize, raw: &[u8]) -> Result<()> {
+pub(crate) fn program(nand: &mut dyn Nand, first: usize, raw: &[u8]) -> Result<()> {
     for (index, page) in raw.chunks(PAGE_RAW).enumerate() {
         if page.iter().any(|&b| b != 0xff) {
             check(nand.program(first + index, page)?, format!("page {}", first + index))?;
@@ -34,7 +34,7 @@ fn program(nand: &mut dyn Nand, first: usize, raw: &[u8]) -> Result<()> {
 
 /// Whether a block's raw pages hold `want` (raw pages too): its data pages
 /// read as written, the rest erased.
-fn holds(have: &[u8], want: &[u8]) -> Result<bool> {
+pub(crate) fn holds(have: &[u8], want: &[u8]) -> Result<bool> {
     for (index, got) in have.chunks(PAGE_RAW).enumerate() {
         match want.get(index * PAGE_RAW..(index + 1) * PAGE_RAW).filter(|page| page.iter().any(|&b| b != 0xff)) {
             None if !nand::erased(got) => return Ok(false),
@@ -151,22 +151,32 @@ fn environments(nand: &mut dyn Nand) -> Result<Vec<Option<Environment>>> {
 pub fn boot_first(nand: &mut dyn Nand, slot: Slot) -> Result<bool> {
     static NBOOT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"nboot\.i \$\{loadaddr\} 0 (0x[0-9a-fA-F]+)").unwrap());
+    edit_environment(nand, |env| {
+        let n = slot.number();
+        let stock = env.get(&format!("nandboot{n}")).unwrap_or("").to_string();
+        let start = nand::boot_partition(slot).0;
+        let Some(found) = NBOOT.captures(&stock).filter(|c| usize::from_str_radix(&c[1][2..], 16).ok() == Some(start))
+        else {
+            return device(format!("nandboot{n} does not load {slot}'s kernel: {stock:?}"));
+        };
+        let acm = format!("nandboot{n}acm");
+        let mut new = env.clone();
+        new.set(&acm, stock.replacen(&found[0], &format!("nboot.i ${{loadaddr}} 0 {:#x}", start + KERNEL_TAIL), 1));
+        let bootcmd = new.get("bootcmd").unwrap_or("").to_string();
+        if !bootcmd.starts_with(&format!("run {acm} || ")) {
+            new.set("bootcmd", format!("run {acm} || {bootcmd}"));
+        }
+        Ok(new)
+    })
+}
+
+/// Writes the environment `edit` makes of the one U-Boot boots with, as
+/// U-Boot does: into the other copy, one generation on, and read back. False
+/// when `edit` changes no value.
+pub fn edit_environment(nand: &mut dyn Nand, edit: impl FnOnce(&Environment) -> Result<Environment>) -> Result<bool> {
     let copies = environments(nand)?;
     let (active, env) = nand::newest(&copies)?;
-    let n = slot.number();
-    let stock = env.get(&format!("nandboot{n}")).unwrap_or("").to_string();
-    let start = nand::boot_partition(slot).0;
-    let Some(found) = NBOOT.captures(&stock).filter(|c| usize::from_str_radix(&c[1][2..], 16).ok() == Some(start))
-    else {
-        return device(format!("nandboot{n} does not load {slot}'s kernel: {stock:?}"));
-    };
-    let acm = format!("nandboot{n}acm");
-    let mut new = env.clone();
-    new.set(&acm, stock.replacen(&found[0], &format!("nboot.i ${{loadaddr}} 0 {:#x}", start + KERNEL_TAIL), 1));
-    let bootcmd = new.get("bootcmd").unwrap_or("").to_string();
-    if !bootcmd.starts_with(&format!("run {acm} || ")) {
-        new.set("bootcmd", format!("run {acm} || {bootcmd}"));
-    }
+    let mut new = edit(env)?;
     if new.values == env.values {
         return Ok(false);
     }
