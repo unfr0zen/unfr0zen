@@ -914,11 +914,22 @@ fn activate(catalog: &Catalog, id: &str) -> Result<(), String> {
     }
 }
 
+/// The validator's exit status when the theme library is missing or has no
+/// validator, as on a unit whose nestlocal is newer than its library.
+pub const NO_VALIDATOR: i32 = 3;
+
 /// Uses the production theme host rather than linking a second Lua engine
 /// into nestlocal. A unit missing the updated library cannot validate.
 fn validate_runtime(path: &Path) -> Result<(), String> {
     use std::process::{Command, Stdio};
-    let mut child = Command::new(std::env::current_exe().map_err(err)?)
+    // The running executable, even once its file is replaced on disk, where
+    // current_exe names a path that no longer exists.
+    let program = if cfg!(target_os = "linux") {
+        PathBuf::from("/proc/self/exe")
+    } else {
+        std::env::current_exe().map_err(err)?
+    };
+    let mut child = Command::new(program)
         .arg("--validate-theme")
         .arg(path)
         .stdin(Stdio::null())
@@ -936,7 +947,11 @@ fn wait_validator(child: &mut std::process::Child, budget: std::time::Duration) 
     loop {
         let failure = match child.try_wait() {
             Ok(Some(status)) => {
-                return if status.success() { Ok(()) } else { Err("theme failed runtime validation".into()) };
+                return match status.code() {
+                    Some(0) => Ok(()),
+                    Some(NO_VALIDATOR) => Err("theme validation library unavailable".into()),
+                    _ => Err("theme failed runtime validation".into()),
+                };
             }
             Err(error) => Some(err(error)),
             Ok(None) if std::time::Instant::now() >= until => Some("theme runtime validation timed out".into()),
@@ -951,39 +966,43 @@ fn wait_validator(child: &mut std::process::Child, budget: std::time::Duration) 
     }
 }
 
-/// Private subprocess entry point. The validator shares no mutable address
-/// space with the always-running thermostat service.
-pub fn validate_child(path: &Path) -> Result<(), String> {
+/// Private subprocess entry point, returning its exit status: 0 for a valid
+/// theme, NO_VALIDATOR without the library's validator, 1 otherwise. The
+/// validator shares no mutable address space with the always-running
+/// thermostat service.
+pub fn validate_child(path: &Path) -> i32 {
     let limit = libc::rlimit { rlim_cur: 96 * 1024 * 1024, rlim_max: 96 * 1024 * 1024 };
     if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
-        return Err(err(io::Error::last_os_error()));
+        return 1;
     }
     #[cfg(target_os = "linux")]
     let _ = fs::write("/proc/self/oom_score_adj", b"1000");
     use std::ffi::{c_char, c_void, CString};
     use std::os::unix::ffi::OsStrExt;
-    let path = CString::new(path.as_os_str().as_bytes()).map_err(err)?;
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return 1;
+    };
     unsafe {
         let library = libc::dlopen(
             c"/media/scratch/.unfr0zen/lib/libnestlocal_theme.so".as_ptr(),
             libc::RTLD_LAZY | libc::RTLD_LOCAL,
         );
         if library.is_null() {
-            return Err("theme validation library unavailable".into());
+            return NO_VALIDATOR;
         }
         let symbol = libc::dlsym(library, c"nestlocal_theme_validate".as_ptr());
-        let valid = if symbol.is_null() {
-            false
+        let status = if symbol.is_null() {
+            NO_VALIDATOR
         } else {
             let validate: unsafe extern "C" fn(*const c_char) -> bool = std::mem::transmute::<*mut c_void, _>(symbol);
-            validate(path.as_ptr())
+            if validate(path.as_ptr()) {
+                0
+            } else {
+                1
+            }
         };
         libc::dlclose(library);
-        if valid {
-            Ok(())
-        } else {
-            Err("theme failed runtime validation".into())
-        }
+        status
     }
 }
 
@@ -1264,14 +1283,15 @@ mod tests {
         use std::process::Command;
         use std::time::Duration;
 
-        for (code, success) in [("0", true), ("1", false)] {
+        for (code, expected) in [
+            (0, Ok(())),
+            (1, Err("theme failed runtime validation")),
+            (NO_VALIDATOR, Err("theme validation library unavailable")),
+        ] {
             let mut child = Command::new("/bin/sh").args(["-c", &format!("exit {code}")]).spawn().unwrap();
             let result = wait_validator(&mut child, Duration::from_secs(2));
-            assert_eq!(result.is_ok(), success);
-            assert_eq!(child.try_wait().unwrap().unwrap().success(), success);
-            if !success {
-                assert_eq!(result.unwrap_err(), "theme failed runtime validation");
-            }
+            assert_eq!(result, expected.map_err(String::from), "exit {code}");
+            assert_eq!(child.try_wait().unwrap().unwrap().code(), Some(code));
         }
         let mut child = Command::new("/bin/sleep").arg("5").spawn().unwrap();
         assert_eq!(

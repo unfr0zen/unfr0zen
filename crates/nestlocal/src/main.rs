@@ -93,8 +93,11 @@ fn exit_on_panic() {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "--validate-theme") {
-        let valid = args.len() == 2 && nlclient::theme_install::validate_child(std::path::Path::new(&args[1])).is_ok();
-        std::process::exit(if valid { 0 } else { 1 });
+        std::process::exit(if args.len() == 2 {
+            nlclient::theme_install::validate_child(std::path::Path::new(&args[1]))
+        } else {
+            1
+        });
     }
     let mut config = match flags::parse(&args) {
         Ok(c) => c,
