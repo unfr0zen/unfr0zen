@@ -717,6 +717,7 @@ pub fn prepare_screen(
         if !block_cloud && !external_temperature && !dark_theme && !heat_link {
             return Ok(journal);
         }
+        log::info!("Patching nlclient in memory");
         let mut output = crate::nlclient::Patch::parse(&journal)?.apply(source, false)?;
         if external_temperature {
             crate::nlclient::external_temperature::patch(source, &mut output, temperature_screen)?;
@@ -730,8 +731,10 @@ pub fn prepare_screen(
         if block_cloud {
             patch_check_url(&mut output, crate::nlclient::BINARY, true)?;
         }
+        log::info!("Recording nlclient's undo journal");
         crate::nlclient::Patch::journal(source, &output)
     };
+    log::info!("Reading nlclient");
     let screen = volume.inspect(crate::nlclient::BINARY)?;
     if external_temperature && screen.is_none() {
         return device("the external temperature requires nlclient");
@@ -757,6 +760,7 @@ pub fn prepare_screen(
         if sha256_hex(&source) != *sha {
             return device("nlclient changed during inspection");
         }
+        log::info!("Read nlclient, {} bytes", source.len());
         fetch(volume, &mut tree, &mut originals, &[crate::nlclient::JOURNAL], false, true)?;
         let mut previous =
             tree.get(crate::nlclient::JOURNAL).map(|(data, _)| crate::nlclient::Patch::parse(data)).transpose()?;
@@ -1024,6 +1028,7 @@ pub fn set_up_with_screen<V: Volume>(
     }
     let PreparedScreen { tree: screen_files, originals: inspected, screen, patch: screen_patch, themes } =
         prepare(volume, &options)?;
+    log::info!("Reading the root volume's files");
     if !themes {
         options.theme = None;
     }
@@ -1042,6 +1047,7 @@ pub fn set_up_with_screen<V: Volume>(
         fetch(volume, &mut tree, &mut originals, &names, false, true)?;
         set_up_ntp(&mut tree, if server.is_empty() { DEFAULT_NTP_SERVER } else { server })?;
     }
+    log::info!("Preparing nestlocal");
     let mut overlay = None;
     // An installed nestlocal is the unit's cloud, so it stays; a run with no
     // integration rewrites its files with them all off, which also puts
@@ -1067,7 +1073,10 @@ pub fn set_up_with_screen<V: Volume>(
                 log::info!("nestlocal keeps the unit's own certificates");
                 pki
             }
-            None => new_pki()?,
+            None => {
+                log::info!("Generating nestlocal's certificates");
+                new_pki()?
+            }
         };
         overlay = Some(nestlocal::overlay(
             |name| tree.get(name).cloned(),
@@ -1187,6 +1196,7 @@ pub fn set_up_with_screen<V: Volume>(
         }
     }
     set_up_backplate_sim(&mut tree, options.backplate_sim)?;
+    log::info!("Setting up hosts, profile and nlclient's cloud");
     fetch(volume, &mut tree, &mut originals, &["etc/hosts"], options.block_cloud, true)?;
     if tree.contains_key("etc/hosts") {
         set_up_block_cloud(&mut tree, options.block_cloud)?;
@@ -1309,6 +1319,7 @@ pub fn set_up_with_screen<V: Volume>(
         .collect();
     // The writes own the tree's files, each hashed once and freed once on
     // flash: the 64 MB OMAP units cannot hold every file until the readback.
+    log::info!("Hashing {} files against the volume's", tree.len());
     let mut writes: Vec<Write> = Vec::new();
     for (name, (data, mode)) in std::mem::take(&mut tree) {
         let sha = sha256_hex(&data);

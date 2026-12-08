@@ -410,6 +410,7 @@ fn run(
         let stock = out.join("nlclient.stock");
         let build = || {
             if external_temperature {
+                log::info!("Checking nlclient for the external temperature");
                 nlclient::external_temperature::check_stock(source)?;
             }
             // The Heat Link check is patched after the screen: a build it
