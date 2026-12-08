@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use unfr0zen_host::j49::stock;
 use unfr0zen_host::nand::{self, Job};
 use unfr0zen_host::{run_after_backup, CancelFlag, Config, Phase, Progress};
 
@@ -93,6 +94,11 @@ impl Run {
         Self::spawn(move |progress, tx, cancel| {
             nand::run(&job, wait_usb, None, progress, &mut |question| confirm(&tx, question), &cancel)
         })
+    }
+
+    /// Nest's own software onto a gen 2, the whole NAND backed up first.
+    pub fn nest_software(config: Config, request: stock::Request) -> Self {
+        Self::spawn(move |progress, _, cancel| stock::run(&config, &request, progress, &cancel))
     }
 
     /// Any other job that reports through a [`Progress`]: the advanced
