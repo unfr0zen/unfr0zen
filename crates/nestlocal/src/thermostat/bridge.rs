@@ -435,6 +435,19 @@ pub(crate) fn radiant_hours(dev: &Fields) -> Option<u8> {
     (0..=5u8).find(|&hours| f64::from(hours) * 3600.0 == stored)
 }
 
+/// The backplate's reading as the unit shows temperatures: to the half
+/// degree in °C, the whole degree in °F, given in °C to the hundredth.
+/// The bucket's carries a few hundredths of noise on top of its steps.
+pub(crate) fn backplate_temperature(dev: &Fields) -> Option<f64> {
+    let celsius = number(dev.get("backplate_temperature"))?;
+    let shown = if sprint(dev.get("temperature_scale")) == "F" {
+        ((celsius * 1.8 + 32.0).round() - 32.0) / 1.8
+    } else {
+        (celsius * 2.0).round() / 2.0
+    };
+    Some((shown * 100.0).round() / 100.0)
+}
+
 /// What the entities show, from the device and shared buckets.
 pub fn state(dev: &Fields, sh: &Fields) -> Fields {
     let now = chrono::Utc::now().timestamp() as f64;
@@ -508,9 +521,9 @@ pub fn state(dev: &Fields, sh: &Fields) -> Fields {
     s.insert("eco_mode".into(), eco_mode.into());
     s.insert("preset".into(), preset.into());
 
+    s.insert("backplate_temperature".into(), backplate_temperature(dev).map_or(Value::Null, num));
     for k in [
         "current_humidity",
-        "backplate_temperature",
         "battery_level",
         "rssi",
         "local_ip",
@@ -864,6 +877,22 @@ pub mod tests {
         assert_eq!(s["fan_schedule"], json!(false));
         assert!(s.get("fan_schedule_minutes").is_none() && s.get("fan_schedule_start").is_none());
         assert_eq!(fan_schedule_time(5400.0), "01:30");
+    }
+
+    #[test]
+    fn the_backplate_temperature_is_shown_in_the_units_steps() {
+        let shown = |scale: &str, t: f64| {
+            state(&obj(json!({"temperature_scale": scale, "backplate_temperature": t})), &obj(json!({})))
+                ["backplate_temperature"]
+                .clone()
+        };
+        for (t, want) in [(22.137, 22.0), (22.25, 22.5), (21.73999, 21.5), (21.76, 22.0), (-0.3, -0.5)] {
+            assert_eq!(shown("C", t), num(want), "{t} °C");
+        }
+        // 72.4 °F and 72.6 °F: 72 °F and 73 °F.
+        assert_eq!(shown("F", 22.444), num(22.22));
+        assert_eq!(shown("F", 22.556), num(22.78));
+        assert_eq!(state(&Fields::new(), &Fields::new())["backplate_temperature"], Value::Null);
     }
 
     #[test]

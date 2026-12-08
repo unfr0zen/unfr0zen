@@ -8,7 +8,7 @@
 //! else marks everything, as before.
 //!
 //! A cluster outside these tables reads none of the fields in them: Humidity
-//! reads device.current_humidity, Backplate device.backplate_temperature
+//! reads device.current_humidity, Backplate the state's backplate_temperature
 //! (on its own endpoint), Battery device.battery_level, Thermostat's
 //! LocalTemperature the state's current_temperature, and ExternalTemperature
 //! the stand-in sensor's reading. The test `the_narrowed_fields_are_read_only_where_listed`
@@ -42,12 +42,13 @@ pub enum Changed {
     All,
 }
 
-/// A device bucket field the unit changes on its own, and the cluster that reads it.
-fn device_field(field: &str) -> Option<Path> {
+/// A device bucket field the unit changes on its own, and what reads it:
+/// the backplate's reading is read rounded, through the state.
+fn device_field(field: &str) -> Option<Vec<Path>> {
     Some(match field {
-        "current_humidity" => Path::Cluster(THERMOSTAT, Humidity::CLUSTER.id),
-        "backplate_temperature" => Path::Cluster(BACKPLATE, Backplate::CLUSTER.id),
-        "battery_level" => Path::Cluster(BATTERY, Battery::CLUSTER.id),
+        "current_humidity" => vec![Path::Cluster(THERMOSTAT, Humidity::CLUSTER.id)],
+        "backplate_temperature" => vec![],
+        "battery_level" => vec![Path::Cluster(BATTERY, Battery::CLUSTER.id)],
         _ => return None,
     })
 }
@@ -57,12 +58,14 @@ fn local_temperature() -> Path {
 }
 
 /// A state field, and what reads it. The state copies the device fields
-/// above under their own names (no cluster reads those copies), and shows
-/// the regulating sensor's temperature as current_temperature.
+/// above under their own names (no cluster reads those copies but the
+/// rounded backplate_temperature), and shows the regulating sensor's
+/// temperature as current_temperature.
 fn state_field(field: &str) -> Option<Vec<Path>> {
     match field {
         "current_temperature" => Some(vec![local_temperature()]),
-        "current_humidity" | "backplate_temperature" | "battery_level" | "battery" => Some(vec![]),
+        "backplate_temperature" => Some(vec![Path::Cluster(BACKPLATE, Backplate::CLUSTER.id)]),
+        "current_humidity" | "battery_level" | "battery" => Some(vec![]),
         _ => None,
     }
 }
@@ -127,7 +130,7 @@ impl Seen {
             if *key == device {
                 for field in differing(before, after) {
                     match device_field(field) {
-                        Some(path) => paths.push(path),
+                        Some(reached) => paths.extend(reached),
                         None => return Changed::All,
                     }
                 }
@@ -244,16 +247,17 @@ mod tests {
     #[test]
     fn readings_reach_their_cluster_once_past_their_step_from_the_last_report() {
         let mut seen = base();
-        let step = |seen: &mut Seen, t: f64, volts: f64| {
+        let step = |seen: &mut Seen, humidity: f64, volts: f64| {
             let mut now = seen.clone();
-            now.objects.get_mut("device.S").unwrap().insert("backplate_temperature".into(), t.into());
+            now.objects.get_mut("device.S").unwrap().insert("current_humidity".into(), humidity.into());
             now.objects.get_mut("device.S").unwrap().insert("battery_level".into(), volts.into());
             seen.advance(now, "S")
         };
-        assert_eq!(step(&mut seen, 22.15, 3.901), Changed::Paths(vec![]));
-        assert_eq!(step(&mut seen, 22.18, 3.902), Changed::Paths(vec![]), "a drift counts from 22.1");
-        assert_eq!(step(&mut seen, 22.2, 3.903), Changed::Paths(vec![Path::Cluster(BACKPLATE, Backplate::CLUSTER.id)]));
-        assert_eq!(seen.objects["device.S"]["backplate_temperature"], serde_json::json!(22.2));
+        let humidity = Changed::Paths(vec![Path::Cluster(THERMOSTAT, Humidity::CLUSTER.id)]);
+        assert_eq!(step(&mut seen, 41.5, 3.901), Changed::Paths(vec![]));
+        assert_eq!(step(&mut seen, 41.8, 3.902), Changed::Paths(vec![]), "a drift counts from 41");
+        assert_eq!(step(&mut seen, 42.0, 3.903), humidity);
+        assert_eq!(seen.objects["device.S"]["current_humidity"], serde_json::json!(42.0));
         assert_eq!(seen.objects["device.S"]["battery_level"], serde_json::json!(3.9), "held as reported");
         let mut now = seen.clone();
         now.external = Some(20.0);
@@ -263,6 +267,17 @@ mod tests {
         );
         now.external = Some(20.04);
         assert_eq!(seen.advance(now, "S"), Changed::Paths(vec![]));
+    }
+
+    #[test]
+    fn the_backplate_reaches_its_cluster_through_its_shown_half_degree() {
+        let mut before = base();
+        before.state.insert("backplate_temperature".into(), 22.0.into());
+        let mut now = before.clone();
+        now.objects.get_mut("device.S").unwrap().insert("backplate_temperature".into(), 22.2.into());
+        assert_eq!(before.changes(&now, "S"), Changed::Paths(vec![]), "the bucket's reading alone");
+        now.state.insert("backplate_temperature".into(), 22.5.into());
+        assert_eq!(before.changes(&now, "S"), Changed::Paths(vec![Path::Cluster(BACKPLATE, Backplate::CLUSTER.id)]));
     }
 
     #[test]
