@@ -13,7 +13,7 @@ name = "boot_branding"
 path = "tools/boot_branding.rs"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 crc32fast = "1"
 ed25519-dalek = "3.0"
 flate2 = "1"
