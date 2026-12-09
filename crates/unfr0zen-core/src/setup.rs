@@ -125,13 +125,14 @@ const WAKE_FILTER: &str = "nestlabs/lib/libwakefilter.so";
 /// The setup's own wake patterns, which the library adds after nestlocal's
 /// (platform/common/wakefilter).
 const FIXED_WAKE_PATTERNS: &str = "etc/unfr0zen/wake-patterns";
-/// The gen 1's and gen 2's SSH server: any TCP to port 22, over IPv4, then
-/// IPv6, so that an open session's packets wake the unit as well as a new
-/// connection. Asleep, their WL127x matches only frames sent to the unit,
-/// so the patterns leave its address out, and their cfg80211 takes no
-/// offset: each starts at the Ethernet header (EtherType at 12; IPv4's
-/// protocol at 23 and destination port at 36, IPv6's next header at 20 and
-/// destination port at 56).
+/// The SSH server: any TCP to port 22, over IPv4, then IPv6, so that an open
+/// session's packets wake the unit as well as a new connection. Asleep, the
+/// Wi-Fi chip matches only frames sent to the unit, so the patterns leave its
+/// address out, and the gen 1's and gen 2's cfg80211 takes no offset: each
+/// starts at the Ethernet header (EtherType at 12; IPv4's protocol at 23 and
+/// destination port at 36, IPv6's next header at 20 and destination port at
+/// 56), as nestlocal's Matter patterns do on every generation. nestlocal
+/// leaves room for them in its own list (matter/wake_patterns.rs).
 const SSH_WAKE_PATTERNS: &str = "0 0030800030 0000000000000000000000000800000000000000000000060000000000000000000000000016\n\
                                  0 0030100000000003 00000000000000000000000086dd0000000000000600000000000000000000000000000000000000000000000000000000000000000000000016\n";
 /// How the script starts nlsleepd, and the same with the library that adds
@@ -199,8 +200,8 @@ fn set_up_local_cloud(tree: &mut Tree, enabled: bool, theme: bool) -> Result<()>
 }
 
 /// nlsleepd started with the wake pattern library for a unit with Matter, so
-/// that a controller looking the sleeping unit up wakes it, or with SSH on a
-/// gen 1 or gen 2, so that a connection wakes it; as stock without.
+/// that a controller looking the sleeping unit up wakes it, or with SSH, so
+/// that a connection wakes it; as stock without.
 fn set_up_wake_patterns(tree: &mut Tree, enabled: bool) -> Result<()> {
     let (stock, preloaded) = NLSLEEPD_START;
     let mut script = text(tree, NLSLEEP)?.replace(preloaded, stock);
@@ -1205,12 +1206,11 @@ pub fn set_up_with_screen<V: Volume>(
     {
         fetch(volume, &mut tree, &mut originals, &[NLSLEEP], false, true)?;
         fetch(volume, &mut tree, &mut originals, &[WAKE_FILTER, FIXED_WAKE_PATTERNS], false, false)?;
-        let ssh = options.ssh && matches!(target, Device::Diamond | Device::J49);
-        let wake = (options.matter.is_some() || ssh) && !options.wake_filter.is_empty();
+        let wake = (options.matter.is_some() || options.ssh) && !options.wake_filter.is_empty();
         if wake {
             tree.insert(WAKE_FILTER.into(), (std::mem::take(&mut options.wake_filter), 0o755));
         }
-        if wake && ssh {
+        if wake && options.ssh {
             tree.insert(FIXED_WAKE_PATTERNS.into(), (SSH_WAKE_PATTERNS.as_bytes().to_vec(), 0o644));
             directories.push(("etc/unfr0zen".into(), 0o755));
         }
@@ -2173,7 +2173,7 @@ esac
     }
 
     #[test]
-    fn ssh_on_a_gen_2_wakes_it_through_the_library_and_off_again_removes_both() {
+    fn ssh_wakes_every_generation_through_the_library_and_off_again_removes_both() {
         let script = "start_nlsleepd () {\n ${STARTDAEMON} -q -b -m -p \"${NLSLEEPD_PID_FILE}\" -a ${NLSLEEPD_APP} -- `${CAT} x`\n}\n";
         let ssh = Options {
             ssh: true,
@@ -2184,8 +2184,11 @@ esac
             wake_filter: b"\x7fELF library".to_vec(),
             ..options()
         };
-        for target in [Device::J49, Device::Diamond3] {
+        for target in [Device::J49, Device::Diamond3, Device::Onyx] {
             let mut volume = FakeVolume::new(stock());
+            if target == Device::Onyx {
+                volume = onyx(volume);
+            }
             if target == Device::J49 {
                 volume.files.get_mut("etc/inittab").unwrap().2 = b"::sysinit:/etc/init.d/rcS\n".to_vec();
             }
@@ -2196,12 +2199,6 @@ esac
                 })
             };
             run(&mut volume, &ssh).unwrap();
-            if target == Device::Diamond3 {
-                // The gen 3's sshd is stock and its nlsleepd stays so.
-                assert!(!volume.files.contains_key(WAKE_FILTER) && !volume.files.contains_key(FIXED_WAKE_PATTERNS));
-                assert_eq!(volume.text(NLSLEEP), script);
-                continue;
-            }
             assert_eq!(volume.files[WAKE_FILTER].2, b"\x7fELF library");
             assert_eq!(
                 (volume.files[FIXED_WAKE_PATTERNS].1, volume.text(FIXED_WAKE_PATTERNS)),

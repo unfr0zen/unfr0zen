@@ -1377,7 +1377,8 @@ async fn mdns<C: Crypto + Copy>(
             // Fabrics come and go without the addresses changing.
             let (mut listed, mut failing) = (None, false);
             loop {
-                let budget = wake_patterns::Budget::of(crate::device::current().generation);
+                let budget =
+                    wake_patterns::Budget::of(crate::device::current().generation).less(wake_patterns::fixed_listed());
                 let list = wake_patterns::list(budget, mac(&on.name), &on.ipv6, &operational_instances(matter));
                 if listed.as_ref() != Some(&list) {
                     // Again next time when it fails, logged once.

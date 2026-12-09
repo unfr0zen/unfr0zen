@@ -16,7 +16,8 @@
 //! and names in nlsleepd's init script with Matter) adds them to
 //! nlsleepd's before each sleep: a line a pattern, `OFFSET MASK PATTERN`, the
 //! offset into the frame in decimal, nl80211's mask (a bit a pattern byte,
-//! least significant first) and the bytes in hex.
+//! least significant first) and the bytes in hex. The setup's own list
+//! (`FIXED_LIST`, SSH's) comes after this one, which leaves it room.
 //!
 //! A pattern is bytes at fixed offsets, so a query wakes the unit when the
 //! instance is its first question. Each generation's chip takes so many
@@ -30,6 +31,8 @@
 use std::net::Ipv6Addr;
 
 pub const LIST: &str = "/var/run/unfr0zen/wake-patterns";
+/// The setup's patterns, which the library adds after `LIST`'s.
+pub const FIXED_LIST: &str = "/etc/unfr0zen/wake-patterns";
 /// Where the app installs the library.
 pub const LIBRARY: &str = "/nestlabs/lib/libwakefilter.so";
 
@@ -48,13 +51,17 @@ impl Budget {
     pub fn of(generation: u8) -> Budget {
         match generation {
             // The gen 1's and gen 2's WL127x takes 7 patterns of up to 91 bytes;
-            // nlsleepd sets 3: the Wi-Fi rekey and the broker's connection twice;
-            // with SSH, the setup's list takes 2 (setup.rs SSH_WAKE_PATTERNS).
+            // nlsleepd sets 3: the Wi-Fi rekey and the broker's connection twice.
             1 | 2 => Budget { patterns: 4, length: 91, matter_port: true, multicast: false },
             // The gen 3's BCM43340 takes 8 of up to 128; nlsleepd sets 4: the
             // rekey, the broker's connection, Matter's port over IPv4 and IPv6.
             _ => Budget { patterns: 4, length: 128, matter_port: false, multicast: true },
         }
+    }
+
+    /// What is left once the setup's `fixed` patterns have theirs.
+    pub fn less(self, fixed: usize) -> Budget {
+        Budget { patterns: self.patterns.saturating_sub(fixed), ..self }
     }
 }
 
@@ -187,6 +194,11 @@ pub fn matter_port_listed() -> bool {
     })
 }
 
+/// How many patterns the setup lists in `FIXED_LIST`.
+pub fn fixed_listed() -> usize {
+    std::fs::read_to_string(FIXED_LIST).map_or(0, |list| list.lines().count())
+}
+
 /// The library is in the running nlsleepd: the list's patterns are set.
 pub fn in_nlsleepd() -> bool {
     std::fs::read_dir("/proc").into_iter().flatten().flatten().any(|process| {
@@ -286,5 +298,16 @@ mod tests {
         assert!(all.iter().all(|line| bytes(line).len() <= 91));
         // The gen 3's nlsleepd takes the port.
         assert!(lines(&[LINK_LOCAL], &[INSTANCE]).iter().all(|line| bytes(line)[..6] != MAC.map(Some)));
+    }
+
+    #[test]
+    fn the_setup_s_ssh_patterns_leave_every_chip_within_its_count() {
+        let addresses: Vec<Ipv6Addr> = [LINK_LOCAL, "fd00::1234:5678"].iter().map(|a| a.parse().unwrap()).collect();
+        let instances = vec![INSTANCE.to_string()];
+        // nlsleepd's own and the chip's count: the gen 1's and gen 2's, the gen 3's and the E's.
+        for (generation, nlsleepd, chip) in [(2, 3, 7), (3, 4, 8), (4, 4, 8)] {
+            let listed = list(Budget::of(generation).less(2), MAC, &addresses, &instances).lines().count();
+            assert_eq!(nlsleepd + listed + 2, chip, "gen {generation}");
+        }
     }
 }
