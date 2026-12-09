@@ -134,8 +134,10 @@ jobs:
               windows-arm64)  TARGET=aarch64-pc-windows-gnullvm; BUILD="cargo zigbuild --target $TARGET" ;;
               macos)          TARGET=universal2-apple-darwin;   BUILD="cargo zigbuild --target $TARGET" ;;
             esac
+            VERSION=$(git describe --tags --always --dirty)
             {
-              echo "export VERSION=$(git describe --tags --always --dirty)"
+              echo "export VERSION=$VERSION"
+              echo "export UNFR0ZEN_BUILD_VERSION=$VERSION"
               echo "export TARGET=$TARGET"
               echo "export BUILD='$BUILD'"
             } >> "$BASH_ENV"

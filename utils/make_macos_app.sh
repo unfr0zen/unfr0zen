@@ -13,7 +13,7 @@ set -eu
 
 repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo_dir"
-version=$(git describe --tag --always --dirty)
+version=${UNFR0ZEN_BUILD_VERSION:-$(git describe --tag --always --dirty)}
 export UNFR0ZEN_BUILD_VERSION="$version"
 app="$repo_dir/dist/unfr0zen.app"
 # The oldest macOS the zig-built CI binary supports; local builds match it.
