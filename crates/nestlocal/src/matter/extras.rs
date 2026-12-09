@@ -7,13 +7,17 @@
 
 use std::sync::Arc;
 
-use rs_matter::dm::clusters::decl::globals::{LabelStructArrayBuilder, LabelStructBuilder};
+use rs_matter::dm::clusters::decl::globals::{
+    LabelStructArrayBuilder, LabelStructBuilder, ModeOptionStructArrayBuilder, ModeOptionStructBuilder,
+};
 use rs_matter::dm::clusters::decl::{
-    fan_control, fixed_label, illuminance_measurement, mode_select, occupancy_sensing, on_off, power_source,
-    relative_humidity_measurement, temperature_measurement, thermostat_user_interface_configuration as ui_config,
+    device_energy_management, device_energy_management_mode, fan_control, fixed_label, illuminance_measurement,
+    mode_select, occupancy_sensing, on_off, power_source, relative_humidity_measurement, temperature_measurement,
+    thermostat_user_interface_configuration as ui_config,
 };
 use rs_matter::dm::{ArrayAttributeRead, Cluster, Dataver, InvokeContext, ReadContext, WriteContext};
 use rs_matter::error::{Error, ErrorCode};
+use rs_matter::im::PowerMilliW;
 use rs_matter::tlv::{Nullable, TLVBuilderParent, ToTLVArrayBuilder, ToTLVBuilder, Utf8StrBuilder};
 use rs_matter::with;
 
@@ -144,7 +148,6 @@ pub fn switches(nest: &Nest) -> Vec<Switch> {
         }));
     }
     switches.extend([
-        Switch { endpoint: SCHEDULE_ENABLED, key: "schedule_enabled", name: "Schedule enabled" },
         Switch { endpoint: HOLD, key: "hold", name: "Hold" },
         Switch { endpoint: SCREEN_ALWAYS_ON, key: "screen_always_on", name: "Screen always on" },
         Switch { endpoint: SCREEN_BRIGHTNESS_AUTO, key: "screen_brightness_auto", name: "Screen brightness auto" },
@@ -1561,6 +1564,182 @@ impl mode_select::ClusterHandler for LockRange {
     }
 }
 
+/// Whether the unit follows its saved schedule, as a Device Energy
+/// Management Mode cluster: Off leaves scheduling off indefinitely, Schedule
+/// resumes the saved week.
+pub struct Schedule {
+    pub dataver: Dataver,
+    pub nest: Arc<Nest>,
+}
+
+impl Schedule {
+    fn set(&self, mode: u8) -> Result<(), Error> {
+        let on = match mode {
+            0 => false,
+            1 => true,
+            _ => return Err(ErrorCode::ConstraintError.into()),
+        };
+        self.nest.apply("schedule_enabled", if on { "ON" } else { "OFF" }).map_err(failed)
+    }
+}
+
+impl device_energy_management_mode::ClusterHandler for Schedule {
+    const CLUSTER: Cluster<'static> = device_energy_management_mode::FULL_CLUSTER
+        .with_attrs(with!(required))
+        .with_cmds(with!(device_energy_management_mode::CommandId::ChangeToMode));
+
+    dataver!();
+
+    fn supported_modes<P: TLVBuilderParent>(
+        &self,
+        _ctx: impl ReadContext,
+        builder: ArrayAttributeRead<ModeOptionStructArrayBuilder<P>, ModeOptionStructBuilder<P>>,
+    ) -> Result<P, Error> {
+        use device_energy_management_mode::ModeTag;
+        macro_rules! option {
+            ($b:expr, $label:expr, $mode:expr, $tag:expr) => {
+                $b.label($label)?
+                    .mode($mode)?
+                    .mode_tags()?
+                    .push()?
+                    .mfg_code(None)?
+                    .value($tag as u16)?
+                    .end()?
+                    .end()?
+                    .end()
+            };
+        }
+        match builder {
+            ArrayAttributeRead::ReadAll(mut array) => {
+                array = option!(array.push()?, "Off", 0, ModeTag::NoOptimization)?;
+                array = option!(array.push()?, "Schedule", 1, ModeTag::DeviceOptimization)?;
+                array.end()
+            }
+            ArrayAttributeRead::ReadOne(0, item) => option!(item, "Off", 0, ModeTag::NoOptimization),
+            ArrayAttributeRead::ReadOne(1, item) => option!(item, "Schedule", 1, ModeTag::DeviceOptimization),
+            ArrayAttributeRead::ReadOne(..) => Err(ErrorCode::ConstraintError.into()),
+            ArrayAttributeRead::ReadNone(array) => array.end(),
+        }
+    }
+
+    fn current_mode(&self, _ctx: impl ReadContext) -> Result<u8, Error> {
+        Ok(self.nest.view().switch_on("schedule_enabled") as u8)
+    }
+
+    fn handle_change_to_mode<P: TLVBuilderParent>(
+        &self,
+        _ctx: impl InvokeContext,
+        request: device_energy_management_mode::ChangeToModeRequest<'_>,
+        response: device_energy_management_mode::ChangeToModeResponseBuilder<P>,
+    ) -> Result<P, Error> {
+        // Mode Base's statuses: 0 success, 1 unsupported mode, 2 generic
+        // failure. StatusText is mandatory when not successful, pinned empty.
+        let status = match request.new_mode()? {
+            mode @ (0 | 1) => self.set(mode).map_or(2, |()| 0),
+            _ => 1,
+        };
+        response.status(status)?.status_text((status != 0).then_some(""))?.end()
+    }
+}
+
+/// The thermostat as the energy-managed appliance the Device Energy
+/// Management device type requires alongside Schedule's Mode cluster; this
+/// bridge offers no power-adjustment feature, so every attribute is fixed.
+pub struct EnergyManagement {
+    pub dataver: Dataver,
+}
+
+impl device_energy_management::ClusterHandler for EnergyManagement {
+    const CLUSTER: Cluster<'static> =
+        device_energy_management::FULL_CLUSTER.with_attrs(with!(required)).with_cmds(with!());
+
+    dataver!();
+
+    fn esa_type(&self, _ctx: impl ReadContext) -> Result<device_energy_management::ESATypeEnum, Error> {
+        Ok(device_energy_management::ESATypeEnum::SpaceHeatingCooling)
+    }
+
+    fn esa_can_generate(&self, _ctx: impl ReadContext) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    fn esa_state(&self, _ctx: impl ReadContext) -> Result<device_energy_management::ESAStateEnum, Error> {
+        Ok(device_energy_management::ESAStateEnum::Online)
+    }
+
+    fn abs_min_power(&self, _ctx: impl ReadContext) -> Result<PowerMilliW, Error> {
+        Ok(0)
+    }
+
+    fn abs_max_power(&self, _ctx: impl ReadContext) -> Result<PowerMilliW, Error> {
+        Ok(0)
+    }
+
+    fn handle_power_adjust_request(
+        &self,
+        _ctx: impl InvokeContext,
+        _request: device_energy_management::PowerAdjustRequestRequest<'_>,
+    ) -> Result<(), Error> {
+        Err(ErrorCode::CommandNotFound.into())
+    }
+
+    fn handle_cancel_power_adjust_request(&self, _ctx: impl InvokeContext) -> Result<(), Error> {
+        Err(ErrorCode::CommandNotFound.into())
+    }
+
+    fn handle_start_time_adjust_request(
+        &self,
+        _ctx: impl InvokeContext,
+        _request: device_energy_management::StartTimeAdjustRequestRequest<'_>,
+    ) -> Result<(), Error> {
+        Err(ErrorCode::CommandNotFound.into())
+    }
+
+    fn handle_pause_request(
+        &self,
+        _ctx: impl InvokeContext,
+        _request: device_energy_management::PauseRequestRequest<'_>,
+    ) -> Result<(), Error> {
+        Err(ErrorCode::CommandNotFound.into())
+    }
+
+    fn handle_resume_request(&self, _ctx: impl InvokeContext) -> Result<(), Error> {
+        Err(ErrorCode::CommandNotFound.into())
+    }
+
+    fn handle_modify_forecast_request(
+        &self,
+        _ctx: impl InvokeContext,
+        _request: device_energy_management::ModifyForecastRequestRequest<'_>,
+    ) -> Result<(), Error> {
+        Err(ErrorCode::CommandNotFound.into())
+    }
+
+    fn handle_request_constraint_based_forecast(
+        &self,
+        _ctx: impl InvokeContext,
+        _request: device_energy_management::RequestConstraintBasedForecastRequest<'_>,
+    ) -> Result<(), Error> {
+        Err(ErrorCode::CommandNotFound.into())
+    }
+
+    fn handle_cancel_request(&self, _ctx: impl InvokeContext) -> Result<(), Error> {
+        Err(ErrorCode::CommandNotFound.into())
+    }
+
+    fn handle_power_range_adjust_request(
+        &self,
+        _ctx: impl InvokeContext,
+        _request: device_energy_management::PowerRangeAdjustRequestRequest<'_>,
+    ) -> Result<(), Error> {
+        Err(ErrorCode::CommandNotFound.into())
+    }
+
+    fn handle_cancel_power_range_adjust_request(&self, _ctx: impl InvokeContext) -> Result<(), Error> {
+        Err(ErrorCode::CommandNotFound.into())
+    }
+}
+
 /// The unit's on/off settings, a switch each.
 pub struct Switches {
     pub dataver: Dataver,
@@ -1658,18 +1837,91 @@ mod tests {
     use crate::cloud::json::Fields;
     use crate::fields;
     use crate::matter::tests::{ctx, field, nest};
+    use device_energy_management_mode::ClusterHandler as _;
     use fan_control::ClusterHandler as _;
     use fixed_label::ClusterHandler as _;
     use mode_select::ClusterHandler as _;
     use on_off::ClusterHandler as _;
     use power_source::ClusterHandler as _;
     use relative_humidity_measurement::ClusterHandler as _;
-    use rs_matter::dm::clusters::decl::globals::LabelStruct;
+    use rs_matter::dm::clusters::decl::globals::{LabelStruct, ModeOptionStruct};
     use rs_matter::tlv::{TLVArray, TLVElement, TLVTag, TLVWriteParent};
     use rs_matter::utils::storage::WriteBuf;
     use serde_json::Value;
     use temperature_measurement::ClusterHandler as _;
     use ui_config::ClusterHandler as _;
+
+    #[test]
+    fn schedule_offers_off_and_schedule_and_answers_each_change_with_its_status() {
+        let unit = nest(
+            fields! {"hold" => false, "schedule_enabled" => false},
+            fields! {"can_heat" => true, "target_temperature_type" => "heat", "target_temperature" => 21},
+        );
+        let week =
+            serde_json::json!({"0": {"1": {"entry_type": "setpoint", "time": 23400, "temp": 20.5, "type": "HEAT"}}});
+        unit.bridge.store.merge(
+            &format!("schedule.{}", unit.bridge.serial),
+            &fields! {"schedule_mode" => "HEAT", "days" => week},
+            0,
+            0,
+            true,
+        );
+        let schedule = Schedule { dataver: Dataver::new(0), nest: unit.clone() };
+        let mut buf = [0u8; 256];
+        let mut wb = WriteBuf::new(&mut buf);
+        let array =
+            ModeOptionStructArrayBuilder::new(TLVWriteParent::new("test", &mut wb), &TLVTag::Anonymous).unwrap();
+        schedule.supported_modes(ctx(SCHEDULE_ENABLED), ArrayAttributeRead::ReadAll(array)).unwrap();
+        let len = wb.get_tail();
+        let modes: TLVArray<ModeOptionStruct> = TLVArray::new(TLVElement::new(&buf[..len])).unwrap();
+        let modes: Vec<_> = modes
+            .iter()
+            .map(|m| {
+                let m = m.unwrap();
+                let tags: Vec<_> = m.mode_tags().unwrap().iter().map(|t| t.unwrap().value().unwrap()).collect();
+                (m.label().unwrap().to_owned(), m.mode().unwrap(), tags)
+            })
+            .collect();
+        use device_energy_management_mode::ModeTag;
+        assert_eq!(
+            modes,
+            [
+                ("Off".to_owned(), 0, vec![ModeTag::NoOptimization as u16]),
+                ("Schedule".to_owned(), 1, vec![ModeTag::DeviceOptimization as u16])
+            ]
+        );
+
+        let change = |schedule: &Schedule, mode: u8| {
+            let tlv = [0x15, 0x24, 0x00, mode, 0x18];
+            let mut buf = [0u8; 64];
+            let mut wb = WriteBuf::new(&mut buf);
+            let response = device_energy_management_mode::ChangeToModeResponseBuilder::new(
+                TLVWriteParent::new("test", &mut wb),
+                &TLVTag::Anonymous,
+            )
+            .unwrap();
+            schedule
+                .handle_change_to_mode(
+                    ctx(SCHEDULE_ENABLED),
+                    device_energy_management_mode::ChangeToModeRequest::new(TLVElement::new(&tlv)),
+                    response,
+                )
+                .unwrap();
+            let len = wb.get_tail();
+            device_energy_management_mode::ChangeToModeResponse::new(TLVElement::new(&buf[..len])).status().unwrap()
+        };
+        assert_eq!(change(&schedule, 0), 0);
+        assert_eq!(schedule.current_mode(ctx(SCHEDULE_ENABLED)).unwrap(), 0);
+        assert_eq!(change(&schedule, 1), 0);
+        assert_eq!(schedule.current_mode(ctx(SCHEDULE_ENABLED)).unwrap(), 1);
+        assert_eq!(change(&schedule, 2), 1, "no such mode");
+        assert_eq!(schedule.current_mode(ctx(SCHEDULE_ENABLED)).unwrap(), 1);
+        let unready = Schedule {
+            dataver: Dataver::new(0),
+            nest: Arc::new(Nest { bridge: crate::thermostat::bridge::tests::test_bridge() }),
+        };
+        assert_eq!(change(&unready, 0), 2, "a unit without its device bucket fails");
+    }
 
     fn code(result: Result<(), Error>) -> ErrorCode {
         result.expect_err("accepted").code()
@@ -1924,10 +2176,10 @@ mod tests {
         let keys = |dev: Fields, sh: Fields| {
             let all = switches(&nest(dev, sh));
             assert_eq!(
-                all[all.len() - 4..].iter().map(|s| (s.endpoint, s.key)).collect::<Vec<_>>(),
-                [(43, "schedule_enabled"), (44, "hold"), (46, "screen_always_on"), (47, "screen_brightness_auto")]
+                all[all.len() - 3..].iter().map(|s| (s.endpoint, s.key)).collect::<Vec<_>>(),
+                [(44, "hold"), (46, "screen_always_on"), (47, "screen_brightness_auto")]
             );
-            all[..all.len() - 4].iter().map(|s| (s.endpoint, s.key)).collect::<Vec<_>>()
+            all[..all.len() - 3].iter().map(|s| (s.endpoint, s.key)).collect::<Vec<_>>()
         };
         let common = [
             (10, "learning_mode"),
@@ -2038,7 +2290,8 @@ mod tests {
         });
         let switches = Switches { dataver: Dataver::new(0), nest: unit.clone(), all: switches(&unit) };
         let duration = HoldDuration { dataver: Dataver::new(0), nest: unit.clone() };
-        assert!(switches.on_off(ctx(SCHEDULE_ENABLED)).unwrap());
+        let schedule = Schedule { dataver: Dataver::new(0), nest: unit.clone() };
+        assert_eq!(schedule.current_mode(ctx(SCHEDULE_ENABLED)).unwrap(), 1);
         for (mode, minutes) in HOLD_MINUTES.iter().enumerate() {
             duration.set(mode as u8).unwrap();
             assert_eq!(unit.bridge.schedule_status().hold_minutes, *minutes);
@@ -2085,13 +2338,13 @@ mod tests {
         switches.handle_on(ctx(HOLD)).unwrap();
         assert!(unit.bridge.schedule_status().hold_until.unwrap() >= expiry + 60);
         assert!(switches.on_off(ctx(HOLD)).unwrap());
-        assert!(!switches.on_off(ctx(SCHEDULE_ENABLED)).unwrap());
-        switches.handle_off(ctx(SCHEDULE_ENABLED)).unwrap();
+        assert_eq!(schedule.current_mode(ctx(SCHEDULE_ENABLED)).unwrap(), 0);
+        schedule.set(0).unwrap();
         assert_eq!(unit.bridge.schedule_status().hold_until, None);
-        assert!(!switches.on_off(ctx(SCHEDULE_ENABLED)).unwrap());
+        assert_eq!(schedule.current_mode(ctx(SCHEDULE_ENABLED)).unwrap(), 0);
         switches.handle_on(ctx(HOLD)).unwrap();
         switches.handle_off(ctx(HOLD)).unwrap();
-        assert!(switches.on_off(ctx(SCHEDULE_ENABLED)).unwrap());
+        assert_eq!(schedule.current_mode(ctx(SCHEDULE_ENABLED)).unwrap(), 1);
         assert!(!switches.on_off(ctx(HOLD)).unwrap());
         assert!(changes.load(Ordering::SeqCst) > before);
         let before = changes.load(Ordering::SeqCst);
