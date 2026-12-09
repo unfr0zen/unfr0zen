@@ -132,9 +132,19 @@ const FIXED_WAKE_PATTERNS: &str = "etc/unfr0zen/wake-patterns";
 /// starts at the Ethernet header (EtherType at 12; IPv4's protocol at 23 and
 /// destination port at 36, IPv6's next header at 20 and destination port at
 /// 56), as nestlocal's Matter patterns do on every generation. nestlocal
-/// leaves room for them in its own list (matter/wake_patterns.rs).
+/// leaves room for them in its own list (matter/wake_patterns.rs). The gen 1's
+/// and gen 2's chip, with 7 patterns, takes the IPv4 line alone, leaving room
+/// for Matter's lookups.
 const SSH_WAKE_PATTERNS: &str = "0 0030800030 0000000000000000000000000800000000000000000000060000000000000000000000000016\n\
                                  0 0030100000000003 00000000000000000000000086dd0000000000000600000000000000000000000000000000000000000000000000000000000000000000000016\n";
+/// SSH's wake patterns for `target`'s chip.
+fn ssh_wake_patterns(target: Device) -> &'static str {
+    match target {
+        Device::Diamond | Device::J49 => SSH_WAKE_PATTERNS.split_inclusive('\n').next().unwrap_or_default(),
+        _ => SSH_WAKE_PATTERNS,
+    }
+}
+
 /// How the script starts nlsleepd, and the same with the library that adds
 /// nestlocal's Wi-Fi wake patterns to nlsleepd's preloaded (nestlocal puts it
 /// there: crates/nestlocal/src/matter/wake_patterns.rs). The loader goes on
@@ -1211,7 +1221,7 @@ pub fn set_up_with_screen<V: Volume>(
             tree.insert(WAKE_FILTER.into(), (std::mem::take(&mut options.wake_filter), 0o755));
         }
         if wake && options.ssh {
-            tree.insert(FIXED_WAKE_PATTERNS.into(), (SSH_WAKE_PATTERNS.as_bytes().to_vec(), 0o644));
+            tree.insert(FIXED_WAKE_PATTERNS.into(), (ssh_wake_patterns(target).as_bytes().to_vec(), 0o644));
             directories.push(("etc/unfr0zen".into(), 0o755));
         }
         if tree.contains_key(NLSLEEP) {
@@ -2202,7 +2212,14 @@ esac
             assert_eq!(volume.files[WAKE_FILTER].2, b"\x7fELF library");
             assert_eq!(
                 (volume.files[FIXED_WAKE_PATTERNS].1, volume.text(FIXED_WAKE_PATTERNS)),
-                (0o644, SSH_WAKE_PATTERNS.into())
+                (
+                    0o644,
+                    if target == Device::J49 {
+                        SSH_WAKE_PATTERNS.lines().next().unwrap().to_string() + "\n"
+                    } else {
+                        SSH_WAKE_PATTERNS.into()
+                    }
+                )
             );
             assert_eq!(volume.directories["etc/unfr0zen"], "0:0 755");
             assert!(volume.text(NLSLEEP).contains(" LD_PRELOAD=/nestlabs/lib/libwakefilter.so ${STARTDAEMON} "));

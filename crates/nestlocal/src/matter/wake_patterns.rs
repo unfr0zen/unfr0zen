@@ -302,10 +302,10 @@ mod tests {
     fn the_setup_s_ssh_patterns_leave_every_chip_within_its_count() {
         let addresses: Vec<Ipv6Addr> = [LINK_LOCAL, "fd00::1234:5678"].iter().map(|a| a.parse().unwrap()).collect();
         let instances = vec![INSTANCE.to_string()];
-        // nlsleepd's own and the chip's count: the gen 1's and gen 2's, the gen 3's and the E's.
-        for (generation, nlsleepd, chip) in [(2, 3, 7), (3, 4, 8), (4, 4, 8)] {
-            let listed = list(Budget::of(generation).less(2), MAC, &addresses, &instances).lines().count();
-            assert_eq!(nlsleepd + listed + 2, chip, "gen {generation}");
+        // nlsleepd's own, SSH's (IPv4 alone on the gen 1 and gen 2) and the chip's count.
+        for (generation, nlsleepd, ssh, chip) in [(2, 3, 1, 7), (3, 4, 2, 8), (4, 4, 2, 8)] {
+            let listed = list(Budget::of(generation).less(ssh), MAC, &addresses, &instances).lines().count();
+            assert_eq!(nlsleepd + listed + ssh, chip, "gen {generation}");
         }
     }
 }
