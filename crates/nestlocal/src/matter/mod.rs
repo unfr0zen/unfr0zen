@@ -73,7 +73,7 @@ use rs_matter::dm::devices::{
 use rs_matter::dm::endpoints;
 use rs_matter::dm::AttrChangeNotifier;
 use rs_matter::dm::HandlerContext;
-use rs_matter::dm::{Async, AsyncHandler, DataModel, Dataver, DeviceType, EmptyHandler, Endpoint, Node};
+use rs_matter::dm::{Async, AsyncHandler, DataModel, Dataver, DeviceType, EmptyHandler, Endpoint, Node, SemanticTag};
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::im::{InteractionModel, InteractionModelState};
 use rs_matter::pairing::DiscoveryCapabilities;
@@ -484,6 +484,11 @@ fn note_shape<S: rs_matter::persist::KvBlobStoreAccess>(
     if shape.themes {
         now.push_str(" theme-deployment:2");
     }
+    // Endpoints sharing a device type now also advertise the Descriptor
+    // TagList feature and attribute: a node already serving them, with its
+    // endpoints otherwise unchanged, needs controllers to read its
+    // descriptors again.
+    now.push_str(" tag-list:1");
     if std::fs::read_to_string(&path).is_ok_and(|before| before == now) {
         return false;
     }
@@ -937,6 +942,34 @@ const HEATING_THERMOSTAT: Endpoint<'static> = thermostat_endpoint!(Equipment::He
 const COOLING_THERMOSTAT: Endpoint<'static> = thermostat_endpoint!(Equipment::Cool);
 const THERMOSTAT_ENDPOINT: Endpoint<'static> = thermostat_endpoint!(Equipment::Both);
 
+/// This endpoint's `Descriptor::TagList` entry: a manufacturer-defined tag
+/// derived from the endpoint's own id, which is already unique node-wide and
+/// so, a fortiori, among whichever of the node's other endpoints share its
+/// device type, as Matter Core spec 9.5 requires. Always non-empty: deriving
+/// the tag, instead of looking it up in a table keyed by id, means no
+/// endpoint can be missed and silently advertise an empty `TagList` (exactly
+/// what `TC_DESC_2_2` fails) as new endpoints are added. No label: the
+/// `Fixed Label` cluster, already on every endpoint this is paired with,
+/// reports the endpoint's name instead, so `TagList` does not keep a third
+/// copy of it. Pair a call with [`desc::CLUSTER_TAG_LIST`] in place of the
+/// default `desc::DescHandler::CLUSTER`, or the tag is never reported.
+fn endpoint_tag(id: u16) -> &'static [SemanticTag<'static>] {
+    static TAGS: [SemanticTag<'static>; 256] = {
+        let mfg_code = Some(crate::update::package::VENDOR);
+        let mut tags = [SemanticTag { mfg_code, namespace_id: 0, tag: 0, label: None }; 256];
+        let mut i = 0;
+        while i < tags.len() {
+            tags[i].tag = i as u8;
+            i += 1;
+        }
+        tags
+    };
+    match TAGS.get(id as usize) {
+        Some(tag) => std::slice::from_ref(tag),
+        None => &[],
+    }
+}
+
 /// The node's endpoints, ascending.
 fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'static>> {
     let Shape { has_fan, equipment, hot_water, switches, themes, paired, heat_pump, boiler } = shape;
@@ -951,8 +984,9 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
         Endpoint::new(
             BACKPLATE,
             devices!(DEV_TYPE_TEMPERATURE_SENSOR),
-            clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, Backplate::CLUSTER, Labels::CLUSTER),
-        ),
+            clusters!(desc::CLUSTER_TAG_LIST, identify::CLUSTER, Backplate::CLUSTER, Labels::CLUSTER),
+        )
+        .with_tags(endpoint_tag(BACKPLATE)),
         Endpoint::new(
             BATTERY,
             devices!(DEV_TYPE_POWER_SOURCE),
@@ -965,30 +999,42 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
             devices!(DEV_TYPE_FAN),
             clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, Fan::CLUSTER, Labels::CLUSTER),
         ));
-        endpoints.push(Endpoint::new(
-            FAN_TIMER,
-            devices!(DEV_TYPE_MODE_SELECT),
-            clusters!(desc::DescHandler::CLUSTER, FanTimer::CLUSTER, Labels::CLUSTER),
-        ));
+        endpoints.push(
+            Endpoint::new(
+                FAN_TIMER,
+                devices!(DEV_TYPE_MODE_SELECT),
+                clusters!(desc::CLUSTER_TAG_LIST, FanTimer::CLUSTER, Labels::CLUSTER),
+            )
+            .with_tags(endpoint_tag(FAN_TIMER)),
+        );
     }
     if *paired {
-        endpoints.push(Endpoint::new(
-            extras::PAIRED_SENSOR,
-            devices!(DEV_TYPE_MODE_SELECT),
-            clusters!(desc::DescHandler::CLUSTER, TemperatureSource::CLUSTER, Labels::CLUSTER),
-        ));
+        endpoints.push(
+            Endpoint::new(
+                extras::PAIRED_SENSOR,
+                devices!(DEV_TYPE_MODE_SELECT),
+                clusters!(desc::CLUSTER_TAG_LIST, TemperatureSource::CLUSTER, Labels::CLUSTER),
+            )
+            .with_tags(endpoint_tag(extras::PAIRED_SENSOR)),
+        );
     }
     if external {
-        endpoints.push(Endpoint::new(
-            EXTERNAL_TEMPERATURE,
-            devices!(DEV_TYPE_MODE_SELECT),
-            clusters!(desc::DescHandler::CLUSTER, ExternalTemperature::CLUSTER, Labels::CLUSTER),
-        ));
-        endpoints.push(Endpoint::new(
-            TEMPERATURE_SOURCE,
-            devices!(DEV_TYPE_MODE_SELECT),
-            clusters!(desc::DescHandler::CLUSTER, TemperatureSource::CLUSTER, Labels::CLUSTER),
-        ));
+        endpoints.push(
+            Endpoint::new(
+                EXTERNAL_TEMPERATURE,
+                devices!(DEV_TYPE_MODE_SELECT),
+                clusters!(desc::CLUSTER_TAG_LIST, ExternalTemperature::CLUSTER, Labels::CLUSTER),
+            )
+            .with_tags(endpoint_tag(EXTERNAL_TEMPERATURE)),
+        );
+        endpoints.push(
+            Endpoint::new(
+                TEMPERATURE_SOURCE,
+                devices!(DEV_TYPE_MODE_SELECT),
+                clusters!(desc::CLUSTER_TAG_LIST, TemperatureSource::CLUSTER, Labels::CLUSTER),
+            )
+            .with_tags(endpoint_tag(TEMPERATURE_SOURCE)),
+        );
     }
     if *hot_water {
         endpoints.push(Endpoint::new(
@@ -1005,79 +1051,109 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
         ));
     }
     for switch in switches {
-        endpoints.push(Endpoint::new(
-            switch.endpoint,
-            devices!(DEV_TYPE_ON_OFF_PLUG_IN_UNIT),
-            clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, Switches::CLUSTER, Labels::CLUSTER),
-        ));
+        endpoints.push(
+            Endpoint::new(
+                switch.endpoint,
+                devices!(DEV_TYPE_ON_OFF_PLUG_IN_UNIT),
+                clusters!(desc::CLUSTER_TAG_LIST, identify::CLUSTER, Switches::CLUSTER, Labels::CLUSTER),
+            )
+            .with_tags(endpoint_tag(switch.endpoint)),
+        );
     }
     if *hot_water {
-        endpoints.push(Endpoint::new(
-            extras::HOT_WATER_BOOST,
-            devices!(DEV_TYPE_MODE_SELECT),
-            clusters!(desc::DescHandler::CLUSTER, HotWaterBoost::CLUSTER, Labels::CLUSTER),
-        ));
+        endpoints.push(
+            Endpoint::new(
+                extras::HOT_WATER_BOOST,
+                devices!(DEV_TYPE_MODE_SELECT),
+                clusters!(desc::CLUSTER_TAG_LIST, HotWaterBoost::CLUSTER, Labels::CLUSTER),
+            )
+            .with_tags(endpoint_tag(extras::HOT_WATER_BOOST)),
+        );
     }
     if *has_fan {
         for id in FAN_SCHEDULE..FAN_SCHEDULE + 3 {
-            endpoints.push(Endpoint::new(
-                id,
-                devices!(DEV_TYPE_MODE_SELECT),
-                clusters!(desc::DescHandler::CLUSTER, FanSchedule::CLUSTER, Labels::CLUSTER),
-            ));
+            endpoints.push(
+                Endpoint::new(
+                    id,
+                    devices!(DEV_TYPE_MODE_SELECT),
+                    clusters!(desc::CLUSTER_TAG_LIST, FanSchedule::CLUSTER, Labels::CLUSTER),
+                )
+                .with_tags(endpoint_tag(id)),
+            );
         }
     }
-    endpoints.push(Endpoint::new(
-        extras::HOLD_DURATION,
-        devices!(DEV_TYPE_MODE_SELECT),
-        clusters!(desc::DescHandler::CLUSTER, HoldDuration::CLUSTER, Labels::CLUSTER),
-    ));
+    endpoints.push(
+        Endpoint::new(
+            extras::HOLD_DURATION,
+            devices!(DEV_TYPE_MODE_SELECT),
+            clusters!(desc::CLUSTER_TAG_LIST, HoldDuration::CLUSTER, Labels::CLUSTER),
+        )
+        .with_tags(endpoint_tag(extras::HOLD_DURATION)),
+    );
     let screen = [extras::SCREEN_TIMEOUT, extras::SCREEN_BRIGHTNESS];
     for id in screen {
-        endpoints.push(Endpoint::new(
-            id,
-            devices!(DEV_TYPE_MODE_SELECT),
-            clusters!(desc::DescHandler::CLUSTER, Screen::CLUSTER, Labels::CLUSTER),
-        ));
+        endpoints.push(
+            Endpoint::new(
+                id,
+                devices!(DEV_TYPE_MODE_SELECT),
+                clusters!(desc::CLUSTER_TAG_LIST, Screen::CLUSTER, Labels::CLUSTER),
+            )
+            .with_tags(endpoint_tag(id)),
+        );
     }
     if *themes {
-        endpoints.push(Endpoint::new(
-            extras::THEME,
-            devices!(DEV_TYPE_MODE_SELECT),
-            clusters!(
-                desc::DescHandler::CLUSTER,
-                Screen::CLUSTER,
-                Labels::CLUSTER,
-                theme_deploy::CLUSTER,
-                theme_deploy::MAILBOX
-            ),
-        ));
+        endpoints.push(
+            Endpoint::new(
+                extras::THEME,
+                devices!(DEV_TYPE_MODE_SELECT),
+                clusters!(
+                    desc::CLUSTER_TAG_LIST,
+                    Screen::CLUSTER,
+                    Labels::CLUSTER,
+                    theme_deploy::CLUSTER,
+                    theme_deploy::MAILBOX
+                ),
+            )
+            .with_tags(endpoint_tag(extras::THEME)),
+        );
     }
     for id in heat_pump.endpoints() {
-        endpoints.push(Endpoint::new(
-            id,
-            devices!(DEV_TYPE_MODE_SELECT),
-            clusters!(desc::DescHandler::CLUSTER, HeatPumpSettings::CLUSTER, Labels::CLUSTER),
-        ));
+        endpoints.push(
+            Endpoint::new(
+                id,
+                devices!(DEV_TYPE_MODE_SELECT),
+                clusters!(desc::CLUSTER_TAG_LIST, HeatPumpSettings::CLUSTER, Labels::CLUSTER),
+            )
+            .with_tags(endpoint_tag(id)),
+        );
     }
     for id in [extras::LOCK_LOW, extras::LOCK_HIGH] {
-        endpoints.push(Endpoint::new(
-            id,
-            devices!(DEV_TYPE_MODE_SELECT),
-            clusters!(desc::DescHandler::CLUSTER, LockRange::CLUSTER, Labels::CLUSTER),
-        ));
+        endpoints.push(
+            Endpoint::new(
+                id,
+                devices!(DEV_TYPE_MODE_SELECT),
+                clusters!(desc::CLUSTER_TAG_LIST, LockRange::CLUSTER, Labels::CLUSTER),
+            )
+            .with_tags(endpoint_tag(id)),
+        );
     }
-    endpoints.push(Endpoint::new(
-        extras::MOTION_SENSOR,
-        devices!(DEV_TYPE_OCCUPANCY_SENSOR),
-        clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, Motion::CLUSTER, Labels::CLUSTER),
-    ));
-    if crate::device::current().proximity {
-        endpoints.push(Endpoint::new(
-            extras::APPROACH_SENSOR,
+    endpoints.push(
+        Endpoint::new(
+            extras::MOTION_SENSOR,
             devices!(DEV_TYPE_OCCUPANCY_SENSOR),
-            clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, Approach::CLUSTER, Labels::CLUSTER),
-        ));
+            clusters!(desc::CLUSTER_TAG_LIST, identify::CLUSTER, Motion::CLUSTER, Labels::CLUSTER),
+        )
+        .with_tags(endpoint_tag(extras::MOTION_SENSOR)),
+    );
+    if crate::device::current().proximity {
+        endpoints.push(
+            Endpoint::new(
+                extras::APPROACH_SENSOR,
+                devices!(DEV_TYPE_OCCUPANCY_SENSOR),
+                clusters!(desc::CLUSTER_TAG_LIST, identify::CLUSTER, Approach::CLUSTER, Labels::CLUSTER),
+            )
+            .with_tags(endpoint_tag(extras::APPROACH_SENSOR)),
+        );
     }
     if crate::device::current().light {
         endpoints.push(Endpoint::new(
@@ -1092,26 +1168,30 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
         (extras::LIVE_SUPPLY_LIMIT, boiler.live_supply),
     ];
     for (id, _) in selects.into_iter().filter(|&(_, offered)| offered) {
-        endpoints.push(Endpoint::new(
-            id,
-            devices!(DEV_TYPE_MODE_SELECT),
-            clusters!(desc::DescHandler::CLUSTER, FanSchedule::CLUSTER, Labels::CLUSTER),
-        ));
+        endpoints.push(
+            Endpoint::new(
+                id,
+                devices!(DEV_TYPE_MODE_SELECT),
+                clusters!(desc::CLUSTER_TAG_LIST, FanSchedule::CLUSTER, Labels::CLUSTER),
+            )
+            .with_tags(endpoint_tag(id)),
+        );
     }
     if boiler.telemetry {
         for &(id, _, _) in extras::BOILER_TEMPERATURES {
             let clusters: &'static [rs_matter::dm::Cluster<'static>] = if id == boiler::ENDPOINT {
                 clusters!(
-                    desc::DescHandler::CLUSTER,
+                    desc::CLUSTER_TAG_LIST,
                     identify::CLUSTER,
                     Backplate::CLUSTER,
                     Labels::CLUSTER,
                     boiler::CLUSTER
                 )
             } else {
-                clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, Backplate::CLUSTER, Labels::CLUSTER)
+                clusters!(desc::CLUSTER_TAG_LIST, identify::CLUSTER, Backplate::CLUSTER, Labels::CLUSTER)
             };
-            endpoints.push(Endpoint::new(id, devices!(DEV_TYPE_TEMPERATURE_SENSOR), clusters));
+            endpoints
+                .push(Endpoint::new(id, devices!(DEV_TYPE_TEMPERATURE_SENSOR), clusters).with_tags(endpoint_tag(id)));
         }
     }
     endpoints.sort_by_key(|e| e.id);
@@ -1938,6 +2018,53 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn endpoints_sharing_a_device_type_carry_distinct_non_empty_tags() {
+        let dev = crate::fields! {
+            "has_fan" => true,
+            "has_air_filter" => true,
+            "has_hot_water_control" => true,
+            "has_heat_pump" => true,
+            "has_aux_heat" => true,
+            "has_emer_heat" => true,
+        };
+        let sh = crate::fields! {"can_heat" => true, "can_cool" => true};
+        let shape = Shape::of(&nest(dev, sh));
+        let endpoints = endpoints_for(&shape, false, true);
+        let mut by_device_type: std::collections::HashMap<u16, Vec<&Endpoint>> = std::collections::HashMap::new();
+        for e in &endpoints {
+            if e.id == endpoints::ROOT_ENDPOINT_ID {
+                continue;
+            }
+            for dt in e.device_types {
+                by_device_type.entry(dt.dtype).or_default().push(e);
+            }
+        }
+        let mut sharing_a_device_type = 0;
+        for (dtype, group) in by_device_type {
+            if group.len() < 2 {
+                continue;
+            }
+            sharing_a_device_type += group.len();
+            let mut seen = std::collections::HashSet::new();
+            for e in group {
+                assert!(
+                    !e.semantic_tags.is_empty(),
+                    "endpoint {} (device type {dtype:#06x}) has an empty TagList",
+                    e.id
+                );
+                for tag in e.semantic_tags {
+                    assert!(
+                        seen.insert((tag.mfg_code, tag.namespace_id, tag.tag)),
+                        "endpoint {} repeats a sibling's tag (device type {dtype:#06x})",
+                        e.id
+                    );
+                }
+            }
+        }
+        assert!(sharing_a_device_type > 10, "this shape should exercise several duplicated device types");
     }
 
     #[test]
