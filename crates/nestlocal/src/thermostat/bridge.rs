@@ -168,8 +168,14 @@ impl Bridge {
         s.insert("hold".into(), schedule.hold_until.is_some().into());
         s.insert("hold_duration".into(), schedule.hold_minutes.into());
         s.insert("hold_until".into(), schedule.hold_until.map_or(Value::Null, Value::from));
-        if let Some((_, Some(reading))) = self.regulating() {
-            s.insert("current_temperature".into(), shown(Some(&reading.into())));
+        match self.regulating() {
+            None | Some(("backplate", _)) => {}
+            Some((_, Some(reading))) => {
+                s.insert("current_temperature".into(), tenth(Some(&reading.into())));
+            }
+            Some((_, None)) => {
+                s.insert("current_temperature".into(), tenth(sh.get("current_temperature")));
+            }
         }
         s
     }
@@ -394,6 +400,11 @@ pub fn shown(v: Option<&Value>) -> Value {
     num((c * 100.0).round() / 100.0)
 }
 
+/// A temperature (°C) to the tenth of a degree.
+fn tenth(v: Option<&Value>) -> Value {
+    number(v).map_or_else(|| shown(v), |c| num((c * 10.0).round() / 10.0))
+}
+
 /// A temperature as `shown`, within the range its number entity offers.
 /// Home Assistant refuses a state outside that range, and the unit's eco
 /// limits in Fahrenheit (40, 70 and 90 °F) fall just outside its Celsius
@@ -473,7 +484,8 @@ pub fn state(dev: &Fields, sh: &Fields) -> Fields {
     ] {
         s.insert(key.into(), on_screen(dev, sh.get(field)).map_or(Value::Null, num));
     }
-    s.insert("current_temperature".into(), shown(sh.get("current_temperature")));
+    let current = sh.get("current_temperature");
+    s.insert("current_temperature".into(), on_screen(dev, current).map_or_else(|| shown(current), num));
 
     let any = |stages: &[(&str, &str, &str, &str)]| stages.iter().any(|s| truthy(sh.get(s.1)));
     let action = if mode == "off" {
@@ -691,6 +703,8 @@ pub mod tests {
         assert_eq!(current(), json!(26.6), "nlclient regulates from the reading its shared bucket rounds away");
         sensor.set(26.73).unwrap();
         assert_eq!(current(), json!(26.7));
+        sensor.set(26.76).unwrap();
+        assert_eq!(current(), json!(26.8), "another sensor's to the tenth");
         b.store.merge("rcs_settings.S", &fields! {"active_rcs_sensors" => Vec::<Value>::new()}, 0, 0, true);
         assert_eq!(current(), json!(26.5), "the backplate chosen on the screen");
     }
@@ -765,7 +779,7 @@ pub mod tests {
                 &obj(json!({"temperature_scale": scale, "away_temperature_low": 19.98209})),
                 &obj(json!({"current_temperature": 19.87})),
             );
-            for (k, want) in [("current_temperature", 19.87), ("away_temperature_low", 19.98)] {
+            for (k, want) in [("current_temperature", 20.0), ("away_temperature_low", 19.98)] {
                 assert_eq!(s[k], num(want), "state {k} in {scale}");
             }
         }

@@ -1253,7 +1253,7 @@ mod tests {
             fields! {"target_temperature_type" => "heat", "target_temperature" => 21.38377, "current_temperature" => 18.2,
             "can_heat" => true, "can_cool" => false, "hvac_heater_state" => true, "hvac_fan_state" => true},
         );
-        assert_eq!(t.local_temperature(ctx(1)).unwrap(), Nullable::some(1820));
+        assert_eq!(t.local_temperature(ctx(1)).unwrap(), Nullable::some(1800));
         assert_eq!(t.occupied_heating_setpoint(ctx(1)).unwrap(), 2150);
         assert_eq!(t.unoccupied_heating_setpoint(ctx(1)).unwrap(), 1520);
         assert_eq!(t.unoccupied_cooling_setpoint(ctx(1)).unwrap(), 2800);
