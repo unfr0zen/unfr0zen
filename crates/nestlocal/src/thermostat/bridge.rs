@@ -435,11 +435,16 @@ pub(crate) fn radiant_hours(dev: &Fields) -> Option<u8> {
     (0..=5u8).find(|&hours| f64::from(hours) * 3600.0 == stored)
 }
 
-/// The backplate's reading as the unit shows temperatures: to the half
-/// degree in °C, the whole degree in °F, given in °C to the hundredth.
-/// The bucket's carries a few hundredths of noise on top of its steps.
+/// The backplate's reading as the unit shows it. The bucket's carries a
+/// few hundredths of noise on top of its steps.
 pub(crate) fn backplate_temperature(dev: &Fields) -> Option<f64> {
-    let celsius = number(dev.get("backplate_temperature"))?;
+    on_screen(dev, dev.get("backplate_temperature"))
+}
+
+/// A temperature as the unit's screen shows it: to the half degree in °C,
+/// the whole degree in °F, given in °C to the hundredth.
+fn on_screen(dev: &Fields, v: Option<&Value>) -> Option<f64> {
+    let celsius = number(v)?;
     let shown = if sprint(dev.get("temperature_scale")) == "F" {
         ((celsius * 1.8 + 32.0).round() - 32.0) / 1.8
     } else {
@@ -460,9 +465,14 @@ pub fn state(dev: &Fields, sh: &Fields) -> Fields {
         _ => "off",
     };
     s.insert("mode".into(), mode.into());
-    s.insert("target".into(), shown(sh.get("target_temperature")));
-    s.insert("target_low".into(), shown(sh.get("target_temperature_low")));
-    s.insert("target_high".into(), shown(sh.get("target_temperature_high")));
+    // The unit's own setpoints can sit between the steps its screen shows.
+    for (key, field) in [
+        ("target", "target_temperature"),
+        ("target_low", "target_temperature_low"),
+        ("target_high", "target_temperature_high"),
+    ] {
+        s.insert(key.into(), on_screen(dev, sh.get(field)).map_or(Value::Null, num));
+    }
     s.insert("current_temperature".into(), shown(sh.get("current_temperature")));
 
     let any = |stages: &[(&str, &str, &str, &str)]| stages.iter().any(|s| truthy(sh.get(s.1)));
@@ -753,9 +763,9 @@ pub mod tests {
         for scale in ["C", "F"] {
             let s = state(
                 &obj(json!({"temperature_scale": scale, "away_temperature_low": 19.98209})),
-                &obj(json!({"current_temperature": 19.87, "target_temperature": 18.59038})),
+                &obj(json!({"current_temperature": 19.87})),
             );
-            for (k, want) in [("current_temperature", 19.87), ("target", 18.59), ("away_temperature_low", 19.98)] {
+            for (k, want) in [("current_temperature", 19.87), ("away_temperature_low", 19.98)] {
                 assert_eq!(s[k], num(want), "state {k} in {scale}");
             }
         }
@@ -893,6 +903,21 @@ pub mod tests {
         assert_eq!(shown("F", 22.444), num(22.22));
         assert_eq!(shown("F", 22.556), num(22.78));
         assert_eq!(state(&Fields::new(), &Fields::new())["backplate_temperature"], Value::Null);
+    }
+
+    #[test]
+    fn the_targets_are_shown_in_the_units_steps() {
+        let targets = |scale: &str, sh: Value| {
+            let s = state(&obj(json!({"temperature_scale": scale})), &obj(sh));
+            [s["target"].clone(), s["target_low"].clone(), s["target_high"].clone()]
+        };
+        // Where a dial turned to 20, 19 and 24 °C stopped.
+        let dial =
+            json!({"target_temperature": 19.94, "target_temperature_low": 19.24, "target_temperature_high": 23.76});
+        assert_eq!(targets("C", dial.clone()), [num(20.0), num(19.0), num(24.0)]);
+        // 67.9 °F, 66.6 °F and 74.8 °F: 68 °F, 67 °F and 75 °F.
+        assert_eq!(targets("F", dial), [num(20.0), num(19.44), num(23.89)]);
+        assert_eq!(targets("C", json!({})), [Value::Null, Value::Null, Value::Null]);
     }
 
     #[test]

@@ -510,12 +510,12 @@ pub mod tests {
             "other",
             0,
             json!({"temperature_scale": "C", "current_humidity": 41}),
-            json!({"target_temperature_type": "heat", "target_temperature": 20.6, "hvac_heater_state": true}),
+            json!({"target_temperature_type": "heat", "target_temperature": 20.5, "hvac_heater_state": true}),
             Fields::new(),
         ))
         .unwrap();
         assert_eq!(second["state"]["mode"], "heat");
-        assert_eq!(second["state"]["target"], 20.6);
+        assert_eq!(second["state"]["target"], 20.5);
         assert_eq!(second["state"]["action"], "heating");
         assert_eq!(second["state"]["current_humidity"], 41);
     }
