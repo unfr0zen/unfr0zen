@@ -95,9 +95,10 @@ fn xloader(device: Device) -> &'static [u8] {
 }
 
 /// [`load_flasher`] as the stage `label`, from the unit's boot ROM on `port`,
-/// asked for first if it has left USB. A boot ROM that was on USB before the
-/// run can give up waiting as x-loader goes in: then it is asked for again,
-/// once.
+/// asked for first if it has left USB. A boot ROM can give up waiting as
+/// x-loader goes in (one on USB before the run, or one passing through as a
+/// unit that keeps restarting powers up): then it is asked for again, until
+/// `wait_usb` is up.
 pub(crate) fn load_flasher_from(
     progress: &mut dyn Progress,
     label: &str,
@@ -107,19 +108,19 @@ pub(crate) fn load_flasher_from(
     wait_usb: Duration,
     cancel: &CancelFlag,
 ) -> Result<(Vec<u8>, Flasher<Pipe>)> {
-    let mut retried = false;
+    let until = std::time::Instant::now() + wait_usb;
     loop {
         if !rom_present()? {
             progress.waiting(HOLD_BUTTON);
+            let left = until.saturating_duration_since(std::time::Instant::now());
             stage(progress, WAIT_USB_BOOT_STAGE, || {
-                usb::wait_device_for(&[Mode::Rom], wait_usb, Some(port), app_id(device), cancel)
+                usb::wait_device_for(&[Mode::Rom], left, Some(port), app_id(device), cancel)
             })?;
         }
         let mut in_rom = true;
         match stage(progress, label, || load_flasher(device, beside, &mut in_rom)) {
-            Err(error) if in_rom && !retried && rom_gone(seconds(2))? => {
+            Err(error) if in_rom && std::time::Instant::now() < until && rom_gone(seconds(2))? => {
                 log::info!("the boot ROM left USB before x-loader ran ({error}); asking for it again");
-                retried = true;
             }
             result => return result,
         }

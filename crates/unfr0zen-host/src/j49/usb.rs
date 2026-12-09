@@ -84,7 +84,9 @@ pub fn wait_device_for(
         if let Some(found) = found.into_iter().next() {
             return Ok(found);
         }
-        thread::sleep(Duration::from_millis(100));
+        // A boot ROM passing through on a power-up takes x-loader only for
+        // a moment after it enumerates.
+        thread::sleep(Duration::from_millis(if wanted.contains(&Mode::Rom) { 5 } else { 100 }));
     }
     let names: Vec<&str> = wanted.iter().map(|m| m.name()).collect();
     Err(Error::Timeout(format!("the OMAP unit did not enter {} mode", names.join("/"))))
