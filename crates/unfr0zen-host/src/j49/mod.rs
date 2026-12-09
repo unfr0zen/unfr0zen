@@ -815,10 +815,17 @@ pub(crate) fn run(
     private_dir(&run_dir)?;
     let log_dir = start_log(progress, &stamp)?;
     let mut hand_back = HandBack(vec![run_dir.clone(), log_dir]);
-    // Before the boot ROM is asked for: it waits on USB for seconds only.
-    let initramfs = stage(progress, "Build the setup bundle and the initramfs", || build_initramfs(config, &run_dir))?;
+    // Built while the unit is brought to its boot ROM, which is asked for at
+    // once; the ROM takes x-loader for a moment only, so it is built by then.
+    let (port, initramfs) = std::thread::scope(|scope| {
+        let building = scope.spawn(|| build_initramfs(config, &run_dir));
+        let found = find_unit(progress, config.wait_usb, unit, cancel);
+        let built = stage(progress, "Build the setup bundle and the initramfs", || {
+            building.join().unwrap_or_else(|_| Err(failure("building the initramfs panicked")))
+        });
+        Ok::<_, unfr0zen_core::Error>((found?.0, built?))
+    })?;
     let beside = payload(&initramfs)?;
-    let (port, _) = find_unit(progress, config.wait_usb, unit, cancel)?;
     progress.phase(Phase::Recovery);
     let (asic, mut flasher) = load_flasher_from(
         progress,
