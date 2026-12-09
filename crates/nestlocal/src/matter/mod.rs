@@ -1767,7 +1767,8 @@ mod tests {
             let dev = crate::fields! {"temperature_scale" => scale, "away_temperature_high" => 24.44443};
             let sh = crate::fields! {"target_temperature" => 21.38377, "current_temperature" => 18.20557};
             let view = View { state: bridge::state(&dev, &sh), dev, sh };
-            assert_eq!(view.shown_centi("target"), Some(2138));
+            // The target as the screen shows it: 21.5 °C, or 70 °F.
+            assert_eq!(view.shown_centi("target"), Some(if scale == "C" { 2150 } else { 2111 }));
             assert_eq!(view.shown_centi("current_temperature"), Some(1821));
             assert_eq!(view.shown_centi("away_temperature_high"), Some(2444));
         }

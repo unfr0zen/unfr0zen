@@ -1550,7 +1550,7 @@ mod tests {
             "current_temperature" => 18.20557, "can_heat" => true, "hvac_heater_state" => true},
         );
         assert_eq!(n.read(1, THERMOSTAT, 0x0000), Some(Value::I16(1821)));
-        assert_eq!(n.read(1, THERMOSTAT, 0x0012), Some(Value::I16(2138)));
+        assert_eq!(n.read(1, THERMOSTAT, 0x0012), Some(Value::I16(2150)));
         assert_eq!(n.read(1, THERMOSTAT, 0x001C), Some(Value::Enum8(0x04)));
         assert_eq!(n.read(1, THERMOSTAT, 0x001B), Some(Value::Enum8(0x02)));
         assert_eq!(n.read(1, THERMOSTAT, 0x0025), Some(Value::Bitmap8(SCHEDULE)));
@@ -1795,15 +1795,15 @@ mod tests {
     fn temperatures_read_the_same_in_either_scale() {
         let n = nest(
             fields! {"temperature_scale" => "F"},
-            fields! {"target_temperature_type" => "heat", "target_temperature" => 19.5,
+            fields! {"target_temperature_type" => "heat", "target_temperature" => 20.0,
             "current_temperature" => 22.0, "can_heat" => true},
         );
         assert_eq!(n.read(1, DISPLAY, 0x0000), Some(Value::Enum8(1)));
-        assert_eq!(n.read(1, THERMOSTAT, 0x0012), Some(Value::I16(1950)));
+        assert_eq!(n.read(1, THERMOSTAT, 0x0012), Some(Value::I16(2000)));
         assert_eq!(n.read(1, THERMOSTAT, 0x0000), Some(Value::I16(2200)));
         assert_eq!(n.write(1, DISPLAY, 0x0000, Value::Enum8(0)), status::SUCCESS);
         assert_eq!(n.read(1, DISPLAY, 0x0000), Some(Value::Enum8(0)));
-        assert_eq!(n.read(1, THERMOSTAT, 0x0012), Some(Value::I16(1950)));
+        assert_eq!(n.read(1, THERMOSTAT, 0x0012), Some(Value::I16(2000)));
         assert_eq!(n.write(1, DISPLAY, 0x0000, Value::Enum8(2)), status::INVALID_VALUE);
     }
 

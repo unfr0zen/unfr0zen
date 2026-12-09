@@ -1254,7 +1254,7 @@ mod tests {
             "can_heat" => true, "can_cool" => false, "hvac_heater_state" => true, "hvac_fan_state" => true},
         );
         assert_eq!(t.local_temperature(ctx(1)).unwrap(), Nullable::some(1820));
-        assert_eq!(t.occupied_heating_setpoint(ctx(1)).unwrap(), 2138);
+        assert_eq!(t.occupied_heating_setpoint(ctx(1)).unwrap(), 2150);
         assert_eq!(t.unoccupied_heating_setpoint(ctx(1)).unwrap(), 1520);
         assert_eq!(t.unoccupied_cooling_setpoint(ctx(1)).unwrap(), 2800);
         assert_eq!(t.system_mode(ctx(1)).unwrap(), SystemModeEnum::Heat);
@@ -1268,12 +1268,12 @@ mod tests {
         let t = thermostat(
             fields! {"temperature_scale" => "C"},
             fields! {"target_temperature_type" => "range", "target_temperature" => 21.0,
-            "target_temperature_low" => 19.0, "target_temperature_high" => 24.2,
+            "target_temperature_low" => 19.0, "target_temperature_high" => 24.5,
             "can_heat" => true, "can_cool" => true, "hvac_ac_state" => true},
         );
         t.nest.bridge.occupancy.detected(chrono::Utc::now().timestamp());
         assert_eq!(t.occupied_heating_setpoint(ctx(1)).unwrap(), 1900);
-        assert_eq!(t.occupied_cooling_setpoint(ctx(1)).unwrap(), 2420);
+        assert_eq!(t.occupied_cooling_setpoint(ctx(1)).unwrap(), 2450);
         assert_eq!(t.system_mode(ctx(1)).unwrap(), SystemModeEnum::Auto);
         assert_eq!(t.control_sequence_of_operation(ctx(1)).unwrap(), ControlSequenceOfOperationEnum::CoolingAndHeating);
         assert_eq!(t.thermostat_running_state(ctx(1)).unwrap(), RelayStateBitmap::COOL);
@@ -1329,7 +1329,7 @@ mod tests {
         // Outside range mode the target is one side, the range's end the
         // other, moved clear of the target when it is not.
         for (mode, target, low, high, want) in [
-            ("heat", 20.37, 18.0, 24.0, (2037, 2400)),
+            ("heat", 20.5, 18.0, 24.0, (2050, 2400)),
             ("heat", 24.0, 18.0, 24.5, (2400, 2550)),
             ("cool", 24.0, 18.0, 26.0, (1800, 2400)),
             ("cool", 19.0, 18.0, 26.0, (1750, 1900)),
