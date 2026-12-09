@@ -45,15 +45,17 @@ use rs_matter::dm::clusters::decl::thermostat as thermostat_cluster;
 use rs_matter::dm::clusters::decl::water_heater_management::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::water_heater_mode::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::{
-    fan_control, fixed_label, illuminance_measurement, mode_select, occupancy_sensing, on_off, power_source,
-    relative_humidity_measurement, temperature_measurement, thermostat_user_interface_configuration as ui_config,
-    water_heater_management, water_heater_mode,
+    device_energy_management, device_energy_management_mode, fan_control, fixed_label, illuminance_measurement,
+    mode_select, occupancy_sensing, on_off, power_source, relative_humidity_measurement, temperature_measurement,
+    thermostat_user_interface_configuration as ui_config, water_heater_management, water_heater_mode,
 };
 use rs_matter::dm::clusters::desc::{self, ClusterHandler as _};
 use rs_matter::dm::clusters::identify::{self, IdentifyAction, IdentifyHandler, IdentifyHooks};
 use rs_matter::dm::clusters::ota_req::{ClusterHandler as _, OtaRequestorHandler};
 // Every cluster's handler trait, for their CLUSTER constants.
 use rs_matter::dm::clusters::basic_info::BasicInfoConfig;
+use rs_matter::dm::clusters::decl::device_energy_management::ClusterHandler as _;
+use rs_matter::dm::clusters::decl::device_energy_management_mode::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::fan_control::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::fixed_label::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::illuminance_measurement::ClusterHandler as _;
@@ -67,8 +69,8 @@ use rs_matter::dm::clusters::decl::thermostat::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::thermostat_user_interface_configuration::ClusterHandler as _;
 use rs_matter::dm::clusters::net_comm::{NetworkType, Networks};
 use rs_matter::dm::devices::{
-    DEV_TYPE_FAN, DEV_TYPE_LIGHT_SENSOR, DEV_TYPE_MODE_SELECT, DEV_TYPE_OCCUPANCY_SENSOR, DEV_TYPE_OTA_REQUESTOR,
-    DEV_TYPE_POWER_SOURCE, DEV_TYPE_ROOT_NODE, DEV_TYPE_THERMOSTAT,
+    DEV_TYPE_DEVICE_ENERGY_MANAGEMENT, DEV_TYPE_FAN, DEV_TYPE_LIGHT_SENSOR, DEV_TYPE_MODE_SELECT,
+    DEV_TYPE_OCCUPANCY_SENSOR, DEV_TYPE_OTA_REQUESTOR, DEV_TYPE_POWER_SOURCE, DEV_TYPE_ROOT_NODE, DEV_TYPE_THERMOSTAT,
 };
 use rs_matter::dm::endpoints;
 use rs_matter::dm::AttrChangeNotifier;
@@ -91,9 +93,9 @@ use crate::logf;
 use crate::thermostat::bridge::{self, Bridge};
 
 use extras::{
-    Approach, Backplate, Battery, Display, ExternalTemperature, Fan, FanSchedule, FanTimer, HeatPump, HeatPumpSettings,
-    HoldDuration, HotWaterBoost, Humidity, Labels, Light, LockRange, Motion, Screen, Switch, Switches,
-    TemperatureSource,
+    Approach, Backplate, Battery, Display, EnergyManagement, ExternalTemperature, Fan, FanSchedule, FanTimer, HeatPump,
+    HeatPumpSettings, HoldDuration, HotWaterBoost, Humidity, Labels, Light, LockRange, Motion, Schedule, Screen,
+    Switch, Switches, TemperatureSource,
 };
 use thermostat::{Equipment, Thermostat};
 
@@ -1004,6 +1006,17 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
             ),
         ));
     }
+    endpoints.push(Endpoint::new(
+        extras::SCHEDULE_ENABLED,
+        devices!(DEV_TYPE_DEVICE_ENERGY_MANAGEMENT),
+        clusters!(
+            desc::DescHandler::CLUSTER,
+            identify::CLUSTER,
+            EnergyManagement::CLUSTER,
+            Schedule::CLUSTER,
+            Labels::CLUSTER
+        ),
+    ));
     for switch in switches {
         endpoints.push(Endpoint::new(
             switch.endpoint,
@@ -1160,6 +1173,7 @@ fn data_model<'a>(
         (FAN_SCHEDULE + 2, "Fan schedule end"),
         (water_heater::WATER_HEATER, "Hot water"),
         (extras::HOT_WATER_BOOST, "Hot water boost"),
+        (extras::SCHEDULE_ENABLED, "Schedule enabled"),
         (extras::HOLD_DURATION, "Hold duration"),
         (extras::SCREEN_TIMEOUT, "Screen timeout"),
         (extras::SCREEN_BRIGHTNESS, "Screen brightness"),
@@ -1357,6 +1371,19 @@ fn data_model<'a>(
             .chain(
                 |e, c| matches!(e, extras::LOCK_LOW | extras::LOCK_HIGH) && c == LockRange::CLUSTER.id,
                 Async(mode_select::HandlerAdaptor(LockRange {
+                    dataver: Dataver::new_rand(&mut rand),
+                    nest: nest.clone(),
+                })),
+            )
+            .chain(
+                |e, c| e == extras::SCHEDULE_ENABLED && c == EnergyManagement::CLUSTER.id,
+                Async(device_energy_management::HandlerAdaptor(EnergyManagement {
+                    dataver: Dataver::new_rand(&mut rand),
+                })),
+            )
+            .chain(
+                |e, c| e == extras::SCHEDULE_ENABLED && c == Schedule::CLUSTER.id,
+                Async(device_energy_management_mode::HandlerAdaptor(Schedule {
                     dataver: Dataver::new_rand(&mut rand),
                     nest: nest.clone(),
                 })),
