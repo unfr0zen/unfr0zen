@@ -140,6 +140,11 @@ fn numbers(version: &str) -> Vec<u32> {
     version.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect()
 }
 
+/// Whether `installed` is older than `version`, or unknown.
+pub fn older(installed: Option<&str>, version: &str) -> bool {
+    installed.is_none_or(|installed| numbers(installed) < numbers(version))
+}
+
 /// Whether the unit's settings carry over from `installed` to `version`: an
 /// update from 4.5 on, as Nest's updater offered. Software that is older,
 /// unknown or newer (a downgrade) needs a factory reset.
@@ -282,6 +287,14 @@ mod tests {
         assert!(!settings_carry_over(None, "5.9.4-5"), "unknown");
         assert!(!settings_carry_over(Some("5.9.4-5"), "4.0.1"), "a downgrade");
         assert!(!settings_carry_over(Some("5.9.4-5"), "5.8-8"), "a downgrade");
+    }
+
+    #[test]
+    fn unknown_software_counts_as_older() {
+        assert!(older(Some("5.9.1-6"), "5.9.4-5"));
+        assert!(older(Some("4.0.1"), "5.9.4-5"));
+        assert!(older(None, "5.9.4-5"));
+        assert!(!older(Some("5.9.4-5"), "5.9.4-5"));
     }
 
     #[test]

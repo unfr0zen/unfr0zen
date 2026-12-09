@@ -31,6 +31,23 @@ pub struct Release {
 
 /// The newest gen 2 software.
 pub const LATEST: &str = "5.9.4-5";
+/// The oldest gen 2 software the setup is verified on; before it, a setup
+/// installs the newest first or stops.
+pub const OLDEST_SUPPORTED: &str = "5.9.1-6";
+
+/// Each package's kernel (Stream/boot/uImage) by its SHA-256: the version of
+/// a slot whose root records none, as one written from a package does.
+const KERNELS: [(&str, &str); 9] = [
+    ("5.9.4-5", "bb5f1f92a9eaa336c6543ce210ef85423baf1dd16578808a8c9bfaf489b8e779"),
+    ("5.8-8", "3ecdbdc7f0ce9458dd65520d0f58dc5e380b55b1c6228b73ac15dc982d30b042"),
+    ("5.6.6-4", "5d4f6208337c1f2a1241e71224d3717f5bb66ee782c771933a19f4ebfdb160e3"),
+    ("5.5-5", "9ab5e7fb8beb05aaf9393da769c86dc4fcafe8bb40d75650aedf680a459ca7a8"),
+    ("5.2-6", "44d9f5ea08446e6c49e733f336aafd081df4fbfe4ab4146618fd77a18935a2da"),
+    ("5.1.8-3", "3c41b09821bd87ed77e5648ca138f3b1ef0e48f710266a4e476e30d8eea5ff38"),
+    ("4.5.1", "276bccdd385b832ea8e15a4033ef726b5f24bded38545ec549d56f81676289ed"),
+    ("4.0.7", "9f98cd7593a3dc24fe3b95eecb8e956853d1dfc74a108ec2a0ca74a792bc019b"),
+    ("4.0.1", "d6ecc2b7407ec20223b674f106b6df687f79b04427a133499e419784c16c137c"),
+];
 
 /// Every gen 2 package known, newest first.
 pub const RELEASES: [Release; 9] = [
@@ -80,6 +97,16 @@ pub const RELEASES: [Release; 9] = [
         sha256: "b79a9394525e37b2aaf15a3a8531e154cca18b3b24fc739e00295b60350ae4ff",
     },
 ];
+
+/// What a setup tells the person before it offers the newest software first.
+#[derive(Clone, Debug)]
+pub struct Outdated {
+    /// The unit's software, as Nest's updater recorded it; None when it did not.
+    pub installed: Option<String>,
+    pub latest: &'static str,
+    /// The update erases the unit's settings: they do not carry over.
+    pub factory_reset: bool,
+}
 
 /// What to install, and how.
 #[derive(Clone, Debug)]
@@ -139,10 +166,16 @@ fn unit_table(nand: &mut dyn Nand, slot: Slot) -> Result<Option<Vec<unfr0zen_cor
     Ok(finder.into_table())
 }
 
-/// The installed version, as the slot of `source` (the unit, or its backup) records it.
+/// The installed version in the slot of `source` (the unit, or its
+/// backup): as its root records it, else by its kernel.
 fn installed(source: &mut dyn Nand, slot: Slot) -> Result<Option<String>> {
     let (offset, length) = layout::slot_partition(slot);
-    stock::installed_version(source.read(offset / layout::PAGE, length / layout::PAGE)?)
+    if let Some(version) = stock::installed_version(source.read(offset / layout::PAGE, length / layout::PAGE)?)? {
+        return Ok(Some(version));
+    }
+    let Some(kernel) = unfr0zen_core::j49::kernel::read(source, slot, false)? else { return Ok(None) };
+    let sha = sha256_hex(&kernel);
+    Ok(KERNELS.iter().find(|(_, known)| *known == sha).map(|(version, _)| version.to_string()))
 }
 
 /// A step's ticks as the transfer of its blocks.
@@ -150,16 +183,21 @@ fn ticker(progress: &mut dyn Progress) -> impl FnMut(usize, usize) + '_ {
     move |done, total| progress.transfer((done * BLOCK) as u64, BLOCK as u64, (total * BLOCK) as u64)
 }
 
-/// Everything the unit's NAND takes; `source` is where the installed
-/// version is read (the backup, for a unit). The status line.
+/// Everything the unit's NAND takes; the installed version is read from
+/// `source` (a unit's backup) when given, else from `nand`. `standalone`:
+/// its own run, with its own phases; else inside a setup's Upgrade. The
+/// status line.
 fn install(
     progress: &mut dyn Progress,
     nand: &mut dyn Nand,
-    source: &mut dyn Nand,
+    source: Option<&mut dyn Nand>,
     package: &Package,
     factory_reset: bool,
+    standalone: bool,
 ) -> Result<String> {
-    progress.phase(Phase::Check);
+    if standalone {
+        progress.phase(Phase::Check);
+    }
     let env = stage(progress, "Read the U-Boot environment", || read_environment(nand))?;
     stock::check_model(&env)?;
     note(progress, &format!("Board: {}", env.get("nlmodel").unwrap_or_default()));
@@ -170,7 +208,10 @@ fn install(
         Some(table) => stock::check_layout(&table)?,
         None => return Err(failure(format!("{booted}'s kernel has no partition table to check the NAND's against"))),
     }
-    let version = stage(progress, &format!("Read the software version in {booted}"), || installed(source, booted))?;
+    let version = stage(progress, &format!("Read the software version in {booted}"), || match source {
+        Some(source) => installed(source, booted),
+        None => installed(nand, booted),
+    })?;
     note(progress, &format!("Installed software: {}", version.as_deref().unwrap_or("unknown")));
     let carry_over = stock::settings_carry_over(version.as_deref(), &package.version);
     let reset = factory_reset || !carry_over;
@@ -184,7 +225,9 @@ fn install(
             ),
         );
     }
-    progress.phase(Phase::SetUp);
+    if standalone {
+        progress.phase(Phase::SetUp);
+    }
     nand.unlock()?;
     // The slot not booted first: until the other is written, the unit still
     // boots one whole slot.
@@ -209,6 +252,50 @@ fn install(
     let changed = stage(progress, "Make the U-Boot environment stock", || stock::restore_environment(nand))?;
     note(progress, if changed { "U-Boot environment updated" } else { "U-Boot environment already stock" });
     Ok(format!("Nest {} installed{}", package.version, if reset { ", factory reset" } else { "" }))
+}
+
+/// In a setup's flasher session, before the setup: when the unit's software
+/// is older than the setup supports, or unknown, the newest written first if
+/// `offer` takes it, with no backup of its own (the setup's is the one);
+/// refused, the run stops.
+/// Whether it was written.
+pub(super) fn update_first(
+    config: &Config,
+    progress: &mut dyn Progress,
+    flasher: &mut dyn Nand,
+    backup: Option<&Path>,
+    offer: &mut dyn FnMut(&Outdated) -> bool,
+) -> Result<bool> {
+    let env = read_environment(flasher)?;
+    if env.device() != Some(Device::J49) || stock::check_model(&env).is_err() {
+        return Ok(false);
+    }
+    let booted = env.boot_order().map(|order| order[0]).unwrap_or(Slot::Root0);
+    let installed = match backup {
+        Some(path) => installed(&mut flasher::Image::new(fs::read(path)?, "backup")?, booted)?,
+        None => stage(progress, &format!("Read the software version in {booted}"), || installed(flasher, booted))?,
+    };
+    if !stock::older(installed.as_deref(), OLDEST_SUPPORTED) {
+        return Ok(false);
+    }
+    let factory_reset = !stock::settings_carry_over(installed.as_deref(), LATEST);
+    let outdated = Outdated { installed, latest: LATEST, factory_reset };
+    let shown = outdated.installed.clone().unwrap_or_else(|| "unknown".into());
+    if !offer(&outdated) {
+        return Err(failure(format!(
+            "Nest software {shown} is too old for the setup (it needs {OLDEST_SUPPORTED} or later); nothing was written"
+        )));
+    }
+    note(progress, &format!("Nest software {shown}: updating to {LATEST} first"));
+    let package = stage(progress, &format!("Get Nest software {LATEST}"), || package(&config.data_dir, LATEST))?;
+    let mut kept = match backup {
+        Some(path) => Some(flasher::Image::new(fs::read(path)?, "backup")?),
+        None => None,
+    };
+    progress.phase(Phase::Upgrade);
+    let line = install(progress, flasher, kept.as_mut().map(|image| image as &mut dyn Nand), &package, false, false)?;
+    progress.status(&line);
+    Ok(true)
 }
 
 /// Installs the request's software on the unit on USB. The status line.
@@ -238,7 +325,7 @@ pub fn run(config: &Config, request: &Request, progress: &mut dyn Progress, canc
         let line = super::nand::back_up_whole(&mut flasher, progress, &request.backup, &mut hand_back)?;
         progress.status(&line);
         let mut backup = flasher::Image::new(fs::read(&request.backup)?, "backup")?;
-        install(progress, &mut flasher, &mut backup, &package, request.factory_reset)
+        install(progress, &mut flasher, Some(&mut backup), &package, request.factory_reset, true)
     })();
     progress.phase(Phase::Restart);
     let reset = stage(progress, "Restart the unit", || flasher.reset());
@@ -257,8 +344,7 @@ pub fn run_image(config: &Config, request: &Request, image: &Path, progress: &mu
     })?;
     let name = image.display().to_string();
     let mut nand = flasher::Image::new(fs::read(image).map_err(|e| failure(format!("{name}: {e}")))?, &name)?;
-    let mut source = flasher::Image::new(nand.raw.clone(), &name)?;
-    let line = install(progress, &mut nand, &mut source, &package, request.factory_reset)?;
+    let line = install(progress, &mut nand, None, &package, request.factory_reset, true)?;
     fs::write(image, &nand.raw).map_err(|e| failure(format!("{name}: {e}")))?;
     let file_name = image.file_name().unwrap_or_default().to_string_lossy();
     fs::write(checksum_path(image), format!("{}  {file_name}\n", sha256_hex(&nand.raw)))?;
@@ -268,6 +354,12 @@ pub fn run_image(config: &Config, request: &Request, image: &Path, progress: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_release_has_its_kernel_known() {
+        let versions: Vec<&str> = KERNELS.iter().map(|(version, _)| *version).collect();
+        assert_eq!(versions, RELEASES.map(|release| release.version));
+    }
 
     #[test]
     fn every_release_is_a_gen_2_package_with_a_sha256() {

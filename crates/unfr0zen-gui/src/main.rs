@@ -648,6 +648,8 @@ struct App {
     logs: LogContext,
     /// The question a restore waits on before it writes, and where the answer goes.
     confirm: Option<(String, Sender<bool>)>,
+    /// The setup asks whether to update the unit's outdated Nest software first.
+    offer: Option<(stock::Outdated, Sender<bool>)>,
     /// The backup a click asked to delete, until the question is answered.
     delete: Option<PathBuf>,
     /// The restore-from-file dialog a click opened, and the channel its
@@ -720,6 +722,7 @@ impl Default for App {
             task: None,
             logs: LogContext::default(),
             confirm: None,
+            offer: None,
             delete: None,
             pending_image: None,
             sdp_wait: None,
@@ -1002,6 +1005,7 @@ impl App {
             Event::Waiting(message) => self.logs.waiting = Some(message),
             Event::Transfer { done, next, total } => self.on_transfer(done, next, total),
             Event::Confirm(question, reply) => self.confirm = Some((question, reply)),
+            Event::OfferUpdate(outdated, reply) => self.offer = Some((outdated, reply)),
             Event::Phase(phase) => {
                 self.close_phase(true);
                 self.logs.phases.push(PhaseRow { phase, started: Instant::now(), done: None });
@@ -1166,6 +1170,8 @@ impl App {
             self.quit_ui(ctx);
         } else if self.confirm.is_some() {
             self.confirm_ui(ctx);
+        } else if self.offer.is_some() {
+            self.offer_ui(ctx);
         } else if self.sdp_wait.is_some() {
             self.sdp_ui(ctx);
         } else if self.delete.is_some() {
@@ -2233,6 +2239,42 @@ impl App {
             .inner;
         if let Some(yes) = answer {
             if let Some((_, reply)) = self.confirm.take() {
+                let _ = reply.send(yes);
+            }
+        }
+    }
+
+    /// The setup's offer to update a gen 2's Nest software, too old for it,
+    /// first; Cancel stops the run.
+    fn offer_ui(&mut self, ctx: &egui::Context) {
+        let Some((outdated, _)) = &self.offer else { return };
+        let installed = outdated.installed.as_deref().unwrap_or(tr!("update_first.unknown"));
+        let text = tr!("update_first.versions", installed = installed, oldest = stock::OLDEST_SUPPORTED);
+        let reset = match outdated.factory_reset {
+            true => tr!("update_first.reset", latest = outdated.latest),
+            false => tr!("update_first.kept", latest = outdated.latest),
+        };
+        let answer = backdrop::modal(ctx, "offer_update")
+            .show(ctx, |ui| {
+                ui.set_max_width(360.0);
+                dialog_title(ui, tr!("update_first.title"));
+                ui.add(egui::Label::new(text).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(reset).color(MUTED)).wrap());
+                let mut answer = None;
+                ui.horizontal(|ui| {
+                    if setup::page_button(ui, tr!("update_first.skip"), Look::Secondary, true).clicked() {
+                        answer = Some(false);
+                    }
+                    let update = tr!("update_first.update", latest = outdated.latest);
+                    if setup::page_button(ui, &update, Look::Primary, true).clicked() {
+                        answer = Some(true);
+                    }
+                });
+                answer
+            })
+            .inner;
+        if let Some(yes) = answer {
+            if let Some((_, reply)) = self.offer.take() {
                 let _ = reply.send(yes);
             }
         }
@@ -3366,6 +3408,10 @@ mod tests {
         card.on_event(Event::Begin("Back up NAND".into()));
         card.on_transfer(210 << 20, 16 << 20, 512 << 20);
         dialog("10-run-card", &mut card);
+        let mut offer = App::default();
+        let outdated = stock::Outdated { installed: Some("4.0.1".into()), latest: stock::LATEST, factory_reset: true };
+        offer.on_event(Event::OfferUpdate(outdated, std::sync::mpsc::channel().0));
+        dialog("11-update-first", &mut offer);
     }
 
     /// The README's and the website's screenshots, as bare windows at 2x in

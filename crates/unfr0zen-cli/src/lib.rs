@@ -191,6 +191,22 @@ fn parse_device(value: &str) -> Result<Device, String> {
     }
 }
 
+/// Asks on the terminal whether to update a gen 2's Nest software, too old
+/// for the setup, first; no stops the run.
+fn ask_update(outdated: &stock::Outdated) -> bool {
+    let installed = outdated.installed.as_deref().unwrap_or("unknown");
+    let settings = if outdated.factory_reset { "resets" } else { "keeps" };
+    ui::waiting(&format!(
+        "Nest software too old: {installed} installed, {} or later needed; {} {settings} settings",
+        stock::OLDEST_SUPPORTED,
+        outdated.latest
+    ));
+    print!("⠿ Update to {}? No cancels the setup [y/N]: ", outdated.latest);
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).is_ok() && matches!(answer.trim(), "y" | "Y" | "yes")
+}
+
 /// Asks on the terminal before a restore overwrites NAND.
 fn confirm_restore(what: &str) -> bool {
     ui::waiting(what);
@@ -345,7 +361,7 @@ pub fn main() {
     let result = match &args.command {
         None => match &args.nand_image {
             Some(image) => unfr0zen_host::j49::run_image(&config, image, &mut progress),
-            None => run(&config, &mut progress, &cancel),
+            None => run(&config, &mut progress, &cancel, &mut ask_update),
         },
         Some(Command::Sensors { .. } | Command::Nlclient { .. }) => unreachable!("handled before USB setup"),
         Some(Command::Uboot) => boot::uboot(config.wait_usb, config.omap, &mut progress),

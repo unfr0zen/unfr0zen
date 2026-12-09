@@ -313,6 +313,7 @@
   "setup.review_title": "Ready to set up",
   "setup.ring_backing_up": "Backing up",
   "setup.ring_setting_up": "Setting up",
+  "setup.ring_upgrading": "Upgrading",
   "setup.ring_stopped": "Stopped",
   "setup.running_about": "Keep it plugged in. You can leave this page.",
   "setup.running_title": "Setting up your thermostat",
@@ -353,6 +354,7 @@
   "setup.phase.download_mode": "Waiting for download mode",
   "setup.phase.recovery": "Starting recovery",
   "setup.phase.backup": "Backing up",
+  "setup.phase.upgrade": "Upgrading your thermostat",
   "setup.phase.check": "Checking your thermostat",
   "setup.phase.prepare": "Preparing new features",
   "setup.phase.setup": "Setting up",
@@ -369,5 +371,12 @@
   "setup.ssh_login": "Log in afterwards from a terminal with:",
   "setup.ssh_address": "<thermostat's IP address>",
   "setup.ssh_needs_secret": "Choose a key, or allow password login, to continue.",
-  "setup.radio_warning": "A wireless Nest Heat Link can no longer connect to this thermostat."
+  "setup.radio_warning": "A wireless Nest Heat Link can no longer connect to this thermostat.",
+  "update_first.kept": "Updating to {latest} keeps settings and schedule.",
+  "update_first.reset": "Updating to {latest} resets settings and schedule.",
+  "update_first.skip": "Cancel setup",
+  "update_first.title": "Nest software too old",
+  "update_first.unknown": "unknown",
+  "update_first.update": "Update to {latest}",
+  "update_first.versions": "Installed: {installed}\nNeeded: {oldest} or later"
 }

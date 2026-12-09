@@ -794,13 +794,15 @@ fn check(config: &Config) -> Result<()> {
 /// Runs the recovery from whatever mode the unit is in, as the diamond3's
 /// does: run records under `work_dir`, the run log, the final status line.
 /// With `backup`, the whole NAND is backed up there first, through the same
-/// flasher.
+/// flasher. A gen 2 whose Nest software is older than the newest is offered
+/// the newest first (`offer`), from that backup.
 pub(crate) fn run(
     config: &Config,
     progress: &mut dyn Progress,
     unit: Unit,
     cancel: &CancelFlag,
     backup: Option<&Path>,
+    offer: &mut dyn FnMut(&stock::Outdated) -> bool,
 ) -> Result<String> {
     let usb = unit.device;
     check(config)?;
@@ -828,15 +830,18 @@ pub(crate) fn run(
         cancel,
     )?;
     let silicon = omap::silicon(&asic, flasher.idcode);
-    if let Some(out) = backup {
-        progress.phase(Phase::Backup);
-        match nand::back_up_whole(&mut flasher, progress, out, &mut hand_back) {
-            Ok(line) => progress.status(&line),
-            Err(error) => {
-                let _ = stage(progress, "Restart the unit", || flasher.reset());
-                return Err(error);
-            }
+    let before = (|| -> Result<()> {
+        if let Some(out) = backup {
+            progress.phase(Phase::Backup);
+            let line = nand::back_up_whole(&mut flasher, progress, out, &mut hand_back)?;
+            progress.status(&line);
         }
+        stock::update_first(config, progress, &mut flasher, backup, offer)?;
+        Ok(())
+    })();
+    if let Err(error) = before {
+        let _ = stage(progress, "Restart the unit", || flasher.reset());
+        return Err(error);
     }
     let outcome = route_unit(progress, config, usb, &silicon, flasher, initramfs.len(), &port, &run_dir)?;
     finish(progress, config, &run_dir, &outcome, Some(&port))

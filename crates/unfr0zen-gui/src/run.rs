@@ -34,6 +34,9 @@ pub enum Event {
     },
     /// The job waits for a yes or no to the question before it writes.
     Confirm(String, Sender<bool>),
+    /// The setup waits to hear whether to update the unit's outdated Nest
+    /// software first.
+    OfferUpdate(stock::Outdated, Sender<bool>),
     /// A setup run entered this phase; the one before it is done.
     Phase(Phase),
     /// The run finished: the final status, or the error text.
@@ -86,7 +89,13 @@ impl Run {
     /// The recovery flow that sets up the unit, with the whole NAND backed
     /// up to `backup` first, in the same recovery session.
     pub fn start(config: Config, backup: Option<PathBuf>) -> Self {
-        Self::spawn(move |progress, _, cancel| run_after_backup(&config, backup.as_deref(), progress, &cancel))
+        Self::spawn(move |progress, tx, cancel| {
+            let mut offer = |outdated: &stock::Outdated| {
+                let (answer, reply) = mpsc::channel();
+                tx.send(Event::OfferUpdate(outdated.clone(), answer)).is_ok() && reply.recv().unwrap_or(false)
+            };
+            run_after_backup(&config, backup.as_deref(), progress, &cancel, &mut offer)
+        })
     }
 
     /// A whole-NAND backup or restore.
