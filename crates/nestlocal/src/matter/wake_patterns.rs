@@ -8,9 +8,9 @@
 //!   multicast, which no pattern of nlsleepd's matches: a DNS-SD query for
 //!   the unit's operational instance (mDNS, UDP 5353), and an IPv6 neighbour
 //!   solicitation for one of its addresses. The chips answer ARP themselves.
-//!   The gen 1's and gen 2's WL127x wakes the unit for a solicitation, but
-//!   only counts a matched mDNS query and sleeps on: it answers those on its
-//!   own wakes.
+//!   The gen 1's and gen 2's WL127x passes a multicast frame to the patterns
+//!   only for a group the unit has joined: the kernel joins the solicited-node
+//!   groups, and nestlocal the mDNS groups with Matter.
 //!
 //! nestlocal lists a pattern for each in `LIST`, and the library preloaded
 //! into nlsleepd (platform/common/wakefilter, which the app installs
@@ -44,8 +44,6 @@ pub struct Budget {
     length: usize,
     /// The list carries Matter's port: nlsleepd cannot.
     matter_port: bool,
-    /// The chip wakes the unit for a matched mDNS query.
-    queries: bool,
 }
 
 impl Budget {
@@ -53,10 +51,10 @@ impl Budget {
         match generation {
             // The gen 1's and gen 2's WL127x takes 7 patterns of up to 91 bytes;
             // nlsleepd sets 3: the Wi-Fi rekey and the broker's connection twice.
-            1 | 2 => Budget { patterns: 4, length: 91, matter_port: true, queries: false },
+            1 | 2 => Budget { patterns: 4, length: 91, matter_port: true },
             // The gen 3's BCM43340 takes 8 of up to 128; nlsleepd sets 4: the
             // rekey, the broker's connection, Matter's port over IPv4 and IPv6.
-            _ => Budget { patterns: 4, length: 128, matter_port: false, queries: true },
+            _ => Budget { patterns: 4, length: 128, matter_port: false },
         }
     }
 
@@ -165,7 +163,7 @@ pub fn list(budget: Budget, mac: [u8; 6], addresses: &[Ipv6Addr], instances: &[S
             patterns.push(neighbour_solicitation(address));
         }
     }
-    let instances: Vec<&String> = instances.iter().filter(|i| budget.queries && i.len() == INSTANCE_LEN).collect();
+    let instances: Vec<&String> = instances.iter().filter(|i| i.len() == INSTANCE_LEN).collect();
     let free = budget.patterns.saturating_sub(patterns.len());
     if !instances.is_empty() && instances.len() * 2 <= free {
         for instance in instances {
@@ -284,10 +282,11 @@ mod tests {
     }
 
     #[test]
-    fn a_gen_2_lists_matter_s_port_and_the_solicitation_its_chip_wakes_for() {
+    fn a_gen_2_lists_matter_s_port_first_then_the_lookups_that_fit() {
         let all = lines_for(2, &[LINK_LOCAL], &[INSTANCE]);
-        assert_eq!(all.len(), 3);
+        assert_eq!(all.len(), 4);
         assert_eq!(bytes(&all[2])[..3], [0x33, 0x33, 0xff].map(Some));
+        assert_eq!(bytes(&all[3])[..6], [0x33, 0x33, 0, 0, 0, 0xfb].map(Some));
         let (v4, v6) = (bytes(&all[0]), bytes(&all[1]));
         assert_eq!(v4[..6], MAC.map(Some));
         assert_eq!((v4[12], v4[13], v4[23]), (Some(0x08), Some(0x00), Some(17)));
