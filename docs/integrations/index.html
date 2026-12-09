@@ -87,7 +87,7 @@
                     </tbody>
                 </table>
             </div>
-            <p>The thermostat connects over Wi-Fi to your MQTT broker (the Mosquitto add-on, for example); Home Assistant's MQTT integration discovers and controls it there. The broker is the only intermediary. Port 1883, or 8883 with TLS; a password needs a user; a CA certificate turns on TLS.</p>
+            <p>The thermostat connects over Wi-Fi to your MQTT broker (the Mosquitto add-on, for example); Home Assistant's MQTT integration discovers and controls it there. The broker is the only intermediary. Port 1883, or 8883 with TLS; a password needs a user; a CA certificate turns on TLS. It speaks MQTT 5, and 3.1.1 to a broker without it.</p>
             <h3>Names in Home Assistant</h3>
             <p>Home Assistant shows the thermostat as a device named <b>Nest Thermostat</b>, with entity IDs like <code>climate.nestlocal_&lt;serial&gt;_thermostat</code>. A device name and an entity ID root replace them:</p>
             <ul>
