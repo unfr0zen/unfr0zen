@@ -613,7 +613,7 @@ async fn numeric_boost_discovery_retires_legacy_control_types() {
     let (mut conn, _) = listener.accept().await.unwrap();
     let mut buf = bytes::BytesMut::new();
     client::tests::read_packet(&mut conn, &mut buf).await;
-    tokio::io::AsyncWriteExt::write_all(&mut conn, &[0x20, 2, 0, 0]).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut conn, client::tests::CONNACK).await.unwrap();
     let (_, payload, retain) =
         published(&mut conn, &mut buf, |t, _| t == "homeassistant/number/nestlocal_s/opentherm_supply_limit/config")
             .await;
@@ -675,7 +675,7 @@ async fn a_new_root_removes_the_entities_then_announces_them_again() {
     let (mut conn, _) = listener.accept().await.unwrap();
     let mut buf = bytes::BytesMut::new();
     client::tests::read_packet(&mut conn, &mut buf).await; // CONNECT
-    tokio::io::AsyncWriteExt::write_all(&mut conn, &[0x20, 2, 0, 0]).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut conn, client::tests::CONNACK).await.unwrap();
 
     let climate = "homeassistant/climate/nestlocal_s/thermostat/config";
     let (_, payload, retain) = published(&mut conn, &mut buf, |t, _| t == climate).await;
@@ -725,7 +725,7 @@ async fn bridge_over_a_loopback_broker() {
     let (mut conn, _) = listener.accept().await.unwrap();
     let mut buf = bytes::BytesMut::new();
     client::tests::read_packet(&mut conn, &mut buf).await; // CONNECT
-    tokio::io::AsyncWriteExt::write_all(&mut conn, &[0x20, 2, 0, 0]).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut conn, client::tests::CONNACK).await.unwrap();
 
     // On connecting: availability (offline: no nlclient to vouch for the
     // unit), discovery and the state, all retained.

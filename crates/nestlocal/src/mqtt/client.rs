@@ -1,7 +1,9 @@
-//! A small MQTT 3.1.1 client: what the bridge needs and nothing more. One
-//! connection with a retained will, QoS 0 and 1 publishes, QoS 1
-//! subscriptions, a keepalive ping, and a reconnect every 10 s while the
-//! broker cannot be reached. The unit sleeps, and the ping timer and TCP's
+//! A small MQTT 5 client that falls back to 3.1.1: what the bridge needs
+//! and nothing more. One connection with a retained will, QoS 0 and 1
+//! publishes, QoS 1 subscriptions, a keepalive ping, and a reconnect every
+//! 10 s while the broker cannot be reached. A broker that refuses MQTT 5,
+//! or hangs up before its CONNACK, is dialled again at once with 3.1.1,
+//! kept for as long as nestlocal runs. The unit sleeps, and the ping timer and TCP's
 //! retransmissions stop with it, so a broker that dropped the connection
 //! while the unit slept is found out on a wake (woke): by the wall clock, or
 //! by a ping the unit stays awake for. A wake while disconnected dials at
@@ -31,11 +33,29 @@ const WAKE_PING: Duration = Duration::from_secs(10 * 60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// SUBACK's control packet type, the high nibble of its fixed header.
 const SUBACK: u8 = 9;
-/// The SUBACK return code for a filter the broker refused (MQTT 3.1.1, 3.9.3).
+/// DISCONNECT's control packet type: an MQTT 5 broker ending the session.
+const DISCONNECT: u8 = 14;
+/// The lowest SUBACK return code for a filter the broker refused (MQTT
+/// 3.1.1, 3.9.3; MQTT 5, 3.9.3).
 const SUBSCRIPTION_REFUSED: u8 = 0x80;
 /// The largest packet taken from the broker, far above any command or
-/// weather reading: a bigger one ends the session before it is buffered.
+/// weather reading. An MQTT 5 broker is told and drops a bigger message;
+/// from a 3.1.1 broker one ends the session before it is buffered.
 const MAX_PACKET: usize = 256 << 10;
+/// How long an MQTT 5 broker keeps the session (the subscriptions and the
+/// QoS 1 commands queued meanwhile) once the connection is gone. A unit
+/// left alone wakes about every 30 minutes and dials again; commands older
+/// than this are dropped rather than applied late.
+const SESSION_EXPIRY: Duration = KEEPALIVE;
+/// How long an MQTT 5 broker waits after the connection is gone before it
+/// publishes the will: a reconnect within it leaves the unit online.
+const WILL_DELAY: Duration = Duration::from_secs(60);
+// The MQTT 5 properties this client sends or reads (MQTT 5, 2.2.2.2).
+const SESSION_EXPIRY_INTERVAL: u8 = 0x11;
+const SERVER_KEEP_ALIVE: u8 = 0x13;
+const WILL_DELAY_INTERVAL: u8 = 0x18;
+const REASON_STRING: u8 = 0x1F;
+const MAXIMUM_PACKET_SIZE: u8 = 0x27;
 const RETRY: Duration = Duration::from_secs(10);
 /// A ping sent on a wake and still unanswered after this long awake means
 /// the connection is gone: the unit stays awake for the answer, which takes
@@ -151,6 +171,8 @@ pub struct Connection {
     stats: Arc<Stats>,
     /// The session ended on a Redial: no RETRY wait.
     redial: bool,
+    /// Dials with MQTT 5; false once the broker refused it.
+    v5: bool,
 }
 
 fn unix_now() -> u64 {
@@ -179,7 +201,20 @@ impl Client {
                 dial_now: dial_now.clone(),
                 stats: stats.clone(),
             },
-            Connection { broker, options, rx, connected, sent, heard, pinged, awake, dial_now, stats, redial: false },
+            Connection {
+                broker,
+                options,
+                rx,
+                connected,
+                sent,
+                heard,
+                pinged,
+                awake,
+                dial_now,
+                stats,
+                redial: false,
+                v5: true,
+            },
         )
     }
 
@@ -339,16 +374,35 @@ impl Connection {
     async fn session(&mut self, handler: &impl Handler) -> std::io::Result<()> {
         let stream = self.connect().await?;
         let (mut rd, mut wr) = tokio::io::split(stream);
-        wr.write_all(&connect_packet(&self.options)).await?;
+        let v5 = self.v5;
+        wr.write_all(&connect_packet(&self.options, v5)).await?;
         self.sent.store(unix_now(), Ordering::Relaxed);
         let mut buf = BytesMut::with_capacity(4096);
         let connack = tokio::time::timeout(CONNECT_TIMEOUT, next_packet(&mut rd, &mut buf))
             .await
-            .map_err(|_| std::io::Error::other("no CONNACK"))??;
-        match connack {
-            (0x20, body) if body.len() >= 2 && body[1] == 0 => {}
-            (0x20, body) if body.len() >= 2 => return Err(std::io::Error::other(refused(body[1]))),
+            .map_err(|_| std::io::Error::other("no CONNACK"))?;
+        let connack = match connack {
+            Err(_) if v5 => return Err(self.fall_back()),
+            connack => connack?,
+        };
+        let keepalive = match connack {
+            // A 3.1.1 broker answers MQTT 5 with its return code 1.
+            (0x20, body) if v5 && body.len() >= 2 && matches!(body[1], 1 | 0x84) => return Err(self.fall_back()),
+            (0x20, body) if v5 && body.len() >= 2 => {
+                let props = properties(&body[2..]).ok_or_else(|| std::io::Error::other("malformed CONNACK"))?.0;
+                if body[1] != 0 {
+                    return Err(std::io::Error::other(format!("refused: {}", explain(body[1], &props))));
+                }
+                server_keepalive(&props)
+            }
+            (0x20, body) if body.len() >= 2 && body[1] == 0 => KEEPALIVE,
+            (0x20, body) if body.len() >= 2 => {
+                return Err(std::io::Error::other(format!("refused: {}", reason(body[1]))))
+            }
             _ => return Err(std::io::Error::other("expected CONNACK")),
+        };
+        if keepalive < KEEPALIVE {
+            logf!("mqtt: {}: the broker wants a ping every {} s", self.broker.url, keepalive.as_secs());
         }
         self.heard.store(unix_now(), Ordering::Relaxed);
         self.connected.store(true, Ordering::Relaxed);
@@ -356,7 +410,7 @@ impl Connection {
         self.stats.connects.fetch_add(1, Ordering::Relaxed);
         handler.connected();
 
-        let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + KEEPALIVE, KEEPALIVE);
+        let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + keepalive, keepalive);
         let mut awaiting_pong = false;
         // The filter each outstanding SUBSCRIBE asked for, by packet id, so a refusal names it.
         // Emptied as the SUBACKs arrive; the bridge subscribes a handful of times per session.
@@ -364,6 +418,8 @@ impl Connection {
         // A ping from woke's answer is due by then, the unit held awake for it.
         let mut answer_due: Option<tokio::time::Instant> = None;
         let mut next_id: u16 = 0;
+        // Packets read with the CONNACK, handled before the next read.
+        let mut read_ahead = !buf.is_empty();
         loop {
             tokio::select! {
                 Some(request) = self.rx.recv() => {
@@ -383,12 +439,14 @@ impl Connection {
                             if let Request::Subscribe { filter } = &request {
                                 subscribing.push((next_id, filter.clone()));
                             }
-                            wr.write_all(&encode(request, next_id)).await?;
+                            wr.write_all(&encode(request, next_id, v5)).await?;
                         }
                     }
                     self.sent.store(unix_now(), Ordering::Relaxed);
                 }
-                read = rd.read_buf(&mut buf) => {
+                read = async {
+                    if std::mem::take(&mut read_ahead) { Ok(buf.len()) } else { rd.read_buf(&mut buf).await }
+                } => {
                     if read? == 0 {
                         return Err(std::io::Error::other("connection closed by the broker"));
                     }
@@ -399,7 +457,7 @@ impl Connection {
                         answer_due = None;
                         self.awake.store(false, Ordering::Relaxed);
                         if header >> 4 == 3 {
-                            let (topic, payload, id) = parse_publish(header, &body)?;
+                            let (topic, payload, id) = parse_publish(header, &body, v5)?;
                             if let Some(id) = id {
                                 wr.write_all(&[0x40, 2, (id >> 8) as u8, id as u8]).await?;
                                 self.sent.store(unix_now(), Ordering::Relaxed);
@@ -410,7 +468,7 @@ impl Connection {
                             // save its battery, and ending the session here would hold it awake in
                             // a RETRY loop for as long as the broker keeps refusing. The filters of
                             // other SUBSCRIBEs are unaffected.
-                            match suback(&body) {
+                            match suback(&body, v5) {
                                 Some((id, code)) => {
                                     let filter = subscribing
                                         .iter()
@@ -419,10 +477,11 @@ impl Connection {
                                             || format!("packet {id}"),
                                             |at| subscribing.swap_remove(at).1,
                                         );
-                                    if code == SUBSCRIPTION_REFUSED {
+                                    if code >= SUBSCRIPTION_REFUSED {
                                         logf!(
-                                            "mqtt: {}: the broker refused the subscription to {filter}",
-                                            self.broker.url
+                                            "mqtt: {}: the broker refused the subscription to {filter}: {}",
+                                            self.broker.url,
+                                            reason(code)
                                         );
                                     }
                                 }
@@ -432,6 +491,10 @@ impl Connection {
                                     body.len()
                                 ),
                             }
+                        } else if header >> 4 == DISCONNECT {
+                            let props = body.get(1..).filter(|p| !p.is_empty()).and_then(properties);
+                            let why = explain(body.first().copied().unwrap_or(0), &props.unwrap_or_default().0);
+                            return Err(std::io::Error::other(format!("disconnected by the broker: {why}")));
                         }
                     }
                 }
@@ -452,24 +515,149 @@ impl Connection {
     }
 }
 
-fn refused(code: u8) -> String {
-    match code {
-        1 => "refused: unacceptable protocol version".into(),
-        2 => "refused: identifier rejected".into(),
-        3 => "refused: server unavailable".into(),
-        4 => "refused: bad user name or password".into(),
-        5 => "refused: not authorized".into(),
-        c => format!("refused: code {c}"),
+impl Connection {
+    /// The broker refused MQTT 5: dial again at once with 3.1.1.
+    fn fall_back(&mut self) -> std::io::Error {
+        self.v5 = false;
+        self.redial = true;
+        std::io::Error::other("no MQTT 5 from the broker, dialling again with 3.1.1")
     }
 }
 
+/// What a code says: MQTT 3.1.1's CONNACK return codes 1 to 5 and MQTT 5's
+/// reason codes, 0 and from 0x80, which do not overlap.
+fn reason(code: u8) -> String {
+    match code {
+        0 => "normal disconnection",
+        1 => "unacceptable protocol version",
+        2 | 0x85 => "identifier rejected",
+        3 | 0x88 => "server unavailable",
+        4 | 0x86 => "bad user name or password",
+        5 | 0x87 => "not authorized",
+        0x80 => "unspecified error",
+        0x81 => "malformed packet",
+        0x82 => "protocol error",
+        0x83 => "implementation specific error",
+        0x84 => "unsupported protocol version",
+        0x89 => "server busy",
+        0x8A => "banned",
+        0x8B => "server shutting down",
+        0x8D => "keep alive timeout",
+        0x8E => "session taken over",
+        0x8F => "topic filter invalid",
+        0x93 => "receive maximum exceeded",
+        0x95 => "packet too large",
+        0x97 => "quota exceeded",
+        0x9A => "retain not supported",
+        0x9B => "QoS not supported",
+        0x9C => "use another server",
+        0x9D => "server moved",
+        0x9F => "connection rate exceeded",
+        c => return format!("code {c}"),
+    }
+    .into()
+}
+
+/// A reason code, with the broker's reason string among `props` if it sent one.
+fn explain(code: u8, props: &[(u8, &[u8])]) -> String {
+    match props.iter().find(|(id, _)| *id == REASON_STRING) {
+        Some((_, value)) => format!("{} ({})", reason(code), String::from_utf8_lossy(&value[2..])),
+        None => reason(code),
+    }
+}
+
+/// The keepalive an MQTT 5 broker's CONNACK asks for, when lower than KEEPALIVE.
+fn server_keepalive(props: &[(u8, &[u8])]) -> Duration {
+    props
+        .iter()
+        .find(|(id, _)| *id == SERVER_KEEP_ALIVE)
+        .map(|(_, v)| u64::from(u16::from_be_bytes([v[0], v[1]])))
+        .filter(|&secs| secs > 0)
+        .map_or(KEEPALIVE, |secs| KEEPALIVE.min(Duration::from_secs(secs)))
+}
+
 /// A SUBACK's packet id and its one return code. Every SUBSCRIBE this client sends carries a
-/// single filter, so the body is exactly those three bytes (MQTT 3.1.1, 3.9.2).
-fn suback(body: &[u8]) -> Option<(u16, u8)> {
-    match *body {
-        [id_high, id_low, code] => Some((u16::from_be_bytes([id_high, id_low]), code)),
+/// single filter, so the body is the id, MQTT 5's properties, and one code (3.9.2).
+fn suback(body: &[u8], v5: bool) -> Option<(u16, u8)> {
+    let id = u16::from_be_bytes([*body.first()?, *body.get(1)?]);
+    let rest = if v5 { properties(&body[2..])?.1 } else { &body[2..] };
+    match *rest {
+        [code] => Some((id, code)),
         _ => None,
     }
+}
+
+/// A variable byte integer at the start of `bytes` (MQTT 5, 1.5.5): its
+/// value and its length.
+fn varint(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut value = 0;
+    for (at, &byte) in bytes.iter().take(4).enumerate() {
+        value |= usize::from(byte & 0x7F) << (7 * at);
+        if byte & 0x80 == 0 {
+            return Some((value, at + 1));
+        }
+    }
+    None
+}
+
+/// A two-byte length prefix's value.
+fn prefixed(bytes: &[u8]) -> Option<usize> {
+    Some(usize::from(u16::from_be_bytes([*bytes.first()?, *bytes.get(1)?])))
+}
+
+/// MQTT 5 properties: each one's identifier and value, as sent.
+type Properties<'a> = Vec<(u8, &'a [u8])>;
+
+/// The MQTT 5 properties at the start of `body` (2.2.2), and the bytes
+/// after them.
+fn properties(body: &[u8]) -> Option<(Properties<'_>, &[u8])> {
+    let (len, at) = varint(body)?;
+    let mut list = body.get(at..at + len)?;
+    let mut props = Vec::new();
+    while let [id, tail @ ..] = list {
+        // Each identifier's value type (2.2.2.2).
+        let size = match id {
+            0x01 | 0x17 | 0x19 | 0x24 | 0x25 | 0x28 | 0x29 | 0x2A => 1,
+            0x13 | 0x21 | 0x22 | 0x23 => 2,
+            0x02 | 0x11 | 0x18 | 0x27 => 4,
+            0x0B => varint(tail)?.1,
+            0x03 | 0x08 | 0x09 | 0x12 | 0x15 | 0x16 | 0x1A | 0x1C | 0x1F => 2 + prefixed(tail)?,
+            0x26 => {
+                let key = 2 + prefixed(tail)?;
+                key + 2 + prefixed(tail.get(key..)?)?
+            }
+            _ => return None,
+        };
+        props.push((*id, tail.get(..size)?));
+        list = &tail[size..];
+    }
+    Some((props, &body[at + len..]))
+}
+
+fn put_varint(out: &mut Vec<u8>, mut value: usize) {
+    loop {
+        let mut byte = (value % 128) as u8;
+        value /= 128;
+        if value > 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+/// An MQTT 5 property list: `props` behind its length.
+fn put_properties(out: &mut Vec<u8>, props: &[u8]) {
+    put_varint(out, props.len());
+    out.extend_from_slice(props);
+}
+
+/// A four-byte integer property.
+fn int_property(id: u8, value: u64) -> [u8; 5] {
+    let [a, b, c, d] = (value as u32).to_be_bytes();
+    [id, a, b, c, d]
 }
 
 fn put_str(out: &mut Vec<u8>, s: &[u8]) {
@@ -479,37 +667,36 @@ fn put_str(out: &mut Vec<u8>, s: &[u8]) {
 
 fn packet(header: u8, body: Vec<u8>) -> Vec<u8> {
     let mut out = vec![header];
-    let mut len = body.len();
-    loop {
-        let mut byte = (len % 128) as u8;
-        len /= 128;
-        if len > 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if len == 0 {
-            break;
-        }
-    }
+    put_varint(&mut out, body.len());
     out.extend(body);
     out
 }
 
-fn connect_packet(o: &Options) -> Vec<u8> {
+fn connect_packet(o: &Options, v5: bool) -> Vec<u8> {
     // A session the broker keeps (no clean session): it holds the
     // subscriptions and queues the QoS 1 commands sent while the unit is
-    // away, delivered when it connects again. A will retained at QoS 1, and
-    // a user and password when there is a user.
+    // away, delivered when it connects again, for SESSION_EXPIRY under
+    // MQTT 5. A will retained at QoS 1, published WILL_DELAY after the
+    // connection is gone under MQTT 5, and a user and password when there
+    // is a user. MQTT 5 brokers send nothing over MAX_PACKET.
     let mut flags = 0x04 | 0x08 | 0x20;
     if o.user.is_some() {
         flags |= 0x80 | 0x40;
     }
     let mut body = Vec::new();
     put_str(&mut body, b"MQTT");
-    body.push(4);
+    body.push(if v5 { 5 } else { 4 });
     body.push(flags);
     body.extend_from_slice(&(KEEPALIVE.as_secs() as u16).to_be_bytes());
+    if v5 {
+        let mut props = int_property(SESSION_EXPIRY_INTERVAL, SESSION_EXPIRY.as_secs()).to_vec();
+        props.extend(int_property(MAXIMUM_PACKET_SIZE, MAX_PACKET as u64));
+        put_properties(&mut body, &props);
+    }
     put_str(&mut body, o.client_id.as_bytes());
+    if v5 {
+        put_properties(&mut body, &int_property(WILL_DELAY_INTERVAL, WILL_DELAY.as_secs()));
+    }
     put_str(&mut body, o.will.0.as_bytes());
     put_str(&mut body, &o.will.1);
     if let Some(user) = &o.user {
@@ -519,7 +706,8 @@ fn connect_packet(o: &Options) -> Vec<u8> {
     packet(0x10, body)
 }
 
-fn encode(request: Request, id: u16) -> Vec<u8> {
+/// A PUBLISH or SUBSCRIBE; MQTT 5's carry no properties.
+fn encode(request: Request, id: u16, v5: bool) -> Vec<u8> {
     match request {
         Request::Publish { topic, payload, qos, retain } => {
             let mut body = Vec::new();
@@ -527,11 +715,17 @@ fn encode(request: Request, id: u16) -> Vec<u8> {
             if qos > 0 {
                 body.extend_from_slice(&id.to_be_bytes());
             }
+            if v5 {
+                put_properties(&mut body, &[]);
+            }
             body.extend(payload);
             packet(0x30 | (qos.min(1) << 1) | u8::from(retain), body)
         }
         Request::Subscribe { filter } => {
             let mut body = id.to_be_bytes().to_vec();
+            if v5 {
+                put_properties(&mut body, &[]);
+            }
             put_str(&mut body, filter.as_bytes());
             body.push(1);
             packet(0x82, body)
@@ -577,8 +771,10 @@ async fn next_packet(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut) -> s
     }
 }
 
-/// A PUBLISH's topic, payload, and packet id when it wants a PUBACK.
-fn parse_publish(header: u8, body: &[u8]) -> std::io::Result<(String, Vec<u8>, Option<u16>)> {
+/// A PUBLISH's topic, payload, and packet id when it wants a PUBACK. Its
+/// MQTT 5 properties are skipped: the broker sends no topic alias, as this
+/// client allows none.
+fn parse_publish(header: u8, body: &[u8], v5: bool) -> std::io::Result<(String, Vec<u8>, Option<u16>)> {
     let bad = || std::io::Error::other("malformed PUBLISH");
     let len = usize::from(u16::from_be_bytes([*body.first().ok_or_else(bad)?, *body.get(1).ok_or_else(bad)?]));
     let topic = body.get(2..2 + len).ok_or_else(bad)?;
@@ -590,27 +786,31 @@ fn parse_publish(header: u8, body: &[u8]) -> std::io::Result<(String, Vec<u8>, O
     } else {
         None
     };
-    Ok((String::from_utf8_lossy(topic).into_owned(), body[at..].to_vec(), id))
+    let payload = if v5 { properties(&body[at..]).ok_or_else(bad)?.1 } else { &body[at..] };
+    Ok((String::from_utf8_lossy(topic).into_owned(), payload.to_vec(), id))
 }
 
 #[cfg(test)]
 pub mod tests {
     use super::*;
 
+    /// A loopback broker's MQTT 5 CONNACK: accepted, no properties.
+    pub const CONNACK: &[u8] = &[0x20, 3, 0, 0, 0];
+
     /// The next packet a loopback broker reads.
     pub async fn read_packet(rd: &mut (impl AsyncRead + Unpin), buf: &mut BytesMut) -> (u8, Vec<u8>) {
         next_packet(rd, buf).await.unwrap()
     }
 
-    /// A PUBLISH's topic and payload.
+    /// An MQTT 5 PUBLISH's topic and payload.
     pub fn publish_of(header: u8, body: &[u8]) -> (String, Vec<u8>) {
-        let (topic, payload, _) = parse_publish(header, body).unwrap();
+        let (topic, payload, _) = parse_publish(header, body, true).unwrap();
         (topic, payload)
     }
 
-    /// A QoS 0 PUBLISH, as a broker sends it.
+    /// A QoS 0 PUBLISH, as an MQTT 5 broker sends it.
     pub fn publish_packet(topic: &str, payload: &[u8]) -> Vec<u8> {
-        encode(Request::Publish { topic: topic.into(), payload: payload.to_vec(), qos: 0, retain: false }, 0)
+        encode(Request::Publish { topic: topic.into(), payload: payload.to_vec(), qos: 0, retain: false }, 0, true)
     }
 
     #[test]
@@ -633,17 +833,18 @@ pub mod tests {
             will: ("nestlocal/S/availability".into(), b"offline".to_vec()),
             tls: None,
         };
-        let connect = connect_packet(&o);
+        let connect = connect_packet(&o, false);
         assert_eq!(&connect[..2], &[0x10, connect.len() as u8 - 2]);
+        assert_eq!(connect[8], 4, "MQTT 3.1.1");
         assert_eq!(connect[9], 0x04 | 0x08 | 0x20 | 0x40 | 0x80, "no clean session");
 
         let publish =
-            encode(Request::Publish { topic: "t/x".into(), payload: vec![b'x'; 300], qos: 1, retain: true }, 7);
+            encode(Request::Publish { topic: "t/x".into(), payload: vec![b'x'; 300], qos: 1, retain: true }, 7, false);
         let mut buf = BytesMut::from(&publish[..]);
         let (header, body) = split_packet(&mut buf).unwrap().unwrap();
         assert_eq!(header, 0x33);
         assert!(buf.is_empty());
-        let (topic, payload, id) = parse_publish(header, &body).unwrap();
+        let (topic, payload, id) = parse_publish(header, &body, false).unwrap();
         assert_eq!((topic.as_str(), payload.len(), id), ("t/x", 300, Some(7)));
 
         // A packet split across reads waits for the rest.
@@ -681,11 +882,17 @@ pub mod tests {
 
     #[test]
     fn a_suback_is_a_packet_id_and_one_return_code() {
-        assert_eq!(suback(&[0x0A, 0x0B, 0x01]), Some((0x0A0B, 0x01)));
-        assert_eq!(suback(&[0x00, 0x01, 0x80]), Some((1, 0x80)));
+        assert_eq!(suback(&[0x0A, 0x0B, 0x01], false), Some((0x0A0B, 0x01)));
+        assert_eq!(suback(&[0x00, 0x01, 0x80], false), Some((1, 0x80)));
         // Anything but the three bytes of a one-filter SUBACK.
         for body in [&[][..], &[0][..], &[0, 1][..], &[0, 1, 0, 1][..]] {
-            assert_eq!(suback(body), None, "{body:?}");
+            assert_eq!(suback(body, false), None, "{body:?}");
+        }
+        // MQTT 5: the properties come between the id and the code.
+        assert_eq!(suback(&[0x0A, 0x0B, 0, 0x01], true), Some((0x0A0B, 0x01)));
+        assert_eq!(suback(&[0, 1, 5, 0x1F, 0, 2, b'n', b'o', 0x87], true), Some((1, 0x87)));
+        for body in [&[0, 1, 0x01][..], &[0, 1, 0][..], &[0, 1, 0, 1, 0][..], &[0, 1, 2, 0x1F][..]] {
+            assert_eq!(suback(body, true), None, "{body:?}");
         }
     }
 
@@ -702,18 +909,14 @@ pub mod tests {
         let (mut broker, _) = listener.accept().await.unwrap();
         let mut buf = BytesMut::new();
         next_packet(&mut broker, &mut buf).await.unwrap();
-        broker.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+        broker.write_all(CONNACK).await.unwrap();
         until_connected(&client).await;
         client.subscribe("nestlocal/S/set/#");
         let (header, body) = next_packet(&mut broker, &mut buf).await.unwrap();
         assert_eq!(header, 0x82, "expected a SUBSCRIBE");
         // Refused, then a publish the session must still deliver.
-        broker.write_all(&[0x90, 3, body[0], body[1], 0x80]).await.unwrap();
-        let publish = encode(
-            Request::Publish { topic: "nestlocal/S/state".into(), payload: b"{}".to_vec(), qos: 0, retain: false },
-            0,
-        );
-        broker.write_all(&publish).await.unwrap();
+        broker.write_all(&[0x90, 4, body[0], body[1], 0, 0x87]).await.unwrap();
+        broker.write_all(&publish_packet("nestlocal/S/state", b"{}")).await.unwrap();
         broker.flush().await.unwrap();
 
         for _ in 0..100 {
@@ -734,24 +937,41 @@ pub mod tests {
     #[test]
     fn publishes_as_they_arrive() {
         // QoS 0: no packet id, an empty payload allowed.
-        assert_eq!(parse_publish(0x31, &[0, 1, b't']).unwrap(), ("t".into(), vec![], None));
+        assert_eq!(parse_publish(0x31, &[0, 1, b't'], false).unwrap(), ("t".into(), vec![], None));
         assert_eq!(
-            parse_publish(0x32, &[0, 1, b't', 0x12, 0x34, b'p']).unwrap(),
+            parse_publish(0x32, &[0, 1, b't', 0x12, 0x34, b'p'], false).unwrap(),
             ("t".into(), b"p".to_vec(), Some(0x1234))
         );
         for (header, body) in
             [(0x30, &[][..]), (0x30, &[0][..]), (0x30, &[0, 5, b't'][..]), (0x32, &[0, 1, b't', 0x12][..])]
         {
-            assert!(parse_publish(header, body).is_err(), "{header:#x} {body:?}");
+            assert!(parse_publish(header, body, false).is_err(), "{header:#x} {body:?}");
         }
+        // MQTT 5: properties before the payload, skipped; a payload format
+        // indicator and a user property here.
+        let props = [11, 0x01, 1, 0x26, 0, 1, b'k', 0, 3, b'v', b'a', b'l'];
+        let body = [&[0, 1, b't', 0x12, 0x34][..], &props, b"p"].concat();
+        assert_eq!(parse_publish(0x32, &body, true).unwrap(), ("t".into(), b"p".to_vec(), Some(0x1234)));
+        assert_eq!(parse_publish(0x30, &[0, 1, b't', 0], true).unwrap(), ("t".into(), vec![], None));
+        assert!(parse_publish(0x30, &[0, 1, b't'], true).is_err(), "no property length");
+        assert!(parse_publish(0x30, &[0, 1, b't', 2, 0x01], true).is_err(), "properties cut short");
         // Outgoing: QoS 0 carries no id, and a subscription asks for QoS 1.
         assert_eq!(
-            encode(Request::Publish { topic: "a".into(), payload: b"x".to_vec(), qos: 0, retain: false }, 9),
+            encode(Request::Publish { topic: "a".into(), payload: b"x".to_vec(), qos: 0, retain: false }, 9, false),
             vec![0x30, 4, 0, 1, b'a', b'x']
         );
         assert_eq!(
-            encode(Request::Subscribe { filter: "a/#".into() }, 0x0102),
+            encode(Request::Subscribe { filter: "a/#".into() }, 0x0102, false),
             vec![0x82, 8, 1, 2, 0, 3, b'a', b'/', b'#', 1]
+        );
+        // MQTT 5: an empty property list after the id.
+        assert_eq!(
+            encode(Request::Publish { topic: "a".into(), payload: b"x".to_vec(), qos: 0, retain: false }, 9, true),
+            vec![0x30, 5, 0, 1, b'a', 0, b'x']
+        );
+        assert_eq!(
+            encode(Request::Subscribe { filter: "a/#".into() }, 0x0102, true),
+            vec![0x82, 9, 1, 2, 0, 0, 3, b'a', b'/', b'#', 1]
         );
         // Without a user, neither the user nor the password flag, nor either field.
         let o = Options {
@@ -761,9 +981,72 @@ pub mod tests {
             will: ("w".into(), b"offline".to_vec()),
             tls: None,
         };
-        let connect = connect_packet(&o);
+        let connect = connect_packet(&o, false);
         assert_eq!(connect[9], 0x04 | 0x08 | 0x20);
         assert!(connect.ends_with(b"\x00\x07offline"));
+    }
+
+    #[test]
+    fn an_mqtt_5_connect_bounds_the_session_delays_the_will_and_caps_packets() {
+        let o = Options {
+            client_id: "c".into(),
+            user: Some("u".into()),
+            password: "p".into(),
+            will: ("w".into(), b"offline".to_vec()),
+            tls: None,
+        };
+        let connect = connect_packet(&o, true);
+        let mut buf = BytesMut::from(&connect[..]);
+        let (header, body) = split_packet(&mut buf).unwrap().unwrap();
+        assert_eq!(
+            (header, &body[..8]),
+            (0x10, &[0, 4, b'M', b'Q', b'T', b'T', 5, 0x04 | 0x08 | 0x20 | 0x40 | 0x80][..])
+        );
+        let (props, rest) = properties(&body[10..]).unwrap();
+        assert_eq!(
+            props,
+            vec![(SESSION_EXPIRY_INTERVAL, &[0, 0, 0x0E, 0x10][..]), (MAXIMUM_PACKET_SIZE, &[0, 4, 0, 0][..])]
+        );
+        assert_eq!(&rest[..3], &[0, 1, b'c'], "the client id");
+        let (will, rest) = properties(&rest[3..]).unwrap();
+        assert_eq!(will, vec![(WILL_DELAY_INTERVAL, &[0, 0, 0, 60][..])]);
+        assert_eq!(rest, b"\x00\x01w\x00\x07offline\x00\x01u\x00\x01p");
+    }
+
+    #[test]
+    fn properties_of_every_type_and_malformed_ones() {
+        let list = [
+            &[0x01, 1][..],
+            &[0x13, 0, 30],
+            &[0x11, 0, 0, 0, 9],
+            &[0x0B, 0x80, 0x01],
+            &[0x1F, 0, 2, b'h', b'i'],
+            &[0x16, 0, 1, 7],
+            &[0x26, 0, 1, b'k', 0, 1, b'v'],
+        ]
+        .concat();
+        let body = [&[list.len() as u8][..], &list, b"after"].concat();
+        let (props, rest) = properties(&body).unwrap();
+        assert_eq!(props.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [0x01, 0x13, 0x11, 0x0B, 0x1F, 0x16, 0x26]);
+        assert_eq!(props[3].1, &[0x80, 0x01]);
+        assert_eq!(props[6].1, &[0, 1, b'k', 0, 1, b'v']);
+        assert_eq!(rest, b"after");
+        assert_eq!(explain(0x87, &props), "not authorized (hi)");
+        assert_eq!(server_keepalive(&props), Duration::from_secs(30));
+        assert_eq!(server_keepalive(&[(SERVER_KEEP_ALIVE, &[0xFF, 0xFF])]), KEEPALIVE, "never above KEEPALIVE");
+        assert_eq!(server_keepalive(&[(SERVER_KEEP_ALIVE, &[0, 0])]), KEEPALIVE);
+        assert_eq!(server_keepalive(&[]), KEEPALIVE);
+        for body in [
+            &[][..],
+            &[2, 0x01],                      // shorter than its length
+            &[1, 0x00],                      // no such identifier
+            &[2, 0x13, 0],                   // a two-byte integer cut short
+            &[3, 0x1F, 0, 5],                // a string cut short
+            &[4, 0x26, 0, 1, b'k'],          // a pair without its value
+            &[0x80, 0x80, 0x80, 0x80, 0x01], // five-byte length
+        ] {
+            assert!(properties(body).is_none(), "{body:?}");
+        }
     }
 
     #[derive(Default)]
@@ -808,20 +1091,21 @@ pub mod tests {
         let (mut broker, _) = listener.accept().await.unwrap();
         let mut buf = BytesMut::new();
         let (header, body) = next_packet(&mut broker, &mut buf).await.unwrap();
-        assert_eq!((header, &body[..6]), (0x10, &b"\x00\x04MQTT"[..]));
+        assert_eq!((header, &body[..7]), (0x10, &b"\x00\x04MQTT\x05"[..]));
         // CONNACK, then a QoS 1 PUBLISH cut in two writes, then two QoS 0
         // ones in one.
         let qos1 = encode(
             Request::Publish { topic: "nestlocal/S/set/mode".into(), payload: b"heat".to_vec(), qos: 1, retain: false },
             0x0A0B,
+            true,
         );
-        broker.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+        broker.write_all(CONNACK).await.unwrap();
         broker.write_all(&qos1[..3]).await.unwrap();
         broker.flush().await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         broker.write_all(&qos1[3..]).await.unwrap();
-        let mut two = encode(Request::Publish { topic: "a".into(), payload: b"1".to_vec(), qos: 0, retain: false }, 0);
-        two.extend(encode(Request::Publish { topic: "b".into(), payload: vec![], qos: 0, retain: true }, 0));
+        let mut two = publish_packet("a", b"1");
+        two.extend(encode(Request::Publish { topic: "b".into(), payload: vec![], qos: 0, retain: true }, 0, true));
         broker.write_all(&two).await.unwrap();
 
         // Only the QoS 1 one is acknowledged, with its own id.
@@ -831,7 +1115,7 @@ pub mod tests {
         client.publish("nestlocal/S/availability", b"online", 1, true);
         let (header, body) = next_packet(&mut broker, &mut buf).await.unwrap();
         assert_eq!(
-            parse_publish(header, &body).unwrap(),
+            parse_publish(header, &body, true).unwrap(),
             ("nestlocal/S/availability".into(), b"online".to_vec(), Some(1))
         );
         assert_eq!(header, 0x33);
@@ -853,7 +1137,7 @@ pub mod tests {
     async fn accept(listener: &tokio::net::TcpListener, buf: &mut BytesMut) -> TcpStream {
         let (mut broker, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
         assert_eq!(next_packet(&mut broker, buf).await.unwrap().0, 0x10);
-        broker.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+        broker.write_all(CONNACK).await.unwrap();
         broker
     }
 
@@ -1053,8 +1337,10 @@ pub mod tests {
     #[tokio::test]
     async fn a_refused_connection_says_why() {
         for (connack, want) in [
-            (&[0x20, 2, 0, 4][..], "refused: bad user name or password"),
-            (&[0x20, 2, 0, 9][..], "refused: code 9"),
+            (&[0x20, 3, 0, 0x86, 0][..], "refused: bad user name or password"),
+            (&[0x20, 3, 0, 0xA0, 0][..], "refused: code 160"),
+            (&[0x20, 9, 0, 0x87, 6, 0x1F, 0, 3, b'a', b'c', b'l'][..], "refused: not authorized (acl)"),
+            (&[0x20, 2, 0, 0][..], "malformed CONNACK"),
             (&[0x90, 3, 0, 1, 0][..], "expected CONNACK"),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1070,5 +1356,72 @@ pub mod tests {
             assert_eq!(result.unwrap_err().to_string(), want);
             assert!(!handler.connected.load(Ordering::Relaxed) && !client.is_connected());
         }
+    }
+
+    /// Runs a connection, refuses its first CONNECT with `refuse` (nothing:
+    /// hangs up), and checks it dials again at once with 3.1.1 and keeps
+    /// to it.
+    async fn falls_back(refuse: &[u8]) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, conn) = connection(listener.local_addr().unwrap().port());
+        tokio::spawn(conn.run(Arc::new(Recorder::default())));
+        let mut buf = BytesMut::new();
+        let (mut first, _) = listener.accept().await.unwrap();
+        let (_, connect) = next_packet(&mut first, &mut buf).await.unwrap();
+        assert_eq!(connect[6], 5, "MQTT 5 first");
+        first.write_all(refuse).await.unwrap();
+        drop(first);
+
+        let started = Instant::now();
+        for _ in 0..2 {
+            let mut buf = BytesMut::new();
+            let (mut broker, _) =
+                tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+            let (_, connect) = next_packet(&mut broker, &mut buf).await.unwrap();
+            assert_eq!(connect[6], 4, "3.1.1 once refused");
+            broker.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+            until_connected(&client).await;
+            client.publish("t", b"x", 0, false);
+            assert_eq!(next_packet(&mut broker, &mut buf).await.unwrap(), (0x30, vec![0, 1, b't', b'x']));
+            assert!(started.elapsed() < RETRY / 2, "dialled again at once");
+            // Dropped: the next dial stays on 3.1.1.
+            drop(broker);
+            while client.is_connected() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            client.woke();
+        }
+        assert_eq!(
+            client.diagnostics().1.as_deref(),
+            Some("connection closed by the broker"),
+            "the fallback is not the last end once connected"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_broker_refusing_mqtt_5_is_dialled_again_with_3_1_1() {
+        falls_back(&[0x20, 2, 0, 1]).await;
+    }
+
+    #[tokio::test]
+    async fn a_broker_hanging_up_on_mqtt_5_is_dialled_again_with_3_1_1() {
+        falls_back(&[]).await;
+    }
+
+    #[tokio::test]
+    async fn a_broker_ending_the_session_says_why() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_client, mut conn) = connection(listener.local_addr().unwrap().port());
+        let handler = Recorder::default();
+        // In the CONNACK's own write: handled without waiting for another.
+        let broker = async {
+            let (mut broker, _) = listener.accept().await.unwrap();
+            next_packet(&mut broker, &mut BytesMut::new()).await.unwrap();
+            let disconnect = [0xE0, 8, 0x8E, 6, 0x1F, 0, 3, b'd', b'u', b'p'];
+            broker.write_all(&[CONNACK, &disconnect].concat()).await.unwrap();
+            broker
+        };
+        let (result, _broker) = tokio::join!(conn.session(&handler), broker);
+        assert_eq!(result.unwrap_err().to_string(), "disconnected by the broker: session taken over (dup)");
     }
 }
