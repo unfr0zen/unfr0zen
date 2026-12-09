@@ -219,17 +219,24 @@ fn registry(elf: &Elf) -> Result<Registry> {
     }
     best.ok_or_else(|| crate::Error::Device("screen registration table not found".into()))
 }
+/// Where `needle` starts in `data`, overlapping matches included.
+pub(super) fn occurrences<'a>(data: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    let finder = memchr::memmem::Finder::new(needle);
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let found = at + finder.find(data.get(at..)?)?;
+        at = found + 1;
+        Some(found)
+    })
+}
+
 /// The address of the one string `text` (with its NUL) in the read-only
 /// data, if it is there once.
 pub(super) fn string_address(elf: &Elf, text: &[u8]) -> Option<u32> {
     let mut found = Vec::new();
     for section in elf.sections.iter().filter(|s| s.kind == 1 && s.flags & 2 != 0 && s.flags & 4 == 0) {
         let data = elf.contents(section);
-        let mut at = 0;
-        while let Some(i) = data[at..].windows(text.len()).position(|w| w == text) {
-            found.push(section.address + (at + i) as u32);
-            at += i + 1;
-        }
+        found.extend(occurrences(data, text).map(|at| section.address + at as u32));
     }
     match found[..] {
         [one] => Some(one),
@@ -1306,10 +1313,7 @@ pub(super) fn primary_vtable(elf: &Elf, name: &str) -> Result<u32> {
         Ok(result)
     };
     let needle = format!("{name}\0");
-    let off = unique(
-        elf.data.windows(needle.len()).enumerate().filter(|(_, b)| *b == needle.as_bytes()).map(|(off, _)| off),
-        &format!("{name} RTTI name"),
-    )?;
+    let off = unique(occurrences(elf.data, needle.as_bytes()), &format!("{name} RTTI name"))?;
     let address = unique(
         elf.sections
             .iter()

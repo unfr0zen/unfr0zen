@@ -3,7 +3,7 @@
 //! found in the stock executable, from its strings, imports and code; a build
 //! where any of them is missing or ambiguous is refused before any edit.
 use super::arm::{Arm, Value};
-use super::discovery::{imported, legal_layer_factory, referencing_instructions};
+use super::discovery::{imported, legal_layer_factory, occurrences, referencing_instructions};
 use super::elf::{align, bytes, half, word, Elf};
 use crate::{device, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -166,13 +166,10 @@ fn string(elf: &Elf, text: &[u8], whole: bool) -> Result<u32> {
     let mut found = Vec::new();
     for s in elf.sections.iter().filter(|s| s.kind == 1 && s.flags & 7 == 2) {
         let data = elf.contents(s);
-        let mut at = 0;
-        while let Some(i) = data[at..].windows(text.len()).position(|w| w == text) {
-            let start = at + i;
+        for start in occurrences(data, text) {
             if (start == 0 || data[start - 1] == 0) && (!whole || data.get(start + text.len()) == Some(&0)) {
                 found.push(s.address + start as u32);
             }
-            at = start + 1;
         }
     }
     one(found, &format!("the string {:?}", String::from_utf8_lossy(text)))
@@ -250,17 +247,26 @@ fn getter(arm: &Arm, function: u32) -> Option<u32> {
 
 /// The hash-table field each function calling `callee` reads from its first
 /// argument before the call (`ldr rd,[r0,#field]`, rd r0 when `direct`).
+/// Each function is decoded once, however many of the calls it holds: the
+/// large ones hold dozens, and the OMAP units decode slowly.
 fn tables(elf: &Elf, arm: &Arm, callee: u32, direct: bool) -> BTreeMap<u32, BTreeSet<u32>> {
-    let mut found: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut calls: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for call in callers(elf, callee) {
-        let Some(words) = arm.enclosing(call).and_then(|f| Some((f, code(arm, f).ok()?))) else { continue };
-        let (function, words) = words;
-        let field = words
-            .into_iter()
-            .take_while(|&(at, _)| at < call)
-            .find_map(|(_, w)| load(w).filter(|&(d, n, _)| n == 0 && (!direct || d == 0)));
-        if let Some((_, _, field)) = field {
-            found.entry(field).or_default().insert(function);
+        if let Some(function) = arm.enclosing(call) {
+            calls.entry(function).or_default().push(call);
+        }
+    }
+    let mut found: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for (function, calls) in calls {
+        let Ok(words) = code(arm, function) else { continue };
+        for call in calls {
+            let field = words
+                .iter()
+                .take_while(|&&(at, _)| at < call)
+                .find_map(|&(_, w)| load(w).filter(|&(d, n, _)| n == 0 && (!direct || d == 0)));
+            if let Some((_, _, field)) = field {
+                found.entry(field).or_default().insert(function);
+            }
         }
     }
     found
@@ -309,9 +315,20 @@ fn layer_fields(arm: &Arm, init: u32) -> Result<(u32, u32, u32)> {
     }
 }
 
+/// The last sites found, by the SHA-256 of their nlclient: a setup checks
+/// the stock before linking its screen, then patches the same stock.
+static LAST: std::sync::Mutex<Option<(String, Sites)>> = std::sync::Mutex::new(None);
+
 fn discover(stock: &[u8]) -> Result<Sites> {
-    find(stock)
-        .map_err(|e| crate::Error::Device(format!("the external temperature requires a supported nlclient: {e}")))
+    let sha = crate::shell::sha256_hex(stock);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, sites)) = last.as_ref().filter(|(of, _)| *of == sha) {
+        return Ok(sites.clone());
+    }
+    let sites = find(stock)
+        .map_err(|e| crate::Error::Device(format!("the external temperature requires a supported nlclient: {e}")))?;
+    *last = Some((sha, sites.clone()));
+    Ok(sites)
 }
 
 fn find(stock: &[u8]) -> Result<Sites> {

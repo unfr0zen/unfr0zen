@@ -6617,6 +6617,7 @@ dependencies = [
  "libc",
  "log",
  "lzokay",
+ "memchr",
  "regex",
  "rsa",
  "serde",
