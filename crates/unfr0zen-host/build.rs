@@ -21,6 +21,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
@@ -110,7 +111,13 @@ fn build_firmware(root: &Path) {
         let missing = firmware_missing(root);
         assert!(missing.is_empty(), "utils/build-firmware.sh left build/ without {missing:?}");
     } else {
+        // Cargo would take what the rebuilds write, after this script started,
+        // for a change, and run it again on the next build: it is dated instead
+        // to the newest source it was built from, which came before.
+        let started = SystemTime::now();
+        let mut built_from = None;
         if nestlocal_stale() {
+            built_from = built_from.max(nestlocal.iter().filter_map(|path| newest(path)).max());
             run_firmware_build(root, Some("nestlocal"));
             assert!(
                 !nestlocal_stale(),
@@ -118,13 +125,39 @@ fn build_firmware(root: &Path) {
             );
         }
         if apply_stale() {
+            built_from = built_from.max(apply.iter().filter_map(|path| newest(path)).max());
             run_firmware_build(root, Some("apply"));
             assert!(
                 !apply_stale(),
                 "utils/build-firmware.sh apply left build/unfr0zen-apply-armv7 older than its sources"
             );
         }
+        if let Some(time) = built_from {
+            backdate(&root.join("build"), started, time);
+        }
     }
+}
+
+/// Sets the modification time of what under path changed since `since`.
+fn backdate(path: &Path, since: SystemTime, time: SystemTime) {
+    let Ok(metadata) = fs::metadata(path) else { return };
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path).unwrap().flatten() {
+            backdate(&entry.path(), since, time);
+        }
+    }
+    if metadata.modified().is_ok_and(|modified| modified >= since) {
+        fs::File::open(path).and_then(|file| file.set_modified(time)).unwrap();
+    }
+}
+
+/// The newest modification time under path.
+fn newest(path: &Path) -> Option<SystemTime> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_dir() {
+        return metadata.modified().ok();
+    }
+    fs::read_dir(path).ok()?.flatten().filter_map(|entry| newest(&entry.path())).max()
 }
 
 fn run_firmware_build(root: &Path, only: Option<&str>) {
@@ -151,13 +184,6 @@ fn run_firmware_build(root: &Path, only: Option<&str>) {
 
 /// Whether any of the sources changed after the build/ output was made.
 fn stale(root: &Path, output: &str, sources: &[PathBuf]) -> bool {
-    fn newest(path: &Path) -> Option<std::time::SystemTime> {
-        let metadata = fs::metadata(path).ok()?;
-        if !metadata.is_dir() {
-            return metadata.modified().ok();
-        }
-        fs::read_dir(path).ok()?.flatten().filter_map(|entry| newest(&entry.path())).max()
-    }
     let Some(built) = fs::metadata(root.join(output)).and_then(|m| m.modified()).ok() else {
         return true;
     };
