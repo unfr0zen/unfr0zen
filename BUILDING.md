@@ -92,7 +92,9 @@ To rebuild only the Thermostat E recovery image, run
 The executable is `target/release/unfr0zen` (`unfr0zen.exe` on Windows). On
 Linux and macOS, run with arguments, it is the command-line tool.
 
-The version comes from `git describe --tag --always --dirty`.
+The version is `UNFR0ZEN_BUILD_VERSION`, which CI and
+`utils/make_macos_app.sh` set from `git describe --tag --always --dirty`, else
+the package version: a development build, which does not update itself.
 
 ### Packaging
 

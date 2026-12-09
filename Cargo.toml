@@ -31,3 +31,17 @@ opt-level = 3
 
 [profile.dev.package.sha2]
 opt-level = 3
+
+# unfr0zen-host's build script compresses the embedded firmware and unpacks
+# two .debs whenever an embedded file changes: unoptimized, that takes seconds.
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.zlib-rs]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.lzma-rs]
+opt-level = 3
