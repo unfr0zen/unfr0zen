@@ -13,6 +13,7 @@
 
 pub mod assets;
 pub mod nand;
+pub mod stock;
 pub mod usb;
 #[cfg(windows)]
 mod winusb;
@@ -94,9 +95,10 @@ fn xloader(device: Device) -> &'static [u8] {
 }
 
 /// [`load_flasher`] as the stage `label`, from the unit's boot ROM on `port`,
-/// asked for first if it has left USB. A boot ROM that was on USB before the
-/// run can give up waiting as x-loader goes in: then it is asked for again,
-/// once.
+/// asked for first if it has left USB. A boot ROM can give up waiting as
+/// x-loader goes in (one on USB before the run, or one passing through as a
+/// unit that keeps restarting powers up): then it is asked for again, until
+/// `wait_usb` is up.
 pub(crate) fn load_flasher_from(
     progress: &mut dyn Progress,
     label: &str,
@@ -106,19 +108,19 @@ pub(crate) fn load_flasher_from(
     wait_usb: Duration,
     cancel: &CancelFlag,
 ) -> Result<(Vec<u8>, Flasher<Pipe>)> {
-    let mut retried = false;
+    let until = std::time::Instant::now() + wait_usb;
     loop {
         if !rom_present()? {
             progress.waiting(HOLD_BUTTON);
+            let left = until.saturating_duration_since(std::time::Instant::now());
             stage(progress, WAIT_USB_BOOT_STAGE, || {
-                usb::wait_device_for(&[Mode::Rom], wait_usb, Some(port), app_id(device), cancel)
+                usb::wait_device_for(&[Mode::Rom], left, Some(port), app_id(device), cancel)
             })?;
         }
         let mut in_rom = true;
         match stage(progress, label, || load_flasher(device, beside, &mut in_rom)) {
-            Err(error) if in_rom && !retried && rom_gone(seconds(2))? => {
+            Err(error) if in_rom && std::time::Instant::now() < until && rom_gone(seconds(2))? => {
                 log::info!("the boot ROM left USB before x-loader ran ({error}); asking for it again");
-                retried = true;
             }
             result => return result,
         }
@@ -792,13 +794,15 @@ fn check(config: &Config) -> Result<()> {
 /// Runs the recovery from whatever mode the unit is in, as the diamond3's
 /// does: run records under `work_dir`, the run log, the final status line.
 /// With `backup`, the whole NAND is backed up there first, through the same
-/// flasher.
+/// flasher. A gen 2 whose Nest software is older than the newest is offered
+/// the newest first (`offer`), from that backup.
 pub(crate) fn run(
     config: &Config,
     progress: &mut dyn Progress,
     unit: Unit,
     cancel: &CancelFlag,
     backup: Option<&Path>,
+    offer: &mut dyn FnMut(&stock::Outdated) -> bool,
 ) -> Result<String> {
     let usb = unit.device;
     check(config)?;
@@ -811,10 +815,17 @@ pub(crate) fn run(
     private_dir(&run_dir)?;
     let log_dir = start_log(progress, &stamp)?;
     let mut hand_back = HandBack(vec![run_dir.clone(), log_dir]);
-    // Before the boot ROM is asked for: it waits on USB for seconds only.
-    let initramfs = stage(progress, "Build the setup bundle and the initramfs", || build_initramfs(config, &run_dir))?;
+    // Built while the unit is brought to its boot ROM, which is asked for at
+    // once; the ROM takes x-loader for a moment only, so it is built by then.
+    let (port, initramfs) = std::thread::scope(|scope| {
+        let building = scope.spawn(|| build_initramfs(config, &run_dir));
+        let found = find_unit(progress, config.wait_usb, unit, cancel);
+        let built = stage(progress, "Build the setup bundle and the initramfs", || {
+            building.join().unwrap_or_else(|_| Err(failure("building the initramfs panicked")))
+        });
+        Ok::<_, unfr0zen_core::Error>((found?.0, built?))
+    })?;
     let beside = payload(&initramfs)?;
-    let (port, _) = find_unit(progress, config.wait_usb, unit, cancel)?;
     progress.phase(Phase::Recovery);
     let (asic, mut flasher) = load_flasher_from(
         progress,
@@ -826,15 +837,18 @@ pub(crate) fn run(
         cancel,
     )?;
     let silicon = omap::silicon(&asic, flasher.idcode);
-    if let Some(out) = backup {
-        progress.phase(Phase::Backup);
-        match nand::back_up_whole(&mut flasher, progress, out, &mut hand_back) {
-            Ok(line) => progress.status(&line),
-            Err(error) => {
-                let _ = stage(progress, "Restart the unit", || flasher.reset());
-                return Err(error);
-            }
+    let before = (|| -> Result<()> {
+        if let Some(out) = backup {
+            progress.phase(Phase::Backup);
+            let line = nand::back_up_whole(&mut flasher, progress, out, &mut hand_back)?;
+            progress.status(&line);
         }
+        stock::update_first(config, progress, &mut flasher, backup, offer)?;
+        Ok(())
+    })();
+    if let Err(error) = before {
+        let _ = stage(progress, "Restart the unit", || flasher.reset());
+        return Err(error);
     }
     let outcome = route_unit(progress, config, usb, &silicon, flasher, initramfs.len(), &port, &run_dir)?;
     finish(progress, config, &run_dir, &outcome, Some(&port))

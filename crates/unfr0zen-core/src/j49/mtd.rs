@@ -89,6 +89,11 @@ fn unpack(image: &[u8]) -> Option<(Vec<u8>, u32)> {
     Some((kernel, load))
 }
 
+/// The table in a whole uImage's kernel.
+pub fn table_of(image: &[u8]) -> Option<Vec<Partition>> {
+    unpack(image).and_then(|(kernel, load)| table_in(&kernel, load))
+}
+
 /// Finds the table in an image read block by block: raw blocks in, each
 /// kernel met is tried until one has it. A kernel skips bad blocks, as here.
 #[derive(Default)]

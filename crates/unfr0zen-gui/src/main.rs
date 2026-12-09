@@ -55,6 +55,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use unfr0zen_host::common::boot;
 use unfr0zen_host::flow::default_data_dir;
+use unfr0zen_host::j49::stock;
 use unfr0zen_host::nand::Job;
 use unfr0zen_host::update;
 use unfr0zen_host::Device;
@@ -528,6 +529,12 @@ enum Task {
     Restore(PathBuf),
     Uboot,
     Boot,
+    /// Nest's own software onto a gen 2, the whole NAND backed up to the
+    /// file first.
+    NestSoftware {
+        backup: PathBuf,
+        factory_reset: bool,
+    },
 }
 
 impl Task {
@@ -539,6 +546,7 @@ impl Task {
             Task::Restore(_) => tr!("task.restore"),
             Task::Uboot => tr!("task.uboot"),
             Task::Boot => tr!("task.boot"),
+            Task::NestSoftware { .. } => tr!("task.nest_software"),
         }
     }
 
@@ -550,6 +558,7 @@ impl Task {
             Task::Restore(_) => "Restore NAND",
             Task::Uboot => "Load recovery U-Boot",
             Task::Boot => "Rescue",
+            Task::NestSoftware { .. } => "Install Nest software",
         }
     }
 
@@ -561,6 +570,7 @@ impl Task {
             Task::Restore(_) => tr!("task.restoring"),
             Task::Uboot => tr!("task.loading_uboot"),
             Task::Boot => tr!("task.booting"),
+            Task::NestSoftware { .. } => tr!("task.installing_nest_software"),
         }
     }
 
@@ -570,19 +580,19 @@ impl Task {
             Task::SetUp | Task::BackupSetUp(_) => Page::SetUp,
             Task::Backup(_) | Task::Restore(_) => Page::Backups,
             Task::Uboot => Page::Uboot,
-            Task::Boot => Page::Boot,
+            Task::Boot | Task::NestSoftware { .. } => Page::Boot,
         }
     }
 
     /// The task writes a backup into the folder, or reads one from it.
     fn is_nand(&self) -> bool {
-        matches!(self, Task::Backup(_) | Task::BackupSetUp(_) | Task::Restore(_))
+        matches!(self, Task::Backup(_) | Task::BackupSetUp(_) | Task::Restore(_) | Task::NestSoftware { .. })
     }
 
     /// The backup the task writes.
     fn backup(&self) -> Option<&PathBuf> {
         match self {
-            Task::Backup(out) | Task::BackupSetUp(out) => Some(out),
+            Task::Backup(out) | Task::BackupSetUp(out) | Task::NestSoftware { backup: out, .. } => Some(out),
             _ => None,
         }
     }
@@ -638,6 +648,8 @@ struct App {
     logs: LogContext,
     /// The question a restore waits on before it writes, and where the answer goes.
     confirm: Option<(String, Sender<bool>)>,
+    /// The setup asks whether to update the unit's outdated Nest software first.
+    offer: Option<(stock::Outdated, Sender<bool>)>,
     /// The backup a click asked to delete, until the question is answered.
     delete: Option<PathBuf>,
     /// The restore-from-file dialog a click opened, and the channel its
@@ -695,6 +707,8 @@ struct App {
     quit_asked: bool,
     /// The person chose to quit mid-run; the next close goes through.
     quit_anyway: bool,
+    /// Rescue's Nest software erases the user's data too.
+    factory_reset: bool,
 }
 
 impl Default for App {
@@ -708,6 +722,7 @@ impl Default for App {
             task: None,
             logs: LogContext::default(),
             confirm: None,
+            offer: None,
             delete: None,
             pending_image: None,
             sdp_wait: None,
@@ -735,6 +750,7 @@ impl Default for App {
             updates: Updates::default(),
             quit_asked: false,
             quit_anyway: false,
+            factory_reset: false,
         }
     }
 }
@@ -870,6 +886,23 @@ impl App {
             Task::Restore(image) => Ok(Run::nand(Job::Restore(image.clone()), WAIT_USB)),
             Task::Uboot => Ok(Run::task(move |progress| boot::uboot(WAIT_USB, None, progress))),
             Task::Boot => Ok(Run::task(move |progress| unfr0zen_host::flow::boot(WAIT_USB, None, progress))),
+            Task::NestSoftware { backup, factory_reset } => backup_folder(backup).map(|_| {
+                let data_dir = default_data_dir();
+                let config = unfr0zen_host::Config {
+                    options: Default::default(),
+                    omap: None,
+                    wait_usb: WAIT_USB,
+                    wait_shell: Duration::ZERO,
+                    work_dir: data_dir.join("runs"),
+                    data_dir,
+                };
+                let request = stock::Request {
+                    version: stock::LATEST.into(),
+                    factory_reset: *factory_reset,
+                    backup: backup.clone(),
+                };
+                Run::nest_software(config, request)
+            }),
         };
         self.logs = LogContext::default();
         self.task = Some(task);
@@ -972,6 +1005,7 @@ impl App {
             Event::Waiting(message) => self.logs.waiting = Some(message),
             Event::Transfer { done, next, total } => self.on_transfer(done, next, total),
             Event::Confirm(question, reply) => self.confirm = Some((question, reply)),
+            Event::OfferUpdate(outdated, reply) => self.offer = Some((outdated, reply)),
             Event::Phase(phase) => {
                 self.close_phase(true);
                 self.logs.phases.push(PhaseRow { phase, started: Instant::now(), done: None });
@@ -1124,7 +1158,7 @@ impl App {
             Page::Backups => self.backups_page(ui),
             Page::Logs => self.logs_page(ui),
             Page::Uboot => self.uboot_page(ui),
-            Page::Boot => self.command_page(ui, Task::Boot, tr!("boot.description"), tr!("task.boot")),
+            Page::Boot => self.boot_page(ui),
             Page::Terminal => self.terminal_page(ui),
             Page::About => about::page(ui),
         });
@@ -1136,6 +1170,8 @@ impl App {
             self.quit_ui(ctx);
         } else if self.confirm.is_some() {
             self.confirm_ui(ctx);
+        } else if self.offer.is_some() {
+            self.offer_ui(ctx);
         } else if self.sdp_wait.is_some() {
             self.sdp_ui(ctx);
         } else if self.delete.is_some() {
@@ -1918,6 +1954,54 @@ impl App {
         self.uboot.ui(ui, idle);
     }
 
+    /// Rescue, and under it Nest's own software for a gen 2.
+    fn boot_page(&mut self, ui: &mut egui::Ui) {
+        self.command_page(ui, Task::Boot, tr!("boot.description"), tr!("task.boot"));
+        // Only with a gen 2 on USB, or while its install runs (the unit
+        // leaves USB as it restarts).
+        let probe = Task::NestSoftware { backup: PathBuf::new(), factory_reset: false };
+        let installing = self.running() && matches!(self.task, Some(Task::NestSoftware { .. }));
+        if !self.command_target_on_bus(&probe) && !installing {
+            return;
+        }
+        ui.add_space(20.0);
+        setup::separator(ui);
+        ui.add_space(12.0);
+        ui.label(egui::RichText::new(tr!("nest_software.title")).font(medium(17.0)).color(TEXT));
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(tr!("nest_software.description", version = stock::LATEST)).color(MUTED),
+            )
+            .wrap(),
+        );
+        ui.add_space(12.0);
+        let idle = self.idle();
+        setup::toggle_card(
+            ui,
+            &mut self.factory_reset,
+            idle,
+            tr!("nest_software.factory_reset"),
+            tr!("nest_software.factory_reset_about"),
+        );
+        ui.horizontal(|ui| {
+            if accent_button(
+                ui,
+                &tr!("nest_software.install", version = stock::LATEST),
+                idle && self.command_target_on_bus(&probe),
+            )
+            .on_disabled_hover_text(tr!("nest_software.disabled"))
+            .clicked()
+            {
+                let backup = self.library.fresh_path();
+                self.start(Task::NestSoftware { backup, factory_reset: self.factory_reset });
+            }
+            if matches!(self.task, Some(Task::NestSoftware { .. })) {
+                self.task_summary(ui, Page::Boot);
+            }
+        });
+    }
+
     /// One supported unit on USB in any mode. Recovery U-Boot needs an i.MX6.
     fn command_target_on_bus(&self, task: &Task) -> bool {
         matches!(self.bus.current(), Bus::One(seen) if command_devices(task).contains(&seen.device))
@@ -2160,6 +2244,42 @@ impl App {
         }
     }
 
+    /// The setup's offer to update a gen 2's Nest software, too old for it,
+    /// first; Cancel stops the run.
+    fn offer_ui(&mut self, ctx: &egui::Context) {
+        let Some((outdated, _)) = &self.offer else { return };
+        let installed = outdated.installed.as_deref().unwrap_or(tr!("update_first.unknown"));
+        let text = tr!("update_first.versions", installed = installed, oldest = stock::OLDEST_SUPPORTED);
+        let reset = match outdated.factory_reset {
+            true => tr!("update_first.reset", latest = outdated.latest),
+            false => tr!("update_first.kept", latest = outdated.latest),
+        };
+        let answer = backdrop::modal(ctx, "offer_update")
+            .show(ctx, |ui| {
+                ui.set_max_width(360.0);
+                dialog_title(ui, tr!("update_first.title"));
+                ui.add(egui::Label::new(text).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(reset).color(MUTED)).wrap());
+                let mut answer = None;
+                ui.horizontal(|ui| {
+                    if setup::page_button(ui, tr!("update_first.skip"), Look::Secondary, true).clicked() {
+                        answer = Some(false);
+                    }
+                    let update = tr!("update_first.update", latest = outdated.latest);
+                    if setup::page_button(ui, &update, Look::Primary, true).clicked() {
+                        answer = Some(true);
+                    }
+                });
+                answer
+            })
+            .inner;
+        if let Some(yes) = answer {
+            if let Some((_, reply)) = self.offer.take() {
+                let _ = reply.send(yes);
+            }
+        }
+    }
+
     fn delete_ui(&mut self, ctx: &egui::Context) {
         let Some(path) = self.delete.clone() else { return };
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -2361,6 +2481,7 @@ fn nav_icon(painter: &egui::Painter, page: Page, c: egui::Pos2, color: egui::Col
 fn command_devices(task: &Task) -> &'static [Device] {
     match task {
         Task::Boot => &[Device::Diamond3, Device::J49, Device::Diamond, Device::Onyx],
+        Task::NestSoftware { .. } => &[Device::J49],
         _ => &[Device::Diamond3, Device::Onyx],
     }
 }
@@ -3287,6 +3408,10 @@ mod tests {
         card.on_event(Event::Begin("Back up NAND".into()));
         card.on_transfer(210 << 20, 16 << 20, 512 << 20);
         dialog("10-run-card", &mut card);
+        let mut offer = App::default();
+        let outdated = stock::Outdated { installed: Some("4.0.1".into()), latest: stock::LATEST, factory_reset: true };
+        offer.on_event(Event::OfferUpdate(outdated, std::sync::mpsc::channel().0));
+        dialog("11-update-first", &mut offer);
     }
 
     /// The README's and the website's screenshots, as bare windows at 2x in

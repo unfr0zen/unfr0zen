@@ -13,6 +13,7 @@ use std::time::Duration;
 use clap::{CommandFactory, Parser, Subcommand};
 use unfr0zen_host::common::boot;
 use unfr0zen_host::flow::default_data_dir;
+use unfr0zen_host::j49::stock;
 use unfr0zen_host::nand::{self, Job};
 use unfr0zen_host::update;
 use unfr0zen_host::{init_logging, log_path, mask_url, run, set_selection, CancelFlag, Config, Device, SetupInputs};
@@ -160,6 +161,22 @@ enum Command {
     Verify { image: PathBuf },
     /// Write IMAGE, a backup verified against its .sha256, back to NAND (asks first)
     Restore { image: PathBuf },
+    /// gen 2: install Nest's own software from Google's update package into both slots, over any version,
+    /// after backing up the whole NAND; settings carry over from 4.5 and later, else the unit is factory reset
+    NestSoftware {
+        /// the version, from 4.0.1 to the newest
+        #[arg(long, default_value = stock::LATEST)]
+        version: String,
+        /// erase settings, schedule and logs; the serial number, keys and pairing data stay
+        #[arg(long)]
+        factory_reset: bool,
+        /// where the NAND backup goes (default: nand-<date>-<time>.bin in the current directory)
+        #[arg(long, value_name = "OUT")]
+        backup: Option<PathBuf>,
+        /// write FILE, a raw NAND image (2112-byte pages), in place instead of a unit; no backup
+        #[arg(long, value_name = "FILE")]
+        nand_image: Option<PathBuf>,
+    },
     /// Replace this executable with the latest release from GitHub, if newer
     Update,
 }
@@ -172,6 +189,22 @@ fn parse_device(value: &str) -> Result<Device, String> {
         "onyx" => Ok(Device::Onyx),
         _ => Err("expected diamond, j49, diamond3 or onyx".into()),
     }
+}
+
+/// Asks on the terminal whether to update a gen 2's Nest software, too old
+/// for the setup, first; no stops the run.
+fn ask_update(outdated: &stock::Outdated) -> bool {
+    let installed = outdated.installed.as_deref().unwrap_or("unknown");
+    let settings = if outdated.factory_reset { "resets" } else { "keeps" };
+    ui::waiting(&format!(
+        "Nest software too old: {installed} installed, {} or later needed; {} {settings} settings",
+        stock::OLDEST_SUPPORTED,
+        outdated.latest
+    ));
+    print!("⠿ Update to {}? No cancels the setup [y/N]: ", outdated.latest);
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).is_ok() && matches!(answer.trim(), "y" | "Y" | "yes")
 }
 
 /// Asks on the terminal before a restore overwrites NAND.
@@ -328,7 +361,7 @@ pub fn main() {
     let result = match &args.command {
         None => match &args.nand_image {
             Some(image) => unfr0zen_host::j49::run_image(&config, image, &mut progress),
-            None => run(&config, &mut progress, &cancel),
+            None => run(&config, &mut progress, &cancel, &mut ask_update),
         },
         Some(Command::Sensors { .. } | Command::Nlclient { .. }) => unreachable!("handled before USB setup"),
         Some(Command::Uboot) => boot::uboot(config.wait_usb, config.omap, &mut progress),
@@ -353,6 +386,17 @@ pub fn main() {
             &mut confirm_restore,
             &cancel,
         ),
+        Some(Command::NestSoftware { version, factory_reset, backup, nand_image }) => {
+            let request = stock::Request {
+                version: version.clone(),
+                factory_reset: *factory_reset,
+                backup: backup.clone().unwrap_or_else(nand::default_backup),
+            };
+            match nand_image {
+                Some(image) => stock::run_image(&config, &request, image, &mut progress),
+                None => stock::run(&config, &request, &mut progress, &cancel),
+            }
+        }
         Some(Command::Update) => update(),
     };
     finish(result);

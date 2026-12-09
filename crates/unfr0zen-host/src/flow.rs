@@ -370,17 +370,24 @@ pub(crate) fn start_log(progress: &mut dyn Progress, stamp: &str) -> Result<Path
 /// Runs the recovery from whatever mode the unit is in to a confirmed root
 /// shell, writing run records under `work_dir` and the timestamped run log.
 /// Returns the final status line.
-pub fn run(config: &Config, progress: &mut dyn Progress, cancel: &device::CancelFlag) -> Result<String> {
-    run_after_backup(config, None, progress, cancel)
+pub fn run(
+    config: &Config,
+    progress: &mut dyn Progress,
+    cancel: &device::CancelFlag,
+    offer: &mut dyn FnMut(&j49::stock::Outdated) -> bool,
+) -> Result<String> {
+    run_after_backup(config, None, progress, cancel, offer)
 }
 
 /// [`run`], with the whole NAND backed up to `backup` first, while the unit
 /// is in recovery for the setup: one entry into USB download mode for both.
+/// `offer` is asked whether to update a gen 2's outdated Nest software first.
 pub fn run_after_backup(
     config: &Config,
     backup: Option<&Path>,
     progress: &mut dyn Progress,
     cancel: &device::CancelFlag,
+    offer: &mut dyn FnMut(&j49::stock::Outdated) -> bool,
 ) -> Result<String> {
     if let Some(out) = backup.filter(|out| out.exists()) {
         return Err(failure(format!("{} exists", out.display())));
@@ -392,7 +399,7 @@ pub fn run_after_backup(
             Err(failure("--dark-theme is only for the 1st and 2nd generation"))
         }
         Device::Diamond3 | Device::Onyx => crate::common::recovery::run(config, progress, unit, cancel, backup),
-        Device::Diamond | Device::J49 => j49::run(config, progress, unit, cancel, backup),
+        Device::Diamond | Device::J49 => j49::run(config, progress, unit, cancel, backup, offer),
     }
 }
 

@@ -133,7 +133,8 @@ pub fn detect(progress: &mut dyn Progress, wait: Duration, omap: Option<Device>,
                 }
                 return Ok(unit);
             }
-            thread::sleep(Duration::from_millis(500));
+            // The OMAP boot ROM takes x-loader only for a moment after it enumerates.
+            thread::sleep(Duration::from_millis(5));
         }
         Err(Error::Timeout("no unit entered USB download mode".into()))
     })?;

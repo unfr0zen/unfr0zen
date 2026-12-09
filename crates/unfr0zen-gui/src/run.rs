@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use unfr0zen_host::j49::stock;
 use unfr0zen_host::nand::{self, Job};
 use unfr0zen_host::{run_after_backup, CancelFlag, Config, Phase, Progress};
 
@@ -33,6 +34,9 @@ pub enum Event {
     },
     /// The job waits for a yes or no to the question before it writes.
     Confirm(String, Sender<bool>),
+    /// The setup waits to hear whether to update the unit's outdated Nest
+    /// software first.
+    OfferUpdate(stock::Outdated, Sender<bool>),
     /// A setup run entered this phase; the one before it is done.
     Phase(Phase),
     /// The run finished: the final status, or the error text.
@@ -85,7 +89,13 @@ impl Run {
     /// The recovery flow that sets up the unit, with the whole NAND backed
     /// up to `backup` first, in the same recovery session.
     pub fn start(config: Config, backup: Option<PathBuf>) -> Self {
-        Self::spawn(move |progress, _, cancel| run_after_backup(&config, backup.as_deref(), progress, &cancel))
+        Self::spawn(move |progress, tx, cancel| {
+            let mut offer = |outdated: &stock::Outdated| {
+                let (answer, reply) = mpsc::channel();
+                tx.send(Event::OfferUpdate(outdated.clone(), answer)).is_ok() && reply.recv().unwrap_or(false)
+            };
+            run_after_backup(&config, backup.as_deref(), progress, &cancel, &mut offer)
+        })
     }
 
     /// A whole-NAND backup or restore.
@@ -93,6 +103,11 @@ impl Run {
         Self::spawn(move |progress, tx, cancel| {
             nand::run(&job, wait_usb, None, progress, &mut |question| confirm(&tx, question), &cancel)
         })
+    }
+
+    /// Nest's own software onto a gen 2, the whole NAND backed up first.
+    pub fn nest_software(config: Config, request: stock::Request) -> Self {
+        Self::spawn(move |progress, _, cancel| stock::run(&config, &request, progress, &cancel))
     }
 
     /// Any other job that reports through a [`Progress`]: the advanced

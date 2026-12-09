@@ -139,11 +139,20 @@ impl App {
         self.logs.phases.last().is_some_and(|row| row.phase == Phase::Backup && row.done.is_none())
     }
 
+    /// The flow's run is in its Upgrading phase.
+    fn upgrading(&self) -> bool {
+        self.logs.phases.last().is_some_and(|row| row.phase == Phase::Upgrade && row.done.is_none())
+    }
+
     /// The phases the flow's run goes through: Backing up only when it
-    /// backs up first.
+    /// backs up first, Upgrading only once the run upgrades.
     fn flow_phases(&self) -> Vec<Phase> {
         let backup = matches!(self.task, Some(Task::BackupSetUp(_)));
-        PHASES.into_iter().filter(|&phase| phase != Phase::Backup || backup).collect()
+        let upgrade = self.logs.phases.iter().any(|row| row.phase == Phase::Upgrade);
+        PHASES
+            .into_iter()
+            .filter(|&phase| (phase != Phase::Backup || backup) && (phase != Phase::Upgrade || upgrade))
+            .collect()
     }
 
     /// Back to the first step, for another unit; the choices stay.
@@ -397,26 +406,30 @@ impl App {
     /// steps so far beside it; a failure says why and offers the
     /// way back.
     fn running_page(&mut self, ui: &mut egui::Ui, error: Option<String>) {
-        let backing_up = self.backing_up();
+        let upgrading = self.upgrading();
+        let ring_label = match (self.backing_up(), upgrading) {
+            (true, _) => tr!("setup.ring_backing_up"),
+            (_, true) => tr!("setup.ring_upgrading"),
+            _ => tr!("setup.ring_setting_up"),
+        };
         ui.add_space(((ui.available_height() - 300.0) * 0.4).max(20.0));
         ui.horizontal_top(|ui| {
             ui.add_space(16.0);
             let (fraction, label, big, under) = if error.is_some() {
                 (None, tr!("setup.ring_stopped"), "!".to_string(), String::new())
-            } else if let Some(t) = self.logs.transfer.as_ref().filter(|t| t.shown() < t.total) {
+            // Upgrading writes partition after partition: the rolling time
+            // alone, not each one's share.
+            } else if let Some(t) = self.logs.transfer.as_ref().filter(|t| t.shown() < t.total && !upgrading) {
                 let fraction = t.shown() as f32 / t.total.max(1) as f32;
                 let left =
                     t.speed().map(|rate| ((t.total.saturating_sub(t.shown())) as f64 / rate / 60.0).ceil() as u64);
                 let under = left.map_or_else(String::new, |m| tr!("setup.minutes_left", minutes = m.max(1)));
-                let label = if backing_up { tr!("setup.ring_backing_up") } else { tr!("setup.ring_setting_up") };
-                (Some(fraction), label, format!("{}", (fraction * 100.0).floor() as u32), under)
+                (Some(fraction), ring_label, format!("{}", (fraction * 100.0).floor() as u32), under)
             } else if self.sdp_wait.is_some() {
-                let label = if backing_up { tr!("setup.ring_backing_up") } else { tr!("setup.ring_setting_up") };
-                (Some(0.0), label, String::new(), String::new())
+                (Some(0.0), ring_label, String::new(), String::new())
             } else {
-                let label = if backing_up { tr!("setup.ring_backing_up") } else { tr!("setup.ring_setting_up") };
                 let seconds = self.logs.rows.first().map_or(0, |r| r.started.elapsed().as_secs());
-                (None, label, format!("{}:{:02}", seconds / 60, seconds % 60), String::new())
+                (None, ring_label, format!("{}:{:02}", seconds / 60, seconds % 60), String::new())
             };
             progress_ring(ui, 260.0, fraction, label, &big, &under, error.is_some());
             ui.add_space(40.0);
@@ -1289,8 +1302,16 @@ enum StepMark {
 }
 
 /// A setup run's phases, in order.
-const PHASES: [Phase; 7] =
-    [Phase::DownloadMode, Phase::Recovery, Phase::Backup, Phase::Check, Phase::Prepare, Phase::SetUp, Phase::Restart];
+const PHASES: [Phase; 8] = [
+    Phase::DownloadMode,
+    Phase::Recovery,
+    Phase::Backup,
+    Phase::Upgrade,
+    Phase::Check,
+    Phase::Prepare,
+    Phase::SetUp,
+    Phase::Restart,
+];
 
 /// What a phase is called beside the ring.
 fn phase_title(phase: Phase) -> &'static str {
@@ -1298,6 +1319,7 @@ fn phase_title(phase: Phase) -> &'static str {
         Phase::DownloadMode => tr!("setup.phase.download_mode"),
         Phase::Recovery => tr!("setup.phase.recovery"),
         Phase::Backup => tr!("setup.phase.backup"),
+        Phase::Upgrade => tr!("setup.phase.upgrade"),
         Phase::Check => tr!("setup.phase.check"),
         Phase::Prepare => tr!("setup.phase.prepare"),
         Phase::SetUp => tr!("setup.phase.setup"),
