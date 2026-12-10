@@ -687,6 +687,7 @@ fn installs_nestlocal(volume: &mut impl Volume, settings: &crate::bundle::Settin
 /// Whether the setup makes nlclient skip its Heat Link wiring errors
 /// (nlclient::heat_link): a Heat Link model whose radio nestlocal holds for
 /// Zigbee or Thread never reaches a wireless Heat Link, and they (H71 on) would stop it.
+/// nlclient's WPAN sleep controller then answers for the stopped wpantund too (nlclient::wpan_sleep).
 pub fn silences_heat_link(target: Device, settings: &crate::bundle::Settings) -> bool {
     matches!(target, Device::J49 | Device::Diamond3 | Device::Onyx) && (settings.zigbee || settings.thread)
 }
@@ -738,6 +739,7 @@ pub fn prepare_screen(
         }
         if heat_link {
             crate::nlclient::heat_link::patch(source, &mut output)?;
+            crate::nlclient::wpan_sleep::patch(source, &mut output)?;
         }
         if block_cloud {
             patch_check_url(&mut output, crate::nlclient::BINARY, true)?;
@@ -2765,6 +2767,12 @@ esac
             (0..screen.len() / 4 * 4).step_by(4).filter(|&i| silenced[i..i + 4] != screen[i..i + 4]).collect();
         let [at] = changed[..] else { panic!("{} words changed", changed.len()) };
         assert_eq!(silenced[at..at + 4], ret.to_le_bytes());
+        // With the radio taken, the WPAN sleep controller answers for wpantund too.
+        let mut answered = silenced.clone();
+        crate::nlclient::wpan_sleep::patch(&source, &mut answered).unwrap();
+        let stubs: Vec<_> =
+            (0..screen.len() / 4 * 4).step_by(4).filter(|&i| answered[i..i + 4] != silenced[i..i + 4]).collect();
+        assert_eq!(stubs.len(), 5);
         let thread =
             Overlay { files: vec![("nestlabs/sbin/ot-daemon".into(), 0o755, b"OT".to_vec())], directories: vec![] };
         let matter = Some(Matter::from_pairing_code(nestlocal::DEFAULT_MATTER_CODE).unwrap());
@@ -2774,8 +2782,12 @@ esac
             Options { matter, ..off.clone() },
         ] {
             run(&mut volume, &on);
-            let word = &volume.files[crate::nlclient::BINARY].2[at..at + 4];
-            assert_eq!(word == ret.to_le_bytes(), on.zigbee || on.thread.is_some());
+            let output = &volume.files[crate::nlclient::BINARY].2;
+            let taken = on.zigbee || on.thread.is_some();
+            assert_eq!(output[at..at + 4] == ret.to_le_bytes(), taken);
+            for &i in &stubs {
+                assert_eq!(output[i..i + 4] == answered[i..i + 4], taken);
+            }
             run(&mut volume, &off);
             assert_eq!(volume.files[crate::nlclient::BINARY].2, screen);
         }
