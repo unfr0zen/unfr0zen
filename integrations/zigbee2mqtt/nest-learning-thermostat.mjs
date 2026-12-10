@@ -65,6 +65,10 @@
 //   53  emergency heat mode     Binary Output (emergency heat wired); systemMode emergency_heating too
 //   54  temperature lock low    Analog Output, °C, 4.5-35
 //   55  temperature lock high   Analog Output, °C, 4.5-35; the same low and high lock one temperature
+//   57  motion                  Occupancy Sensing (PIR): the thermostat's occupancy, its motion sensors'
+//   58  light                   Illuminance Measurement (gen 3): 0 is under 1 lx
+//   59  approach                Binary Input (gen 1, the one with a proximity sensor): someone close to the
+//                               unit in the last 15 minutes
 //
 // The temperature lock itself is Thermostat User Interface Configuration's
 // keypad lockout (0 off, 1 on), which takes a PIN set first: four digits,
@@ -153,6 +157,8 @@ const HOT_WATER_BOOST = 44;
 // Whole minutes, with zero stopping the boost.
 const HOT_WATER_BOOST_MAX_MINUTES = 120;
 const TEMPERATURE_SOURCE = 28;
+const MOTION_SENSOR = 57;
+const LIGHT = 58;
 const SWITCHES = {
   auto_schedule: 10,
   home_away_assist: 11,
@@ -234,6 +240,7 @@ const STATES = {
   cool_stage_1: 37,
   cool_stage_2: 38,
   cool_stage_3: 39,
+  approach: 59,
 };
 // Label, Home Assistant metadata (a name beside a device class, which
 // Home Assistant would name it after otherwise), description.
@@ -254,6 +261,11 @@ const STATE_LABELS = {
   hot_water: ["Hot water", { deviceClass: "heat", name: "Hot water" }, "Hot water is heating"],
   humidifier: ["Humidifier", { deviceClass: "running", name: "Humidifier" }, "The humidifier runs"],
   dehumidifier: ["Dehumidifier", { deviceClass: "running", name: "Dehumidifier" }, "The dehumidifier runs"],
+  approach: [
+    "Approach",
+    { deviceClass: "occupancy", name: "Approach" },
+    "Someone close to the thermostat in the last 15 minutes",
+  ],
   ...Object.fromEntries(
     Object.entries({
       heat_stage_1: "Heat stage 1",
@@ -740,6 +752,27 @@ const nest = {
     convert: (model, msg) => {
       if (msg.endpoint.ID === BACKPLATE && msg.data.measuredValue !== undefined && msg.data.measuredValue !== -32768) {
         return { backplate_temperature: msg.data.measuredValue / 100 };
+      }
+    },
+  },
+  // Occupancy Sensing on its own endpoint: the thermostat's occupancy again.
+  motion: {
+    cluster: "msOccupancySensing",
+    type: ["attributeReport", "readResponse"],
+    convert: (model, msg) => {
+      if (msg.endpoint.ID === MOTION_SENSOR && msg.data.occupancy !== undefined) {
+        return { occupancy: (msg.data.occupancy & 1) === 1 };
+      }
+    },
+  },
+  // MeasuredValue is 10000 log10(lux) + 1; 0 too dark to measure, 0xffff none.
+  light: {
+    cluster: "msIlluminanceMeasurement",
+    type: ["attributeReport", "readResponse"],
+    convert: (model, msg) => {
+      const value = msg.data.measuredValue;
+      if (msg.endpoint.ID === LIGHT && Number.isInteger(value) && value !== 0xffff) {
+        return { illuminance: value === 0 ? 0 : Math.round(10 ** ((value - 1) / 10000)) };
       }
     },
   },
@@ -1391,6 +1424,8 @@ const definition = {
     nest.theme_install_protocol,
     nest.running,
     nest.backplate,
+    nest.motion,
+    nest.light,
     nest.paired_sensor,
     nest.outputs,
     nest.heat_pump,
@@ -1484,6 +1519,16 @@ const definition = {
         .withHomeAssistant({ deviceClass: "temperature", name: "Backplate temperature" })
         .withDescription("Temperature at the backplate"),
     ];
+    if (has(device, LIGHT, "msIlluminanceMeasurement")) {
+      result.push(
+        e
+          .numeric("illuminance", ea.STATE)
+          .withUnit("lx")
+          .withLabel("Illuminance")
+          .withHomeAssistant({ deviceClass: "illuminance", name: "Illuminance" })
+          .withDescription("Light at the thermostat, the brightest of its last five-minute reading"),
+      );
+    }
     const running = {
       heating: [canHeat, "Heating", "heat"],
       cooling: [canCool, "Cooling", "cold"],
@@ -1988,6 +2033,12 @@ const definition = {
     }
     for (const id of [...Object.values(STATES), TEMPERATURE_SOURCE]) {
       await read(id, "genBinaryInput");
+    }
+    if (device.getEndpoint(MOTION_SENSOR)?.supportsInputCluster("msOccupancySensing")) {
+      await device.getEndpoint(MOTION_SENSOR).read("msOccupancySensing", ["occupancy"]);
+    }
+    if (device.getEndpoint(LIGHT)?.supportsInputCluster("msIlluminanceMeasurement")) {
+      await device.getEndpoint(LIGHT).read("msIlluminanceMeasurement", ["measuredValue"]);
     }
   },
 };

@@ -127,11 +127,14 @@ impl PairingAttempt {
 
 /// Whether an attribute moved enough from its last report to report again:
 /// the unit's own readings by thermostat/report.rs's steps (0.1 °C, 1 %),
-/// in ZCL's hundredths; the battery is reported in whole percents already.
+/// in ZCL's hundredths, and the light by a tenth (10000 log10 1.1); the
+/// battery is reported in whole percents already.
 fn moved(cluster: u16, attribute: u16, before: &Value, after: &Value) -> bool {
     let step = match (cluster, attribute) {
         (THERMOSTAT, 0x0000) | (clusters::TEMPERATURE, 0x0000) => 10,
         (clusters::HUMIDITY, 0x0000) => 100,
+        // About a tenth of the light, as occupancy.rs tells of it.
+        (clusters::ILLUMINANCE, 0x0000) => 414,
         _ => return before != after,
     };
     match (before, after) {

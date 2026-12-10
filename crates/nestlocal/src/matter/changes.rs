@@ -12,21 +12,29 @@
 //! (on its own endpoint), Battery device.battery_level, Thermostat's
 //! LocalTemperature the state's current_temperature, and ExternalTemperature
 //! the stand-in sensor's reading. The test `the_narrowed_fields_are_read_only_where_listed`
-//! holds the clusters to that.
+//! holds the clusters to that. What the unit's front sensors show
+//! (thermostat/occupancy.rs) reaches the Thermostat's Occupancy and the
+//! sensor endpoints alone, the light once it moves past its step.
 
 use std::collections::BTreeMap;
 
+use rs_matter::dm::clusters::decl::illuminance_measurement::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::mode_select::ClusterHandler as _;
+use rs_matter::dm::clusters::decl::occupancy_sensing::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::power_source::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::relative_humidity_measurement::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::temperature_measurement::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::thermostat::{self as thermostat_cluster, ClusterHandler as _};
 use rs_matter::dm::{AttrChangeNotifier, AttrId, ClusterId, EndptId};
 
-use super::extras::{Backplate, Battery, ExternalTemperature, Humidity, BACKPLATE, BATTERY, EXTERNAL_TEMPERATURE};
+use super::extras::{
+    Approach, Backplate, Battery, ExternalTemperature, Humidity, Light, Motion, APPROACH_SENSOR, BACKPLATE, BATTERY,
+    EXTERNAL_TEMPERATURE, LIGHT_SENSOR, MOTION_SENSOR,
+};
 use super::thermostat::Thermostat;
 use super::{Nest, THERMOSTAT};
 use crate::cloud::json::Fields;
+use crate::thermostat::occupancy::light_moved;
 use crate::thermostat::report::{held, moved};
 
 /// What changed, as rs-matter takes it: an attribute, or a whole cluster.
@@ -57,6 +65,14 @@ fn local_temperature() -> Path {
     Path::Attr(THERMOSTAT, Thermostat::CLUSTER.id, thermostat_cluster::AttributeId::LocalTemperature as AttrId)
 }
 
+/// What the front sensors' clusters read.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Sensed {
+    occupied: bool,
+    approached: bool,
+    light: Option<u32>,
+}
+
 /// A state field, and what reads it. The state copies the device fields
 /// above under their own names (no cluster reads those copies but the
 /// rounded backplate_temperature), and shows the regulating sensor's
@@ -79,6 +95,7 @@ pub struct Seen {
     state: Fields,
     external: Option<f64>,
     source: Option<&'static str>,
+    sensed: Sensed,
 }
 
 impl Seen {
@@ -88,6 +105,10 @@ impl Seen {
             state: nest.view().state,
             external: nest.external_reading(),
             source: nest.temperature_source(),
+            sensed: {
+                let seen = nest.bridge.occupancy.seen();
+                Sensed { occupied: seen.occupied, approached: seen.approached, light: seen.light }
+            },
         }
     }
 
@@ -105,6 +126,9 @@ impl Seen {
         if !moved("external_temperature", as_number(self.external).as_ref(), as_number(now.external).as_ref()) {
             now.external = self.external;
         }
+        if !light_moved(self.sensed.light, now.sensed.light) {
+            now.sensed.light = self.sensed.light;
+        }
         let changed = self.changes(&now, serial);
         *self = now;
         changed
@@ -118,6 +142,17 @@ impl Seen {
         }
         if self.external != now.external {
             paths.push(Path::Cluster(EXTERNAL_TEMPERATURE, ExternalTemperature::CLUSTER.id));
+        }
+        if self.sensed.occupied != now.sensed.occupied {
+            let occupancy = thermostat_cluster::AttributeId::Occupancy as AttrId;
+            paths.push(Path::Attr(THERMOSTAT, Thermostat::CLUSTER.id, occupancy));
+            paths.push(Path::Cluster(MOTION_SENSOR, Motion::CLUSTER.id));
+        }
+        if self.sensed.approached != now.sensed.approached {
+            paths.push(Path::Cluster(APPROACH_SENSOR, Approach::CLUSTER.id));
+        }
+        if self.sensed.light != now.sensed.light {
+            paths.push(Path::Cluster(LIGHT_SENSOR, Light::CLUSTER.id));
         }
         let (device, shared) = (format!("device.{serial}"), format!("shared.{serial}"));
         let empty = Fields::new();
@@ -187,7 +222,7 @@ mod tests {
         let mut objects = BTreeMap::new();
         objects.insert("device.S".to_string(), dev);
         objects.insert("shared.S".to_string(), sh);
-        Seen { objects, state, external: None, source: Some("backplate") }
+        Seen { objects, state, external: None, source: Some("backplate"), sensed: Sensed::default() }
     }
 
     fn base() -> Seen {
@@ -219,6 +254,32 @@ mod tests {
         now.objects.get_mut("shared.S").unwrap().insert("current_temperature".into(), 21.5.into());
         now.state.insert("current_temperature".into(), 21.5.into());
         assert_eq!(base().changes(&now, "S"), Changed::Paths(vec![local_temperature()]));
+    }
+
+    #[test]
+    fn the_front_sensors_reach_only_their_clusters_and_the_light_past_its_step() {
+        let occupancy =
+            Path::Attr(THERMOSTAT, Thermostat::CLUSTER.id, thermostat_cluster::AttributeId::Occupancy as AttrId);
+        let mut seen = base();
+        let mut now = base();
+        now.sensed.occupied = true;
+        assert_eq!(
+            seen.advance(now.clone(), "S"),
+            Changed::Paths(vec![occupancy, Path::Cluster(MOTION_SENSOR, Motion::CLUSTER.id)])
+        );
+        now.sensed.approached = true;
+        now.sensed.light = Some(200);
+        assert_eq!(
+            seen.advance(now.clone(), "S"),
+            Changed::Paths(vec![
+                Path::Cluster(APPROACH_SENSOR, Approach::CLUSTER.id),
+                Path::Cluster(LIGHT_SENSOR, Light::CLUSTER.id)
+            ])
+        );
+        now.sensed.light = Some(210);
+        assert_eq!(seen.advance(now.clone(), "S"), Changed::Paths(vec![]), "under a tenth");
+        now.sensed.light = Some(230);
+        assert_eq!(seen.advance(now, "S"), Changed::Paths(vec![Path::Cluster(LIGHT_SENSOR, Light::CLUSTER.id)]));
     }
 
     #[test]

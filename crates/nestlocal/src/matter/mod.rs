@@ -45,9 +45,9 @@ use rs_matter::dm::clusters::decl::thermostat as thermostat_cluster;
 use rs_matter::dm::clusters::decl::water_heater_management::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::water_heater_mode::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::{
-    fan_control, fixed_label, mode_select, on_off, power_source, relative_humidity_measurement,
-    temperature_measurement, thermostat_user_interface_configuration as ui_config, water_heater_management,
-    water_heater_mode,
+    fan_control, fixed_label, illuminance_measurement, mode_select, occupancy_sensing, on_off, power_source,
+    relative_humidity_measurement, temperature_measurement, thermostat_user_interface_configuration as ui_config,
+    water_heater_management, water_heater_mode,
 };
 use rs_matter::dm::clusters::desc::{self, ClusterHandler as _};
 use rs_matter::dm::clusters::identify::{self, IdentifyAction, IdentifyHandler, IdentifyHooks};
@@ -56,7 +56,9 @@ use rs_matter::dm::clusters::ota_req::{ClusterHandler as _, OtaRequestorHandler}
 use rs_matter::dm::clusters::basic_info::BasicInfoConfig;
 use rs_matter::dm::clusters::decl::fan_control::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::fixed_label::ClusterHandler as _;
+use rs_matter::dm::clusters::decl::illuminance_measurement::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::mode_select::ClusterHandler as _;
+use rs_matter::dm::clusters::decl::occupancy_sensing::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::on_off::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::power_source::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::relative_humidity_measurement::ClusterHandler as _;
@@ -65,8 +67,8 @@ use rs_matter::dm::clusters::decl::thermostat::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::thermostat_user_interface_configuration::ClusterHandler as _;
 use rs_matter::dm::clusters::net_comm::{NetworkType, Networks};
 use rs_matter::dm::devices::{
-    DEV_TYPE_FAN, DEV_TYPE_MODE_SELECT, DEV_TYPE_OTA_REQUESTOR, DEV_TYPE_POWER_SOURCE, DEV_TYPE_ROOT_NODE,
-    DEV_TYPE_THERMOSTAT,
+    DEV_TYPE_FAN, DEV_TYPE_LIGHT_SENSOR, DEV_TYPE_MODE_SELECT, DEV_TYPE_OCCUPANCY_SENSOR, DEV_TYPE_OTA_REQUESTOR,
+    DEV_TYPE_POWER_SOURCE, DEV_TYPE_ROOT_NODE, DEV_TYPE_THERMOSTAT,
 };
 use rs_matter::dm::endpoints;
 use rs_matter::dm::AttrChangeNotifier;
@@ -89,8 +91,9 @@ use crate::logf;
 use crate::thermostat::bridge::{self, Bridge};
 
 use extras::{
-    Backplate, Battery, Display, ExternalTemperature, Fan, FanSchedule, FanTimer, HeatPump, HeatPumpSettings,
-    HoldDuration, HotWaterBoost, Humidity, Labels, LockRange, Screen, Switch, Switches, TemperatureSource,
+    Approach, Backplate, Battery, Display, ExternalTemperature, Fan, FanSchedule, FanTimer, HeatPump, HeatPumpSettings,
+    HoldDuration, HotWaterBoost, Humidity, Labels, Light, LockRange, Motion, Screen, Switch, Switches,
+    TemperatureSource,
 };
 use thermostat::{Equipment, Thermostat};
 
@@ -312,7 +315,7 @@ fn watch_changes(bridge: &Bridge) -> Changes {
     bridge.readings.on_change(move || {
         let _ = paired.try_send(());
     });
-    let occupancy = changed.clone();
+    let occupancy = valued.clone();
     let reading = valued.clone();
     let powered = changed.clone();
     let brightness = changed.clone();
@@ -1064,6 +1067,25 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
             clusters!(desc::DescHandler::CLUSTER, LockRange::CLUSTER, Labels::CLUSTER),
         ));
     }
+    endpoints.push(Endpoint::new(
+        extras::MOTION_SENSOR,
+        devices!(DEV_TYPE_OCCUPANCY_SENSOR),
+        clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, Motion::CLUSTER, Labels::CLUSTER),
+    ));
+    if crate::device::current().proximity {
+        endpoints.push(Endpoint::new(
+            extras::APPROACH_SENSOR,
+            devices!(DEV_TYPE_OCCUPANCY_SENSOR),
+            clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, Approach::CLUSTER, Labels::CLUSTER),
+        ));
+    }
+    if crate::device::current().light {
+        endpoints.push(Endpoint::new(
+            extras::LIGHT_SENSOR,
+            devices!(DEV_TYPE_LIGHT_SENSOR),
+            clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, Light::CLUSTER, Labels::CLUSTER),
+        ));
+    }
     let selects = [
         (extras::RADIANT_DURATION, boiler.radiant_duration),
         (extras::DHW_TARGET, boiler.dhw_target),
@@ -1150,6 +1172,9 @@ fn data_model<'a>(
         (extras::DHW_TARGET, "DHW Target Temperature"),
         (extras::RADIANT_DURATION, "True Radiant Max Duration"),
         (extras::LOCK_HIGH, "Temperature lock high"),
+        (extras::MOTION_SENSOR, "Motion"),
+        (extras::APPROACH_SENSOR, "Approach"),
+        (extras::LIGHT_SENSOR, "Illuminance"),
     ];
     names.extend(extras::BOILER_TEMPERATURES.iter().map(|&(id, _, name)| (id, name)));
     names.extend(switches.iter().map(|s| (s.endpoint, s.name)));
@@ -1304,6 +1329,27 @@ fn data_model<'a>(
                         && c == HeatPumpSettings::CLUSTER.id
                 },
                 Async(mode_select::HandlerAdaptor(HeatPumpSettings {
+                    dataver: Dataver::new_rand(&mut rand),
+                    nest: nest.clone(),
+                })),
+            )
+            .chain(
+                |e, c| e == extras::MOTION_SENSOR && c == Motion::CLUSTER.id,
+                Async(occupancy_sensing::HandlerAdaptor(Motion {
+                    dataver: Dataver::new_rand(&mut rand),
+                    nest: nest.clone(),
+                })),
+            )
+            .chain(
+                |e, c| e == extras::APPROACH_SENSOR && c == Approach::CLUSTER.id,
+                Async(occupancy_sensing::HandlerAdaptor(Approach {
+                    dataver: Dataver::new_rand(&mut rand),
+                    nest: nest.clone(),
+                })),
+            )
+            .chain(
+                |e, c| e == extras::LIGHT_SENSOR && c == Light::CLUSTER.id,
+                Async(illuminance_measurement::HandlerAdaptor(Light {
                     dataver: Dataver::new_rand(&mut rand),
                     nest: nest.clone(),
                 })),
@@ -1792,7 +1838,7 @@ mod tests {
         };
         assert_eq!(
             ids(false, crate::fields! {}, crate::fields! {"can_heat" => true}),
-            [0, 1, 2, 3, 10, 11, 12, 13, 14, 43, 44, 45, 46, 47, 48, 49, 56, 57]
+            [0, 1, 2, 3, 10, 11, 12, 13, 14, 43, 44, 45, 46, 47, 48, 49, 56, 57, 58, 60]
         );
         assert_eq!(
             ids(
@@ -1800,7 +1846,7 @@ mod tests {
                 crate::fields! {"has_humidifier" => true},
                 crate::fields! {"can_heat" => true, "can_cool" => true}
             ),
-            [0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 56, 57]
+            [0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 56, 57, 58, 60]
         );
     }
 

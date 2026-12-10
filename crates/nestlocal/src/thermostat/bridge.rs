@@ -434,7 +434,7 @@ pub fn eco_targets(state: &Fields) -> Option<(Option<f64>, Option<f64>)> {
     ))
 }
 
-fn rfc3339(t: f64) -> Value {
+pub(crate) fn rfc3339(t: f64) -> Value {
     chrono::DateTime::from_timestamp(t as i64, 0)
         .map_or(Value::Null, |t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string().into())
 }

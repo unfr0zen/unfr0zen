@@ -578,8 +578,8 @@ impl Bridge {
         }
     }
 
-    /// The state, with what no bucket holds: occupancy, the brightness the
-    /// unit shows, outside power and the stand-in sensor.
+    /// The state, with what no bucket holds: what the front sensors saw, the
+    /// brightness the unit shows, outside power and the stand-in sensor.
     fn shown(&self, dev: &Fields, sh: &Fields) -> Fields {
         let mut shown = self.state(dev, sh);
         if let Some((heat, cool)) = eco_targets(&shown) {
@@ -599,7 +599,18 @@ impl Bridge {
                 _ => {}
             }
         }
-        shown.insert("occupancy".into(), self.occupancy.occupied().into());
+        let sensed = self.occupancy.seen();
+        let time = |t: Option<i64>| t.map_or(Value::Null, |t| crate::thermostat::bridge::rfc3339(t as f64));
+        shown.insert("occupancy".into(), sensed.occupied.into());
+        shown.insert("last_motion".into(), time(sensed.last_motion));
+        if crate::device::current().proximity {
+            shown.insert("approach".into(), sensed.approached.into());
+            shown.insert("last_approach".into(), time(sensed.last_approach));
+        }
+        if crate::device::current().light {
+            let lux = sensed.light.and_then(|reading| crate::thermostat::light::lux(dev, reading));
+            shown.insert("illuminance".into(), lux.map_or(Value::Null, |lux| ((lux * 100.0).round() / 100.0).into()));
+        }
         let (brightness, automatic) = crate::nlclient::brightness::reported(dev, self.brightness.shown());
         shown.insert("screen_brightness".into(), brightness.map_or(Value::Null, Value::from));
         shown.insert("screen_brightness_auto".into(), automatic.into());
