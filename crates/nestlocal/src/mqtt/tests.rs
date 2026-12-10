@@ -397,6 +397,12 @@ fn the_themes_are_a_select_whose_options_follow_the_folder() {
     assert!(config["options"].as_array().unwrap().contains(&s["theme"]));
     crate::nlclient::theme::tests::set(&themes, offered(true), "lcd");
     assert_eq!(select(&b)["options"], json!(["Stock", "LCD", "Analog"]), "a theme added is offered");
+    crate::nlclient::theme::tests::set(&themes, vec![("stock".to_string(), "Stock".to_string())], "lcd");
+    let config = select(&b);
+    let s = b.shown(&dev, &sh);
+    assert_eq!(config["options"], json!(["Stock"]));
+    assert_eq!(s["theme"], json!("Stock"));
+    assert!(config["options"].as_array().unwrap().contains(&s["theme"]));
 }
 
 #[test]
