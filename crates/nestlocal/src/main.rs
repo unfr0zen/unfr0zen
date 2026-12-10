@@ -297,7 +297,7 @@ async fn run(config: flags::Config) {
     }
     // Before anything looks a name up: until it has read connman's services,
     // network::up() does not wait.
-    network::start().await;
+    network::start(config.wake_iface.clone()).await;
     if !config.ntp_server.is_empty() {
         tokio::spawn(clock::keep_clock(config.ntp_server.clone()));
     }
