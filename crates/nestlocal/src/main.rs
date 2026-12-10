@@ -271,6 +271,7 @@ fn start_sensor(config: &flags::Config, store: &Arc<store::Store>) -> Option<Arc
 }
 
 async fn run(config: flags::Config) {
+    wake::mark_start();
     logf!("nestlocal: on a {}", device::current().name);
     let store = store::Store::new(&config.state);
     structure::ensure_structure(&store, &config.serial);

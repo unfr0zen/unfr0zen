@@ -513,10 +513,11 @@ impl Bridge {
         };
         self.announce(dev, sh);
         let shown = self.shown(dev, sh);
-        // The wake count alone changes on every wake: it goes with the next
-        // state that has news.
+        // The wake count and time asleep alone change on every wake: they go
+        // with the next state that has news.
         let mut compared = shown.clone();
         compared.remove("wakes");
+        compared.remove("asleep");
         let mut last = self.mqtt.state_published.lock().unwrap();
         // Remembered once queued: one dropped goes again with the next change.
         if last.as_ref().is_none_or(|last| crate::thermostat::report::differs(last, &compared))
@@ -609,6 +610,8 @@ impl Bridge {
         shown.insert("mqtt_reconnects".into(), reconnects.into());
         shown.insert("mqtt_last_disconnect".into(), last_end.map_or(Value::Null, Value::from));
         shown.insert("wakes".into(), self.mqtt.wakes.load(Ordering::Relaxed).into());
+        let asleep = crate::system::wake::asleep_percent().map(|p| (p * 10.0).round() / 10.0);
+        shown.insert("asleep".into(), asleep.map_or(Value::Null, Value::from));
         shown
     }
 

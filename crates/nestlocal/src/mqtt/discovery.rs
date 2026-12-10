@@ -200,6 +200,12 @@ impl Bridge {
         }
         add(
             "sensor",
+            "asleep",
+            "Time asleep",
+            fields! {"value_template" => tmpl("asleep"), "unit_of_measurement" => "%", "state_class" => "measurement", "entity_category" => "diagnostic", "icon" => "mdi:sleep"},
+        );
+        add(
+            "sensor",
             "mqtt_last_disconnect",
             "MQTT last disconnect",
             fields! {"value_template" => tmpl("mqtt_last_disconnect"), "entity_category" => "diagnostic", "icon" => "mdi:lan-disconnect"},

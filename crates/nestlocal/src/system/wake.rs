@@ -208,6 +208,39 @@ pub fn start(
     tokio::spawn(run(wake, matter, zigbee, iface, Arc::new(on_wake)));
 }
 
+/// The clocks at nestlocal's start: since boot with and without the time asleep.
+static STARTED: std::sync::OnceLock<Option<(f64, f64)>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn clocks() -> Option<(f64, f64)> {
+    let read = |clock| {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: t is a valid timespec.
+        (unsafe { libc::clock_gettime(clock, &mut t) } == 0).then(|| t.tv_sec as f64 + t.tv_nsec as f64 / 1e9)
+    };
+    Some((read(libc::CLOCK_BOOTTIME)?, read(libc::CLOCK_MONOTONIC)?))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clocks() -> Option<(f64, f64)> {
+    None
+}
+
+/// Notes the clocks at nestlocal's start, for asleep_percent.
+pub fn mark_start() {
+    STARTED.get_or_init(clocks);
+}
+
+/// The share of the time since nestlocal started that the unit spent asleep, in percent.
+pub fn asleep_percent() -> Option<f64> {
+    asleep_share((*STARTED.get()?)?, clocks()?)
+}
+
+fn asleep_share((boot0, mono0): (f64, f64), (boot, mono): (f64, f64)) -> Option<f64> {
+    let elapsed = boot - boot0;
+    (elapsed > 0.0).then(|| (100.0 * (1.0 - (mono - mono0) / elapsed)).clamp(0.0, 100.0))
+}
+
 /// What else holds the unit awake (start): the MQTT connection, an update
 /// and a live OpenTherm supply write (Bridge::holds_awake).
 type Holding = Box<dyn Fn() -> bool + Send + Sync>;
@@ -687,6 +720,12 @@ mod tests {
                         Udp: InDatagrams NoPorts\nUdp: 30 2\nUdpLite: InDatagrams NoPorts\nUdpLite: 0 0\n";
     const SNMP6: &str = "Ip6InReceives                   \t500\nIcmp6InNeighborSolicits         \t7\n\
                          Udp6InDatagrams                 \t40\n";
+
+    #[test]
+    fn the_time_asleep_is_what_the_boot_clock_counted_beyond_the_monotonic_one() {
+        assert_eq!(asleep_share((100.0, 100.0), (1100.0, 350.0)), Some(75.0));
+        assert_eq!(asleep_share((100.0, 100.0), (100.0, 100.0)), None);
+    }
 
     #[test]
     fn arrivals_count_solicitations_and_tcp_and_udp_over_both_ip_versions() {
