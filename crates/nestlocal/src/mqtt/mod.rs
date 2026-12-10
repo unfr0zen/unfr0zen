@@ -442,14 +442,21 @@ impl Bridge {
         topic.strip_prefix(&self.mqtt.base) == Some("/set/opentherm_live_supply_limit")
     }
 
-    /// Whether the connection, an update or a supply write needs the unit
-    /// awake for now (system/wake.rs).
-    pub fn holds_awake(&self) -> bool {
-        self.mqtt.client.get().is_some_and(client::Client::holds_awake)
-            || self.updates().is_some_and(|u| u.installing())
-            || self.opentherm.writing()
-            || self.mqtt.theme_busy.load(Ordering::Relaxed)
-            || self.mqtt.theme_wire_until.lock().unwrap().is_some_and(|until| Instant::now() < until)
+    /// What needs the unit awake for now, if anything (system/wake.rs).
+    pub fn holds_awake(&self) -> Option<&'static str> {
+        if self.mqtt.client.get().is_some_and(client::Client::holds_awake) {
+            Some("the MQTT connection")
+        } else if self.updates().is_some_and(|u| u.installing()) {
+            Some("an update")
+        } else if self.opentherm.writing() {
+            Some("an OpenTherm supply write")
+        } else if self.mqtt.theme_busy.load(Ordering::Relaxed) {
+            Some("a theme install")
+        } else if self.mqtt.theme_wire_until.lock().unwrap().is_some_and(|until| Instant::now() < until) {
+            Some("a theme transfer")
+        } else {
+            None
+        }
     }
 
     fn publish_availability(&self, alive: bool) {

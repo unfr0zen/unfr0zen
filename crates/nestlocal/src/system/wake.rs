@@ -188,14 +188,14 @@ impl Wake {
 /// Starts waking the unit for the broker on `broker_port`, if any, watching
 /// `iface`, registering UDP wake filters if `matter`, and keeping it awake while
 /// the Zigbee radio has something to say if `zigbee`; `on_wake` runs on each
-/// wake, before the hold, and the unit stays awake while `holding` says so.
+/// wake, before the hold, and the unit stays awake while `holding` names a reason.
 pub fn start(
     broker_port: Option<u16>,
     matter: bool,
     zigbee: bool,
     iface: String,
     on_wake: impl Fn() + Send + Sync + 'static,
-    holding: impl Fn() -> bool + Send + Sync + 'static,
+    holding: impl Fn() -> Option<&'static str> + Send + Sync + 'static,
 ) {
     if broker_port.is_none() && !matter && !zigbee {
         return;
@@ -243,11 +243,15 @@ fn asleep_share((boot0, mono0): (f64, f64), (boot, mono): (f64, f64)) -> Option<
 
 /// What else holds the unit awake (start): the MQTT connection, an update
 /// and a live OpenTherm supply write (Bridge::holds_awake).
-type Holding = Box<dyn Fn() -> bool + Send + Sync>;
+type Holding = Box<dyn Fn() -> Option<&'static str> + Send + Sync>;
 static HOLDING: std::sync::OnceLock<Holding> = std::sync::OnceLock::new();
 
 fn holding() -> bool {
-    HOLDING.get().is_some_and(|holding| holding())
+    holder().is_some()
+}
+
+fn holder() -> Option<&'static str> {
+    HOLDING.get().and_then(|holding| holding())
 }
 
 /// Serves the sniffer and the sleep entity and keeps the registration up;
@@ -400,6 +404,7 @@ fn release_when_idle(bus: zbus::Connection, matter: bool, ready: Arc<AtomicBool>
                 return;
             }
         }
+        let mut logged = None;
         loop {
             let hold = if std::path::Path::new("/sys/class/net/thread0").exists() {
                 Duration::from_millis(100)
@@ -410,9 +415,18 @@ fn release_when_idle(bus: zbus::Connection, matter: bool, ready: Arc<AtomicBool>
             if !ready.load(Ordering::SeqCst) {
                 return;
             }
-            if !sleep_blocked(matter, true, crate::matter::sleep_blocked()) && !holding() {
+            let reason = if sleep_blocked(matter, true, crate::matter::sleep_blocked()) {
+                Some("Matter commissioning or Thread")
+            } else {
+                holder()
+            };
+            let Some(reason) = reason else {
                 release(&bus).await;
                 return;
+            };
+            if logged != Some(reason) {
+                logf!("wake: held awake past {} s by {reason}", WAKE_HOLD.as_secs());
+                logged = Some(reason);
             }
         }
     });

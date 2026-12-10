@@ -399,7 +399,7 @@ async fn run(config: flags::Config) {
                     bridge.woke()
                 }
             },
-            move || busy.as_ref().is_some_and(|b| b.holds_awake()),
+            move || busy.as_ref().and_then(|b| b.holds_awake()),
         );
     }
     if let Err(e) = settings_ui::init(config.matter, config.zigbee, config.doom, config.themes) {
