@@ -86,7 +86,8 @@ pub(crate) struct State {
     boost_check: Notify,
     theme_install: OnceLock<std::sync::mpsc::SyncSender<ThemeRequest>>,
     theme_busy: AtomicBool,
-    theme_wire_until: Mutex<Option<Instant>>,
+    /// The wire in a transfer, and until when it holds the unit awake.
+    theme_wire_until: Mutex<Option<(usize, Instant)>>,
     themes_enabled: AtomicBool,
 }
 
@@ -402,8 +403,16 @@ impl Bridge {
 
     /// A paged theme operation can span multiple radio interactions. Expire
     /// the wake hold automatically if the controller stops sending pages.
-    pub(crate) fn theme_wire_activity(&self) {
-        *self.mqtt.theme_wire_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(10));
+    pub(crate) fn theme_wire_activity(&self, wire: usize) {
+        *self.mqtt.theme_wire_until.lock().unwrap() = Some((wire, Instant::now() + Duration::from_secs(10)));
+    }
+
+    /// The wire's transfer ended: it holds the unit no longer.
+    pub(crate) fn theme_wire_done(&self, wire: usize) {
+        let mut until = self.mqtt.theme_wire_until.lock().unwrap();
+        if until.is_some_and(|(holder, _)| holder == wire) {
+            *until = None;
+        }
     }
 
     fn publish_theme_status(&self, status: &Value) {
@@ -452,7 +461,7 @@ impl Bridge {
             Some("an OpenTherm supply write")
         } else if self.mqtt.theme_busy.load(Ordering::Relaxed) {
             Some("a theme install")
-        } else if self.mqtt.theme_wire_until.lock().unwrap().is_some_and(|until| Instant::now() < until) {
+        } else if self.mqtt.theme_wire_until.lock().unwrap().is_some_and(|(_, until)| Instant::now() < until) {
             Some("a theme transfer")
         } else {
             None
