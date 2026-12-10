@@ -150,8 +150,7 @@ fn latest_version(installed: Option<&str>, release: &str) -> String {
     }
 }
 
-/// The time since boot, suspended time included: /proc/uptime, as the gen 1
-/// and gen 2's 2.6.37 kernel predates CLOCK_BOOTTIME.
+/// The time since boot, suspended time included: /proc/uptime.
 fn since_boot() -> Option<Duration> {
     let text = std::fs::read_to_string("/proc/uptime").ok()?;
     Duration::try_from_secs_f64(text.split_whitespace().next()?.parse().ok()?).ok()

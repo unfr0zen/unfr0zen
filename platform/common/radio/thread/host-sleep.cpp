@@ -10,9 +10,9 @@
 #include <time.h>
 #include <unistd.h>
 
-/* CLOCK_BOOTTIME, which includes suspend; a kernel older than 2.6.39 (the
-   gen2's) has none, and nestlocal then keeps the unit awake while Thread
-   runs, so the monotonic clock serves. */
+/* CLOCK_BOOTTIME, which includes suspend (Nest's 2.6.37 for the gen 2 has it
+   backported); on a kernel without it nestlocal's sleep check fails, the unit
+   stays awake while Thread runs, and the monotonic clock serves. */
 static clockid_t bootClock(void) {
     static clockid_t clock = -1;
     struct timespec probe;

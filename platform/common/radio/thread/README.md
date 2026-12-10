@@ -53,8 +53,8 @@ The gen2's EM357 (`PART=em357`) has too little flash and RAM for both
 personalities: its Thread image (`PERSONALITY=thread`) is the RCP alone, with
 OpenThread's buffers sized for its 12 KiB RAM (`../em357/openthread-rcp-config.h`),
 and nestlocal flashes the Zigbee image (`PERSONALITY=zigbee`) in its place for
-Zigbee. Its Linux 2.6.37 has no `CLOCK_BOOTTIME`, so the daemon runs on the
-monotonic clock and nestlocal keeps the unit awake while Thread runs.
+Zigbee. Nest's 2.6.37 kernel has `CLOCK_BOOTTIME`, so the gen2 suspends
+between deadlines as the gen3 does.
 
 The bridge waits on the PTY, a local alarm socket and the radio's GPIO interrupt.
 It loads the same `zbwake.ko` builds as Zigbee. The RCP asserts `nHOST_INT` for

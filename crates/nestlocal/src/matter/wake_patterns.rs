@@ -8,15 +8,17 @@
 //!   multicast, which no pattern of nlsleepd's matches: a DNS-SD query for
 //!   the unit's operational instance (mDNS, UDP 5353), and an IPv6 neighbour
 //!   solicitation for one of its addresses. The chips answer ARP themselves.
-//!   The gen 1's and gen 2's WL127x passes no multicast frame while the unit sleeps,
-//!   whatever its patterns: it answers those on its own wakes.
+//!   The gen 1's and gen 2's WL127x passes a multicast frame to the patterns
+//!   only for a group the unit has joined: the kernel joins the solicited-node
+//!   groups, and nestlocal the mDNS groups with Matter.
 //!
 //! nestlocal lists a pattern for each in `LIST`, and the library preloaded
 //! into nlsleepd (platform/common/wakefilter, which the app installs
 //! and names in nlsleepd's init script with Matter) adds them to
 //! nlsleepd's before each sleep: a line a pattern, `OFFSET MASK PATTERN`, the
 //! offset into the frame in decimal, nl80211's mask (a bit a pattern byte,
-//! least significant first) and the bytes in hex.
+//! least significant first) and the bytes in hex. The setup's own list
+//! (`FIXED_LIST`, SSH's) comes after this one, which leaves it room.
 //!
 //! A pattern is bytes at fixed offsets, so a query wakes the unit when the
 //! instance is its first question. Each generation's chip takes so many
@@ -30,6 +32,8 @@
 use std::net::Ipv6Addr;
 
 pub const LIST: &str = "/var/run/unfr0zen/wake-patterns";
+/// The setup's patterns, which the library adds after `LIST`'s.
+pub const FIXED_LIST: &str = "/etc/unfr0zen/wake-patterns";
 /// Where the app installs the library.
 pub const LIBRARY: &str = "/nestlabs/lib/libwakefilter.so";
 
@@ -40,21 +44,23 @@ pub struct Budget {
     length: usize,
     /// The list carries Matter's port: nlsleepd cannot.
     matter_port: bool,
-    /// The chip passes multicast frames to its patterns while the unit sleeps.
-    multicast: bool,
 }
 
 impl Budget {
     pub fn of(generation: u8) -> Budget {
         match generation {
             // The gen 1's and gen 2's WL127x takes 7 patterns of up to 91 bytes;
-            // nlsleepd sets 3: the Wi-Fi rekey and the broker's connection twice;
-            // with SSH, the setup's list takes 2 (setup.rs SSH_WAKE_PATTERNS).
-            1 | 2 => Budget { patterns: 4, length: 91, matter_port: true, multicast: false },
+            // nlsleepd sets 3: the Wi-Fi rekey and the broker's connection twice.
+            1 | 2 => Budget { patterns: 4, length: 91, matter_port: true },
             // The gen 3's BCM43340 takes 8 of up to 128; nlsleepd sets 4: the
             // rekey, the broker's connection, Matter's port over IPv4 and IPv6.
-            _ => Budget { patterns: 4, length: 128, matter_port: false, multicast: true },
+            _ => Budget { patterns: 4, length: 128, matter_port: false },
         }
+    }
+
+    /// What is left once the setup's `fixed` patterns have theirs.
+    pub fn less(self, fixed: usize) -> Budget {
+        Budget { patterns: self.patterns.saturating_sub(fixed), ..self }
     }
 }
 
@@ -149,9 +155,6 @@ pub fn list(budget: Budget, mac: [u8; 6], addresses: &[Ipv6Addr], instances: &[S
         patterns.push(matter_port(mac, false));
         patterns.push(matter_port(mac, true));
     }
-    if !budget.multicast {
-        return patterns.iter().map(Pattern::line).collect();
-    }
     let mut groups = Vec::new();
     for address in addresses {
         let group = address.octets()[13..].to_vec();
@@ -185,6 +188,11 @@ pub fn matter_port_listed() -> bool {
     std::fs::read_to_string(LIST).unwrap_or_default().lines().any(|line| {
         line.split(' ').nth(2).is_some_and(|pattern| pattern.ends_with(&port) && !pattern.starts_with("000000000000"))
     })
+}
+
+/// How many patterns the setup lists in `FIXED_LIST`.
+pub fn fixed_listed() -> usize {
+    std::fs::read_to_string(FIXED_LIST).map_or(0, |list| list.lines().count())
 }
 
 /// The library is in the running nlsleepd: the list's patterns are set.
@@ -274,9 +282,11 @@ mod tests {
     }
 
     #[test]
-    fn a_gen_2_lists_matter_s_port_alone_its_chip_passing_no_multicast_asleep() {
+    fn a_gen_2_lists_matter_s_port_first_then_the_lookups_that_fit() {
         let all = lines_for(2, &[LINK_LOCAL], &[INSTANCE]);
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.len(), 4);
+        assert_eq!(bytes(&all[2])[..3], [0x33, 0x33, 0xff].map(Some));
+        assert_eq!(bytes(&all[3])[..6], [0x33, 0x33, 0, 0, 0, 0xfb].map(Some));
         let (v4, v6) = (bytes(&all[0]), bytes(&all[1]));
         assert_eq!(v4[..6], MAC.map(Some));
         assert_eq!((v4[12], v4[13], v4[23]), (Some(0x08), Some(0x00), Some(17)));
@@ -286,5 +296,16 @@ mod tests {
         assert!(all.iter().all(|line| bytes(line).len() <= 91));
         // The gen 3's nlsleepd takes the port.
         assert!(lines(&[LINK_LOCAL], &[INSTANCE]).iter().all(|line| bytes(line)[..6] != MAC.map(Some)));
+    }
+
+    #[test]
+    fn the_setup_s_ssh_patterns_leave_every_chip_within_its_count() {
+        let addresses: Vec<Ipv6Addr> = [LINK_LOCAL, "fd00::1234:5678"].iter().map(|a| a.parse().unwrap()).collect();
+        let instances = vec![INSTANCE.to_string()];
+        // nlsleepd's own, SSH's (IPv4 alone on the gen 1 and gen 2) and the chip's count.
+        for (generation, nlsleepd, ssh, chip) in [(2, 3, 1, 7), (3, 4, 2, 8), (4, 4, 2, 8)] {
+            let listed = list(Budget::of(generation).less(ssh), MAC, &addresses, &instances).lines().count();
+            assert_eq!(nlsleepd + listed + ssh, chip, "gen {generation}");
+        }
     }
 }

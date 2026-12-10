@@ -247,6 +247,10 @@ pub fn sleep_blocked() -> bool {
         || (THREAD_REQUIRED.load(std::sync::atomic::Ordering::SeqCst) && !crate::system::thread_sleep::ready())
 }
 
+/// The max interval granted to every subscription: the spec's publisher limit,
+/// which a publisher may grant whatever the subscriber asks for.
+const SUBSCRIPTION_MAX_INTERVAL: u16 = 60 * 60;
+
 /// The first wait before Matter starts again after stopping, doubled on
 /// each stop in a row up to the last.
 const RESTART_WAIT: Duration = Duration::from_secs(30);
@@ -565,6 +569,9 @@ fn run_network<C: NetworkController>(
         product_name: "Nest Learning Thermostat",
         vendor_name: "Google Nest",
         device_name: leak(nest.bridge.device_name()),
+        // Changes are reported as they happen; a sleeping unit keeps alive no more than it must.
+        min_subscription_max_interval_secs: SUBSCRIPTION_MAX_INTERVAL,
+        max_subscription_max_interval_secs: SUBSCRIPTION_MAX_INTERVAL,
         ..BasicInfoConfig::new()
     }));
     let comm = BasicCommData {
@@ -1377,7 +1384,8 @@ async fn mdns<C: Crypto + Copy>(
             // Fabrics come and go without the addresses changing.
             let (mut listed, mut failing) = (None, false);
             loop {
-                let budget = wake_patterns::Budget::of(crate::device::current().generation);
+                let budget =
+                    wake_patterns::Budget::of(crate::device::current().generation).less(wake_patterns::fixed_listed());
                 let list = wake_patterns::list(budget, mac(&on.name), &on.ipv6, &operational_instances(matter));
                 if listed.as_ref() != Some(&list) {
                     // Again next time when it fails, logged once.
@@ -1769,7 +1777,7 @@ mod tests {
             let view = View { state: bridge::state(&dev, &sh), dev, sh };
             // The target as the screen shows it: 21.5 °C, or 70 °F.
             assert_eq!(view.shown_centi("target"), Some(if scale == "C" { 2150 } else { 2111 }));
-            assert_eq!(view.shown_centi("current_temperature"), Some(1821));
+            assert_eq!(view.shown_centi("current_temperature"), Some(if scale == "C" { 1800 } else { 1833 }));
             assert_eq!(view.shown_centi("away_temperature_high"), Some(2444));
         }
     }

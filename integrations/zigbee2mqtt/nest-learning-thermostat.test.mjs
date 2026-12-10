@@ -546,6 +546,17 @@ test("theme inventory is nested and advertises Zigbee-sized chunks", async () =>
   assert.deepEqual(endpoint.inspect().request, { op: "inventory" });
 });
 
+test("the theme cluster's reports carry its protocol and inventory revision", () => {
+  const converter = definition.fromZigbee.find((c) => c?.cluster === String(0xfc04));
+  const convert = (data) => JSON.parse(JSON.stringify(converter.convert(null, { data })));
+  assert.deepEqual(convert({ 3: 0x1234abcd }), { theme_install_revision: 0x1234abcd });
+  assert.deepEqual(convert({ 0: 1, 3: 7 }), {
+    theme_install_protocol: 1,
+    theme_install_revision: 7,
+  });
+  assert.equal(converter.convert(null, { data: { 2: Buffer.alloc(0) } }), undefined);
+});
+
 test("theme transport errors are correlated, unsupported devices do not write, and busy calls cannot interleave", async () => {
   const endpoint = themeEndpoint({}, { wireError: 4 });
   const result = await sendTheme(endpoint, { op: "finish", job: "job", request_id: "send-2" });

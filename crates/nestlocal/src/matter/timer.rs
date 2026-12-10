@@ -40,7 +40,7 @@ embassy_time_driver::time_driver_impl!(static DRIVER: BootTimeDriver = BootTimeD
 #[cfg(target_os = "linux")]
 fn clock_micros() -> u64 {
     let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // CLOCK_BOOTTIME cannot fail on the kernels the units run (2.6.39 on).
+    // CLOCK_BOOTTIME cannot fail on the units' kernels (Nest's 2.6.37 has it backported).
     unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) };
     time.tv_sec as u64 * 1_000_000 + time.tv_nsec as u64 / 1_000
 }

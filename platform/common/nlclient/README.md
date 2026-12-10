@@ -179,6 +179,18 @@ prologue saved; discovery checks nothing between moves sp (or, with a frame
 pointer, r11 and the r12 it is set from) before that point.
 A build with no such function, or more than one, is refused before writes.
 
+## The WPAN sleep controller
+
+With Zigbee or Thread, wpantund is stopped, and nlclient's `nlWPANSleepController`
+keeps asking it before each sleep and after each wake until it gives up. The
+setup makes the controller answer for it
+(`crates/unfr0zen-core/src/nlclient/wpan_sleep.rs`): the function calling
+`BeginLowPower_Async` sets the low-power state to done (2, the value its
+give-up stores) and returns, and the IsOkToSleep query branches to the
+controller's allow with `WpantundAllowsSleep` (0) in r1. Discovery finds them
+by the controller's give-up messages and the imports they call, in every build
+from 5.6-7 on.
+
 ## Screen hand-over
 
 While the process whose pid is in `/var/run/unfr0zen/screen.owner` is alive,

@@ -271,6 +271,7 @@ fn start_sensor(config: &flags::Config, store: &Arc<store::Store>) -> Option<Arc
 }
 
 async fn run(config: flags::Config) {
+    wake::mark_start();
     logf!("nestlocal: on a {}", device::current().name);
     let store = store::Store::new(&config.state);
     structure::ensure_structure(&store, &config.serial);
@@ -296,7 +297,7 @@ async fn run(config: flags::Config) {
     }
     // Before anything looks a name up: until it has read connman's services,
     // network::up() does not wait.
-    network::start().await;
+    network::start(config.wake_iface.clone()).await;
     if !config.ntp_server.is_empty() {
         tokio::spawn(clock::keep_clock(config.ntp_server.clone()));
     }
@@ -398,7 +399,7 @@ async fn run(config: flags::Config) {
                     bridge.woke()
                 }
             },
-            move || busy.as_ref().is_some_and(|b| b.holds_awake()),
+            move || busy.as_ref().and_then(|b| b.holds_awake()),
         );
     }
     if let Err(e) = settings_ui::init(config.matter, config.zigbee, config.doom, config.themes) {

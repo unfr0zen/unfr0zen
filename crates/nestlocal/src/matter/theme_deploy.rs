@@ -27,6 +27,8 @@ const IDLE: Duration = Duration::from_secs(120);
 const PROTOCOL: u32 = 0;
 const REQUEST: u32 = 1;
 const RESPONSE: u32 = 2;
+/// The inventory's revision, reported as it changes (theme_install::inventory_revision).
+const REVISION: u32 = 3;
 
 /// CHIP's Unit Testing cluster (test-cluster.xml), with only its octet string.
 const MAILBOX_ID: u32 = 0xfff1_fc05;
@@ -53,6 +55,7 @@ pub const CLUSTER: Cluster<'static> = Cluster {
         Attribute::new(PROTOCOL, Access::RV, Quality::NONE),
         Attribute::new(REQUEST, Access::WO, Quality::NONE),
         Attribute::new(RESPONSE, Access::RV, Quality::NONE),
+        Attribute::new(REVISION, Access::RV, Quality::NONE),
     ),
     commands: &[],
     events: &[],
@@ -155,6 +158,9 @@ impl Handler for Deploy<'_> {
         }
         match asked.attr_id {
             PROTOCOL => out.set(1u8),
+            REVISION => {
+                out.set(self.bridge.themes().map_or(0, |c| crate::nlclient::theme_install::inventory_revision(c)))
+            }
             RESPONSE => {
                 let peer = peer(&ctx, self.matter)?;
                 let mut mailboxes = self.mailboxes.lock().unwrap();

@@ -29,6 +29,8 @@ struct WireState {
     request: Vec<u8>,
     pending: Option<mpsc::Receiver<Value>>,
     response: Option<Vec<u8>>,
+    /// How far the response has been read.
+    read: usize,
 }
 
 fn header(op: u8, token: u32) -> Vec<u8> {
@@ -112,7 +114,17 @@ impl WireState {
         Ok(reply)
     }
 
-    fn poll(&self, token: u32, offset: usize, max_reply: usize) -> Result<Vec<u8>, u8> {
+    /// A request is coming in pages, the installer has it, or its response has pages left to read.
+    fn in_transfer(&self) -> bool {
+        self.token != 0
+            && (self.pending.is_some()
+                || match &self.response {
+                    Some(response) => self.read < response.len(),
+                    None => !self.request.is_empty(),
+                })
+    }
+
+    fn poll(&mut self, token: u32, offset: usize, max_reply: usize) -> Result<Vec<u8>, u8> {
         if token != self.token {
             return Err(UNKNOWN_TOKEN);
         }
@@ -122,6 +134,7 @@ impl WireState {
                 return Err(CONFLICT);
             }
             let end = offset.saturating_add(max_reply - RESPONSE_HEADER).min(response.len());
+            self.read = self.read.max(end);
             reply.push(1);
             reply.extend_from_slice(&(response.len() as u16).to_le_bytes());
             reply.extend_from_slice(&(offset as u16).to_le_bytes());
@@ -142,9 +155,20 @@ impl ThemeWire {
     pub(crate) fn exchange(&self, bridge: &Bridge, packet: &[u8], max_reply: usize) -> Vec<u8> {
         let reply = self.exchange_with(packet, max_reply, |request| bridge.submit_theme_request(request));
         if reply[0] != ERROR {
-            bridge.theme_wire_activity();
+            let id = self as *const Self as usize;
+            if self.in_transfer() {
+                bridge.theme_wire_activity(id);
+            } else {
+                bridge.theme_wire_done(id);
+            }
         }
         reply
+    }
+
+    pub(super) fn in_transfer(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.refresh();
+        state.in_transfer()
     }
 
     pub(super) fn exchange_with(
@@ -199,8 +223,10 @@ mod tests {
         let data = br#"{"op":"inventory"}"#;
         let first = push(7, 0, false, &data[..5]);
         let last = push(7, 5, true, &data[5..]);
+        assert!(!wire.in_transfer());
         let ack = wire.exchange_with(&first, 15, unexpected);
         assert_eq!(ack, [1, 7, 0, 0, 0, 5, 0]);
+        assert!(wire.in_transfer(), "a request in pages");
         assert_eq!(wire.exchange_with(&first, 15, unexpected), ack);
         let (tx, rx) = mpsc::channel();
         let ack = wire.exchange_with(&last, 15, |request| {
@@ -211,6 +237,7 @@ mod tests {
         assert_eq!(wire.exchange_with(&last, 15, unexpected), ack);
         assert_eq!(wire.exchange_with(&poll(7, 0), 15, unexpected)[5], 0);
         assert_eq!(wire.exchange_with(&push(8, 0, true, data), 15, unexpected), failure(8, BUSY));
+        assert!(wire.in_transfer(), "with the installer");
         let status = json!({"protocol":1,"active":"stock"});
         tx.send(status.clone()).unwrap();
         let mut bytes = Vec::new();
@@ -224,7 +251,9 @@ mod tests {
             if bytes.len() == total {
                 break;
             }
+            assert!(wire.in_transfer(), "pages left to read");
         }
+        assert!(!wire.in_transfer(), "read to its end");
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), status);
         assert_eq!(wire.exchange_with(&last, 15, unexpected), ack);
     }

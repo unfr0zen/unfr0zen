@@ -177,6 +177,10 @@ pub fn start(bridge: Arc<Bridge>, store: PathBuf) {
             let flag = changed.clone();
             sensor.on_change(move || flag.store(true, Ordering::Relaxed));
         }
+        if let Some(themes) = nest.bridge.themes() {
+            let flag = changed.clone();
+            themes.on_change(move || flag.store(true, Ordering::Relaxed));
+        }
         let mut failed_install = None;
         let mut attempt = PairingAttempt::default();
         attempt.look(Instant::now());

@@ -24,7 +24,8 @@
 //!   RequestSleep, and nestlocal reports its connection then; after each wake
 //!   it calls WakeUp and counts nestlocal as holding the unit awake until it
 //!   calls ReleaseResource, which nestlocal does after a few seconds: time
-//!   for nlclient to fetch a change and for the answers to go out. Each wake
+//!   for nlclient to fetch a change and for the answers to go out, or at once
+//!   after a wake for a neighbour solicitation alone. Each wake
 //!   also lets the bridge send to the broker if its keepalive is due, and
 //!   the unit stays awake while the connection waits on the broker: a
 //!   ping's answer, a dial (mqtt/client.rs).
@@ -76,10 +77,15 @@ const HEADER_LEN: usize = 40;
 const REPORT_DELAY: Duration = Duration::from_millis(300);
 /// WakeUp holds the unit awake this long: a message's round trips.
 const WAKE_HOLD: Duration = Duration::from_secs(3);
+/// When a wake is checked for a solicitation alone.
+const SOLICITATION_HOLD: Duration = Duration::from_millis(300);
 /// nlsleepd answers at once; one it drops must not hang the loop.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long before asking an nlsleepd that did not take a registration again.
 const ENROLL_RETRY: Duration = Duration::from_secs(10);
+/// Arrivals at the last sleep nestlocal agreed to.
+static BEFORE_SLEEP: Mutex<Option<Arrivals>> = Mutex::new(None);
+
 /// The error of a call nlsleepd let time out.
 const NO_ANSWER: &str = "no answer";
 
@@ -182,14 +188,14 @@ impl Wake {
 /// Starts waking the unit for the broker on `broker_port`, if any, watching
 /// `iface`, registering UDP wake filters if `matter`, and keeping it awake while
 /// the Zigbee radio has something to say if `zigbee`; `on_wake` runs on each
-/// wake, before the hold, and the unit stays awake while `holding` says so.
+/// wake, before the hold, and the unit stays awake while `holding` names a reason.
 pub fn start(
     broker_port: Option<u16>,
     matter: bool,
     zigbee: bool,
     iface: String,
     on_wake: impl Fn() + Send + Sync + 'static,
-    holding: impl Fn() -> bool + Send + Sync + 'static,
+    holding: impl Fn() -> Option<&'static str> + Send + Sync + 'static,
 ) {
     if broker_port.is_none() && !matter && !zigbee {
         return;
@@ -202,13 +208,50 @@ pub fn start(
     tokio::spawn(run(wake, matter, zigbee, iface, Arc::new(on_wake)));
 }
 
+/// The clocks at nestlocal's start: since boot with and without the time asleep.
+static STARTED: std::sync::OnceLock<Option<(f64, f64)>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn clocks() -> Option<(f64, f64)> {
+    let read = |clock| {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: t is a valid timespec.
+        (unsafe { libc::clock_gettime(clock, &mut t) } == 0).then(|| t.tv_sec as f64 + t.tv_nsec as f64 / 1e9)
+    };
+    Some((read(libc::CLOCK_BOOTTIME)?, read(libc::CLOCK_MONOTONIC)?))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clocks() -> Option<(f64, f64)> {
+    None
+}
+
+/// Notes the clocks at nestlocal's start, for asleep_percent.
+pub fn mark_start() {
+    STARTED.get_or_init(clocks);
+}
+
+/// The share of the time since nestlocal started that the unit spent asleep, in percent.
+pub fn asleep_percent() -> Option<f64> {
+    asleep_share((*STARTED.get()?)?, clocks()?)
+}
+
+fn asleep_share((boot0, mono0): (f64, f64), (boot, mono): (f64, f64)) -> Option<f64> {
+    let elapsed = boot - boot0;
+    (elapsed > 0.0).then(|| (100.0 * (1.0 - (mono - mono0) / elapsed)).clamp(0.0, 100.0))
+}
+
 /// What else holds the unit awake (start): the MQTT connection, an update
 /// and a live OpenTherm supply write (Bridge::holds_awake).
-type Holding = Box<dyn Fn() -> bool + Send + Sync>;
+type Holding = Box<dyn Fn() -> Option<&'static str> + Send + Sync>;
 static HOLDING: std::sync::OnceLock<Holding> = std::sync::OnceLock::new();
 
 fn holding() -> bool {
-    HOLDING.get().is_some_and(|holding| holding())
+    holder().is_some()
+}
+
+fn holder() -> Option<&'static str> {
+    HOLDING.get().and_then(|holding| holding())
 }
 
 /// Serves the sniffer and the sleep entity and keeps the registration up;
@@ -322,7 +365,7 @@ async fn try_enroll(bus: &zbus::Connection, matter: bool, ready: &Arc<AtomicBool
                             "wake: Matter's UDP port {} wakes the unit through nlsleepd's library",
                             rs_matter::MATTER_PORT
                         );
-                        release_when_idle(bus, matter, ready);
+                        release_when_idle(bus, matter, ready, None);
                     });
                     return true;
                 }
@@ -336,7 +379,7 @@ async fn try_enroll(bus: &zbus::Connection, matter: bool, ready: &Arc<AtomicBool
         logf!("wake: Matter's IPv4/IPv6 UDP port {} wakes the unit", rs_matter::MATTER_PORT);
     }
     if matter {
-        release_when_idle(bus.clone(), matter, ready.clone());
+        release_when_idle(bus.clone(), matter, ready.clone(), None);
     } else {
         release(bus).await;
     }
@@ -347,8 +390,21 @@ fn sleep_blocked(matter: bool, ready: bool, commissioning: bool) -> bool {
     matter && (!ready || commissioning)
 }
 
-fn release_when_idle(bus: zbus::Connection, matter: bool, ready: Arc<AtomicBool>) {
+/// Releases the unit once nothing holds it.
+fn release_when_idle(bus: zbus::Connection, matter: bool, ready: Arc<AtomicBool>, before: Option<Arrivals>) {
     tokio::spawn(async move {
+        if let Some(before) = before {
+            tokio::time::sleep(SOLICITATION_HOLD).await;
+            if Arrivals::read().is_some_and(|now| now.solicitation_only(&before))
+                && ready.load(Ordering::SeqCst)
+                && !sleep_blocked(matter, true, crate::matter::sleep_blocked())
+                && !holding()
+            {
+                release(&bus).await;
+                return;
+            }
+        }
+        let mut logged = None;
         loop {
             let hold = if std::path::Path::new("/sys/class/net/thread0").exists() {
                 Duration::from_millis(100)
@@ -359,12 +415,70 @@ fn release_when_idle(bus: zbus::Connection, matter: bool, ready: Arc<AtomicBool>
             if !ready.load(Ordering::SeqCst) {
                 return;
             }
-            if !sleep_blocked(matter, true, crate::matter::sleep_blocked()) && !holding() {
+            let reason = if sleep_blocked(matter, true, crate::matter::sleep_blocked()) {
+                Some("Matter commissioning or Thread")
+            } else {
+                holder()
+            };
+            let Some(reason) = reason else {
                 release(&bus).await;
                 return;
+            };
+            if logged != Some(reason) {
+                logf!("wake: held awake past {} s by {reason}", WAKE_HOLD.as_secs());
+                logged = Some(reason);
             }
         }
     });
+}
+
+/// Neighbour solicitations and TCP/UDP packets the kernel has received.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Arrivals {
+    solicitations: u64,
+    transport: u64,
+}
+
+impl Arrivals {
+    #[cfg(target_os = "linux")]
+    fn read() -> Option<Arrivals> {
+        let snmp = std::fs::read_to_string("/proc/net/snmp").ok()?;
+        let snmp6 = std::fs::read_to_string("/proc/net/snmp6").ok()?;
+        Arrivals::parse(&snmp, &snmp6)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn read() -> Option<Arrivals> {
+        None
+    }
+
+    /// From /proc/net/snmp (Tcp counts IPv6 too) and /proc/net/snmp6.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn parse(snmp: &str, snmp6: &str) -> Option<Arrivals> {
+        let lines: Vec<&str> = snmp.lines().collect();
+        let v4 = |protocol: &str, name: &str| -> Option<u64> {
+            let prefix = format!("{protocol}:");
+            let mut rows = lines.iter().filter(|l| l.starts_with(&prefix));
+            let names = rows.next()?.split_whitespace();
+            let values = rows.next()?.split_whitespace();
+            names.zip(values).find(|(n, _)| *n == name)?.1.parse().ok()
+        };
+        let v6 = |name: &str| -> Option<u64> {
+            snmp6.lines().find_map(|l| {
+                let mut fields = l.split_whitespace();
+                (fields.next()? == name).then(|| fields.next()?.parse().ok())?
+            })
+        };
+        Some(Arrivals {
+            solicitations: v6("Icmp6InNeighborSolicits")?,
+            transport: v4("Tcp", "InSegs")? + v4("Udp", "InDatagrams")? + v6("Udp6InDatagrams")?,
+        })
+    }
+
+    /// A solicitation and no TCP or UDP since `before`.
+    fn solicitation_only(&self, before: &Arrivals) -> bool {
+        self.solicitations > before.solicitations && self.transport == before.transport
+    }
 }
 
 async fn release(bus: &zbus::Connection) {
@@ -468,6 +582,7 @@ impl SleepClient {
         }
         let iface = self.iface.clone();
         let _ = tokio::task::spawn_blocking(move || crate::system::arp::check(&iface)).await;
+        *BEFORE_SLEEP.lock().unwrap() = Arrivals::read();
         (ENTITY_PATH.into(), true)
     }
 
@@ -476,10 +591,11 @@ impl SleepClient {
     #[zbus(name = "WakeUp")]
     async fn wake_up(&self, _reason: i32) -> (String, bool) {
         let (bus, on_wake, matter, ready) = (self.bus.clone(), self.on_wake.clone(), self.matter, self.ready.clone());
+        let before = BEFORE_SLEEP.lock().unwrap().take();
         crate::matter::timer::resumed();
         tokio::spawn(async move {
             on_wake();
-            release_when_idle(bus, matter, ready);
+            release_when_idle(bus, matter, ready, before);
         });
         (ENTITY_PATH.into(), true)
     }
@@ -613,6 +729,32 @@ mod capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SNMP: &str = "Ip: Forwarding DefaultTTL\nIp: 2 64\nTcp: RtoAlgorithm InSegs OutSegs\nTcp: 1 120 80\n\
+                        Udp: InDatagrams NoPorts\nUdp: 30 2\nUdpLite: InDatagrams NoPorts\nUdpLite: 0 0\n";
+    const SNMP6: &str = "Ip6InReceives                   \t500\nIcmp6InNeighborSolicits         \t7\n\
+                         Udp6InDatagrams                 \t40\n";
+
+    #[test]
+    fn the_time_asleep_is_what_the_boot_clock_counted_beyond_the_monotonic_one() {
+        assert_eq!(asleep_share((100.0, 100.0), (1100.0, 350.0)), Some(75.0));
+        assert_eq!(asleep_share((100.0, 100.0), (100.0, 100.0)), None);
+    }
+
+    #[test]
+    fn arrivals_count_solicitations_and_tcp_and_udp_over_both_ip_versions() {
+        assert_eq!(Arrivals::parse(SNMP, SNMP6), Some(Arrivals { solicitations: 7, transport: 190 }));
+        assert_eq!(Arrivals::parse("Ip: a\nIp: 1\n", SNMP6), None);
+    }
+
+    #[test]
+    fn only_a_wake_that_brought_a_solicitation_and_nothing_else_is_released_at_once() {
+        let before = Arrivals { solicitations: 7, transport: 190 };
+        assert!(Arrivals { solicitations: 8, transport: 190 }.solicitation_only(&before));
+        assert!(!Arrivals { solicitations: 8, transport: 191 }.solicitation_only(&before));
+        assert!(!before.solicitation_only(&before));
+        assert!(!Arrivals { solicitations: 7, transport: 191 }.solicitation_only(&before));
+    }
 
     #[test]
     fn matter_requires_wake_filters_and_a_closed_pairing_window_to_sleep() {

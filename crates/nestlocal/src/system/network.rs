@@ -92,9 +92,33 @@ async fn signals(bus: &zbus::Connection, interface: &'static str) -> Option<zbus
     zbus::MessageStream::for_match_rule(rule, bus, None).await.ok()
 }
 
+/// Whether an interface ignores router advertisements: with IPv6 forwarding
+/// on (Nest's, for its border router) and accept_ra 1, it has no routable
+/// address, and controllers reach it at addresses it no longer has.
+fn ignores_router_advertisements(forwarding: &str, accept_ra: &str) -> bool {
+    forwarding.trim() == "1" && accept_ra.trim() == "1"
+}
+
+/// Has `iface` take router advertisements despite forwarding.
+fn take_router_advertisements(iface: &str) {
+    if iface.is_empty() {
+        return;
+    }
+    let conf = |file: &str| format!("/proc/sys/net/ipv6/conf/{iface}/{file}");
+    let read = |file: &str| std::fs::read_to_string(conf(file)).unwrap_or_default();
+    if ignores_router_advertisements(&read("forwarding"), &read("accept_ra")) {
+        match std::fs::write(conf("accept_ra"), "2") {
+            Ok(()) => logf!("network: {iface} takes router advertisements despite IPv6 forwarding"),
+            Err(e) => logf!("network: {iface}: accept_ra: {e}"),
+        }
+    }
+}
+
 /// Follows connman's services from now on. Without connman on the system
-/// bus, lookups do not wait.
-pub async fn start() {
+/// bus, lookups do not wait. `iface`, the Wi-Fi's, takes router
+/// advertisements each time the network comes up.
+pub async fn start(iface: String) {
+    take_router_advertisements(&iface);
     let Ok(bus) = zbus::Connection::system().await else {
         return;
     };
@@ -127,6 +151,9 @@ pub async fn start() {
             if up != *tx.borrow() {
                 logf!("network: {}", describe(&now));
                 tx.send_replace(up);
+                if up {
+                    take_router_advertisements(&iface);
+                }
             }
         }
     });
@@ -145,6 +172,14 @@ mod tests {
 
     fn service(kind: &str, state: &str, nameservers: usize) -> Service {
         Service { kind: kind.into(), state: state.into(), nameservers, name: String::new(), strength: 0 }
+    }
+
+    #[test]
+    fn an_interface_takes_router_advertisements_only_where_forwarding_stops_it() {
+        assert!(ignores_router_advertisements("1\n", "1\n"));
+        assert!(!ignores_router_advertisements("1\n", "2\n"));
+        assert!(!ignores_router_advertisements("0\n", "1\n"));
+        assert!(!ignores_router_advertisements("", ""));
     }
 
     #[test]

@@ -125,15 +125,26 @@ const WAKE_FILTER: &str = "nestlabs/lib/libwakefilter.so";
 /// The setup's own wake patterns, which the library adds after nestlocal's
 /// (platform/common/wakefilter).
 const FIXED_WAKE_PATTERNS: &str = "etc/unfr0zen/wake-patterns";
-/// The gen 1's and gen 2's SSH server: any TCP to port 22, over IPv4, then
-/// IPv6, so that an open session's packets wake the unit as well as a new
-/// connection. Asleep, their WL127x matches only frames sent to the unit,
-/// so the patterns leave its address out, and their cfg80211 takes no
-/// offset: each starts at the Ethernet header (EtherType at 12; IPv4's
-/// protocol at 23 and destination port at 36, IPv6's next header at 20 and
-/// destination port at 56).
+/// The SSH server: any TCP to port 22, over IPv4, then IPv6, so that an open
+/// session's packets wake the unit as well as a new connection. Asleep, the
+/// Wi-Fi chip matches only frames sent to the unit, so the patterns leave its
+/// address out, and the gen 1's and gen 2's cfg80211 takes no offset: each
+/// starts at the Ethernet header (EtherType at 12; IPv4's protocol at 23 and
+/// destination port at 36, IPv6's next header at 20 and destination port at
+/// 56), as nestlocal's Matter patterns do on every generation. nestlocal
+/// leaves room for them in its own list (matter/wake_patterns.rs). The gen 1's
+/// and gen 2's chip, with 7 patterns, takes the IPv4 line alone, leaving room
+/// for Matter's lookups.
 const SSH_WAKE_PATTERNS: &str = "0 0030800030 0000000000000000000000000800000000000000000000060000000000000000000000000016\n\
                                  0 0030100000000003 00000000000000000000000086dd0000000000000600000000000000000000000000000000000000000000000000000000000000000000000016\n";
+/// SSH's wake patterns for `target`'s chip.
+fn ssh_wake_patterns(target: Device) -> &'static str {
+    match target {
+        Device::Diamond | Device::J49 => SSH_WAKE_PATTERNS.split_inclusive('\n').next().unwrap_or_default(),
+        _ => SSH_WAKE_PATTERNS,
+    }
+}
+
 /// How the script starts nlsleepd, and the same with the library that adds
 /// nestlocal's Wi-Fi wake patterns to nlsleepd's preloaded (nestlocal puts it
 /// there: crates/nestlocal/src/matter/wake_patterns.rs). The loader goes on
@@ -199,8 +210,8 @@ fn set_up_local_cloud(tree: &mut Tree, enabled: bool, theme: bool) -> Result<()>
 }
 
 /// nlsleepd started with the wake pattern library for a unit with Matter, so
-/// that a controller looking the sleeping unit up wakes it, or with SSH on a
-/// gen 1 or gen 2, so that a connection wakes it; as stock without.
+/// that a controller looking the sleeping unit up wakes it, or with SSH, so
+/// that a connection wakes it; as stock without.
 fn set_up_wake_patterns(tree: &mut Tree, enabled: bool) -> Result<()> {
     let (stock, preloaded) = NLSLEEPD_START;
     let mut script = text(tree, NLSLEEP)?.replace(preloaded, stock);
@@ -676,6 +687,7 @@ fn installs_nestlocal(volume: &mut impl Volume, settings: &crate::bundle::Settin
 /// Whether the setup makes nlclient skip its Heat Link wiring errors
 /// (nlclient::heat_link): a Heat Link model whose radio nestlocal holds for
 /// Zigbee or Thread never reaches a wireless Heat Link, and they (H71 on) would stop it.
+/// nlclient's WPAN sleep controller then answers for the stopped wpantund too (nlclient::wpan_sleep).
 pub fn silences_heat_link(target: Device, settings: &crate::bundle::Settings) -> bool {
     matches!(target, Device::J49 | Device::Diamond3 | Device::Onyx) && (settings.zigbee || settings.thread)
 }
@@ -727,6 +739,7 @@ pub fn prepare_screen(
         }
         if heat_link {
             crate::nlclient::heat_link::patch(source, &mut output)?;
+            crate::nlclient::wpan_sleep::patch(source, &mut output)?;
         }
         if block_cloud {
             patch_check_url(&mut output, crate::nlclient::BINARY, true)?;
@@ -1205,13 +1218,12 @@ pub fn set_up_with_screen<V: Volume>(
     {
         fetch(volume, &mut tree, &mut originals, &[NLSLEEP], false, true)?;
         fetch(volume, &mut tree, &mut originals, &[WAKE_FILTER, FIXED_WAKE_PATTERNS], false, false)?;
-        let ssh = options.ssh && matches!(target, Device::Diamond | Device::J49);
-        let wake = (options.matter.is_some() || ssh) && !options.wake_filter.is_empty();
+        let wake = (options.matter.is_some() || options.ssh) && !options.wake_filter.is_empty();
         if wake {
             tree.insert(WAKE_FILTER.into(), (std::mem::take(&mut options.wake_filter), 0o755));
         }
-        if wake && ssh {
-            tree.insert(FIXED_WAKE_PATTERNS.into(), (SSH_WAKE_PATTERNS.as_bytes().to_vec(), 0o644));
+        if wake && options.ssh {
+            tree.insert(FIXED_WAKE_PATTERNS.into(), (ssh_wake_patterns(target).as_bytes().to_vec(), 0o644));
             directories.push(("etc/unfr0zen".into(), 0o755));
         }
         if tree.contains_key(NLSLEEP) {
@@ -2173,7 +2185,7 @@ esac
     }
 
     #[test]
-    fn ssh_on_a_gen_2_wakes_it_through_the_library_and_off_again_removes_both() {
+    fn ssh_wakes_every_generation_through_the_library_and_off_again_removes_both() {
         let script = "start_nlsleepd () {\n ${STARTDAEMON} -q -b -m -p \"${NLSLEEPD_PID_FILE}\" -a ${NLSLEEPD_APP} -- `${CAT} x`\n}\n";
         let ssh = Options {
             ssh: true,
@@ -2184,8 +2196,11 @@ esac
             wake_filter: b"\x7fELF library".to_vec(),
             ..options()
         };
-        for target in [Device::J49, Device::Diamond3] {
+        for target in [Device::J49, Device::Diamond3, Device::Onyx] {
             let mut volume = FakeVolume::new(stock());
+            if target == Device::Onyx {
+                volume = onyx(volume);
+            }
             if target == Device::J49 {
                 volume.files.get_mut("etc/inittab").unwrap().2 = b"::sysinit:/etc/init.d/rcS\n".to_vec();
             }
@@ -2196,16 +2211,17 @@ esac
                 })
             };
             run(&mut volume, &ssh).unwrap();
-            if target == Device::Diamond3 {
-                // The gen 3's sshd is stock and its nlsleepd stays so.
-                assert!(!volume.files.contains_key(WAKE_FILTER) && !volume.files.contains_key(FIXED_WAKE_PATTERNS));
-                assert_eq!(volume.text(NLSLEEP), script);
-                continue;
-            }
             assert_eq!(volume.files[WAKE_FILTER].2, b"\x7fELF library");
             assert_eq!(
                 (volume.files[FIXED_WAKE_PATTERNS].1, volume.text(FIXED_WAKE_PATTERNS)),
-                (0o644, SSH_WAKE_PATTERNS.into())
+                (
+                    0o644,
+                    if target == Device::J49 {
+                        SSH_WAKE_PATTERNS.lines().next().unwrap().to_string() + "\n"
+                    } else {
+                        SSH_WAKE_PATTERNS.into()
+                    }
+                )
             );
             assert_eq!(volume.directories["etc/unfr0zen"], "0:0 755");
             assert!(volume.text(NLSLEEP).contains(" LD_PRELOAD=/nestlabs/lib/libwakefilter.so ${STARTDAEMON} "));
@@ -2751,6 +2767,12 @@ esac
             (0..screen.len() / 4 * 4).step_by(4).filter(|&i| silenced[i..i + 4] != screen[i..i + 4]).collect();
         let [at] = changed[..] else { panic!("{} words changed", changed.len()) };
         assert_eq!(silenced[at..at + 4], ret.to_le_bytes());
+        // With the radio taken, the WPAN sleep controller answers for wpantund too.
+        let mut answered = silenced.clone();
+        crate::nlclient::wpan_sleep::patch(&source, &mut answered).unwrap();
+        let stubs: Vec<_> =
+            (0..screen.len() / 4 * 4).step_by(4).filter(|&i| answered[i..i + 4] != silenced[i..i + 4]).collect();
+        assert_eq!(stubs.len(), 5);
         let thread =
             Overlay { files: vec![("nestlabs/sbin/ot-daemon".into(), 0o755, b"OT".to_vec())], directories: vec![] };
         let matter = Some(Matter::from_pairing_code(nestlocal::DEFAULT_MATTER_CODE).unwrap());
@@ -2760,8 +2782,12 @@ esac
             Options { matter, ..off.clone() },
         ] {
             run(&mut volume, &on);
-            let word = &volume.files[crate::nlclient::BINARY].2[at..at + 4];
-            assert_eq!(word == ret.to_le_bytes(), on.zigbee || on.thread.is_some());
+            let output = &volume.files[crate::nlclient::BINARY].2;
+            let taken = on.zigbee || on.thread.is_some();
+            assert_eq!(output[at..at + 4] == ret.to_le_bytes(), taken);
+            for &i in &stubs {
+                assert_eq!(output[i..i + 4] == answered[i..i + 4], taken);
+            }
             run(&mut volume, &off);
             assert_eq!(volume.files[crate::nlclient::BINARY].2, screen);
         }
