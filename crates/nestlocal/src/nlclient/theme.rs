@@ -152,7 +152,11 @@ impl Catalog {
     /// The label of the theme shown.
     pub fn shown(&self) -> String {
         let (offered, chosen) = &*self.state.lock().unwrap();
-        offered.iter().find(|(id, _)| id == chosen).map_or_else(|| chosen.clone(), |(_, label)| label.clone())
+        offered
+            .iter()
+            .find(|(id, _)| id == chosen)
+            .or_else(|| offered.first())
+            .map_or_else(|| chosen.clone(), |(_, label)| label.clone())
     }
 
     /// Runs `f`, with any given before, whenever the themes offered or the
@@ -162,10 +166,17 @@ impl Catalog {
     }
 
     fn set(&self, offered: Vec<(String, String)>, chosen: &str) {
+        let chosen = if offered.iter().any(|(id, _)| id == chosen) {
+            chosen.to_string()
+        } else if let Some((id, _)) = offered.first() {
+            id.clone()
+        } else {
+            chosen.to_string()
+        };
         let changed = {
             let mut state = self.state.lock().unwrap();
             let changed = state.0 != offered || state.1 != chosen;
-            *state = (offered, chosen.to_string());
+            *state = (offered, chosen);
             changed
         };
         if changed {
@@ -320,6 +331,17 @@ pub fn start(store: Arc<Store>, serial: String, outdoor: Arc<Outdoor>) -> Arc<Ca
                 let now = listed(root);
                 if now != offered {
                     offered = now;
+                    if !offered.iter().any(|(id, _)| id == &theme) {
+                        theme = STOCK.to_string();
+                        logf!("theme: {}", label(root, &theme));
+                        if let Err(e) = persist_choice(&theme) {
+                            logf!("theme: {e}");
+                        }
+                        if let Err(e) = select(root, &theme) {
+                            logf!("theme: {e}");
+                        }
+                        changed = true;
+                    }
                     if let Err(e) = settings_ui::publish("theme.catalog", catalog(root, &offered).as_bytes()) {
                         logf!("theme: {e}");
                     }
@@ -478,6 +500,9 @@ pub mod tests {
         assert_eq!(catalog.shown(), "LCD");
         catalog.set(offered[..2].to_vec(), "lcd");
         assert_eq!(changes.load(std::sync::atomic::Ordering::SeqCst), 2, "a theme removed is a change");
+        catalog.set(offered[..1].to_vec(), "lcd");
+        assert_eq!(catalog.active_id(), "stock", "a removed active theme falls back to stock");
+        assert_eq!(catalog.shown(), "Stock");
         catalog.set(offered, "lcd");
         assert_eq!(catalog.find("lcd").as_deref(), Some("lcd"), "an id before a label");
         assert_eq!(catalog.find("Stock").as_deref(), Some("stock"));
