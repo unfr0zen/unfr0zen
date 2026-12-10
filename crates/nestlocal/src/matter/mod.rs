@@ -247,6 +247,10 @@ pub fn sleep_blocked() -> bool {
         || (THREAD_REQUIRED.load(std::sync::atomic::Ordering::SeqCst) && !crate::system::thread_sleep::ready())
 }
 
+/// The max interval granted to every subscription: the spec's publisher limit,
+/// which a publisher may grant whatever the subscriber asks for.
+const SUBSCRIPTION_MAX_INTERVAL: u16 = 60 * 60;
+
 /// The first wait before Matter starts again after stopping, doubled on
 /// each stop in a row up to the last.
 const RESTART_WAIT: Duration = Duration::from_secs(30);
@@ -565,6 +569,9 @@ fn run_network<C: NetworkController>(
         product_name: "Nest Learning Thermostat",
         vendor_name: "Google Nest",
         device_name: leak(nest.bridge.device_name()),
+        // Changes are reported as they happen; a sleeping unit keeps alive no more than it must.
+        min_subscription_max_interval_secs: SUBSCRIPTION_MAX_INTERVAL,
+        max_subscription_max_interval_secs: SUBSCRIPTION_MAX_INTERVAL,
         ..BasicInfoConfig::new()
     }));
     let comm = BasicCommData {
