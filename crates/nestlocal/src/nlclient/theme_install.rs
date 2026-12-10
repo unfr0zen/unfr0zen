@@ -222,6 +222,15 @@ pub fn device_inventory(catalog: &Catalog) -> Value {
     inventory(Path::new(theme::INSTALLED), catalog)
 }
 
+/// A number that changes with the inventory (FNV-1a of it): controllers read the inventory again when it does.
+pub fn inventory_revision(catalog: &Catalog) -> u32 {
+    revision(&device_inventory(catalog))
+}
+
+fn revision(inventory: &Value) -> u32 {
+    inventory.to_string().bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+}
+
 fn signature(manifest: &str, signature: &str, public_key: &[u8]) -> Result<Manifest, String> {
     if manifest.len() > 4096 || signature.len() > 128 {
         return Err("signed manifest is too large".into());
@@ -1006,6 +1015,14 @@ pub fn validate_child(path: &Path) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_revision_follows_the_inventory() {
+        let a = json!({"protocol": 1, "active": "stock", "themes": []});
+        let b = json!({"protocol": 1, "active": "dial", "themes": []});
+        assert_eq!(revision(&a), revision(&a.clone()));
+        assert_ne!(revision(&a), revision(&b));
+    }
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
     const JOB: &str = "00000000-0000-0000-0000-000000000001";

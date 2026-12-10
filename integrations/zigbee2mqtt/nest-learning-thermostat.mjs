@@ -329,6 +329,8 @@ const THEME_INSTALL = 0xfc04;
 const THEME_PROTOCOL = 0;
 const THEME_REQUEST = 1;
 const THEME_RESPONSE = 2;
+// Changes with the inventory; the thermostat reports it so clients need not poll.
+const THEME_REVISION = 3;
 const OCTET_STRING = 0x41;
 const THEME_FRAGMENT = 49;
 const THEME_CHUNK_SIZE = 512;
@@ -574,7 +576,12 @@ const nest = {
   theme_install_protocol: {
     cluster: String(THEME_INSTALL),
     type: ["readResponse", "attributeReport"],
-    convert: (model, msg) => (msg.data[THEME_PROTOCOL] === 1 ? { theme_install_protocol: 1 } : undefined),
+    convert: (model, msg) => {
+      const result = {};
+      if (msg.data[THEME_PROTOCOL] === 1) result.theme_install_protocol = 1;
+      if (Number.isInteger(msg.data[THEME_REVISION])) result.theme_install_revision = msg.data[THEME_REVISION];
+      return Object.keys(result).length ? result : undefined;
+    },
   },
   paired_sensor: {
     cluster: String(PAIRED_SENSORS),

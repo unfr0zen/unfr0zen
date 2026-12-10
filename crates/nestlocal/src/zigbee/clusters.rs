@@ -125,6 +125,8 @@ pub const THEME_INSTALL: u16 = 0xFC04;
 const THEME_PROTOCOL: u16 = 0;
 const THEME_REQUEST: u16 = 1;
 const THEME_RESPONSE: u16 = 2;
+/// The inventory's revision, reported as it changes (theme_install::inventory_revision).
+const THEME_REVISION: u16 = 3;
 const THEME_REQUEST_MAX: usize = super::zcl::MAX_FRAME - 9;
 const THEME_RESPONSE_MAX: usize = super::zcl::MAX_FRAME - 10;
 const SENSOR_ATTRIBUTES: &[u16] = &[0, 1, 2, 3, 4, 5, 6, 7, 8];
@@ -500,6 +502,7 @@ impl Nest {
                     DISPLAY => &[0x0000, 0x0001],
                     ANALOG_OUTPUT | ANALOG_INPUT | BINARY_INPUT | BINARY_OUTPUT => &[0x0055],
                     PAIRED_SENSOR => SENSOR_ATTRIBUTES,
+                    THEME_INSTALL => &[THEME_REVISION],
                     HOT_WATER => HOT_WATER_ATTRIBUTES,
                     _ => continue,
                 };
@@ -1202,7 +1205,7 @@ impl Clusters for Nest {
             WEATHER => WEATHER_ATTRIBUTES.as_slice(),
             HOT_WATER => HOT_WATER_ATTRIBUTES,
             PAIRED_SENSOR => SENSOR_ATTRIBUTES,
-            THEME_INSTALL => &[THEME_PROTOCOL, THEME_REQUEST, THEME_RESPONSE],
+            THEME_INSTALL => &[THEME_PROTOCOL, THEME_REQUEST, THEME_RESPONSE, THEME_REVISION],
             LOCK => &[LOCK_PIN],
             _ => return None,
         })
@@ -1258,6 +1261,9 @@ impl Clusters for Nest {
             (THEME_INSTALL, THEME_PROTOCOL) => Some(Value::U8(1)),
             (THEME_INSTALL, THEME_REQUEST) => Some(Value::Octets(Vec::new())),
             (THEME_INSTALL, THEME_RESPONSE) => Some(Value::Octets(self.theme_response.lock().unwrap().clone())),
+            (THEME_INSTALL, THEME_REVISION) => Some(Value::U32(
+                self.bridge.themes().map_or(0, |c| crate::nlclient::theme_install::inventory_revision(c)),
+            )),
             (HUMIDITY, 0x0000) => {
                 let humidity = number(self.view().dev.get("current_humidity"));
                 Some(Value::U16(humidity.map_or(0xFFFF, |h| (h * 100.0).round() as u16)))
@@ -1393,7 +1399,8 @@ mod tests {
         let mut n = nest(fields! {}, fields! {});
         assert!(n.attributes(THERMOSTAT_ENDPOINT, THEME_INSTALL).is_none());
         n.endpoints[0].clusters.push(THEME_INSTALL);
-        assert!(!n.reported().iter().any(|(_, cluster, _)| *cluster == THEME_INSTALL));
+        // Of the theme cluster only the revision is reported, not its pages.
+        assert!(n.reported().contains(&(THERMOSTAT_ENDPOINT, THEME_INSTALL, &[THEME_REVISION][..])));
         *n.theme_response.lock().unwrap() = vec![0xff; THEME_RESPONSE_MAX];
         let read = [0x04, 0xd6, 0x10, 6, 0, 2, 0];
         let reply = serve(&n, THERMOSTAT_ENDPOINT, THEME_INSTALL, &read).unwrap();
