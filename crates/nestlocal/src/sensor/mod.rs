@@ -391,6 +391,15 @@ pub fn prepare_settings(path: &Path, settings: &Path, serial: &str, where_id: Op
     {
         b = nlsettings::set(&b, &format!("{bucket}.{name}"), &value)?;
     }
+    // nlclient keeps its native associations when the cloud tier stays the
+    // same, so the stand-in must be in that list alongside any other sensors.
+    if let Some(associated) = nlsettings::value(&b, "associated_rcs_sensors") {
+        let associated = std::str::from_utf8(associated).map_err(io::Error::other)?;
+        if !associated.split(',').any(|id| id == bucket) {
+            let comma = if associated.is_empty() || associated.ends_with(',') { "" } else { "," };
+            b = nlsettings::set(&b, "associated_rcs_sensors", &format!("{associated}{comma}{bucket},"))?;
+        }
+    }
     if b != original {
         nlsettings::write(settings, &b)?;
     }
@@ -900,6 +909,28 @@ mod tests {
         );
         assert_eq!(nlsettings::value(&b, &format!("{bucket}.whereid")).unwrap(), b"room");
         assert_eq!(nlsettings::value(&b, "a").unwrap(), b"1", "the rest stays");
+        assert!(nlsettings::value(&b, "associated_rcs_sensors").is_none());
+    }
+
+    #[test]
+    fn the_stand_in_joins_existing_native_associations_once() {
+        let dir = dir("associated-settings");
+        let (path, settings) = (dir.join("sensor.json"), dir.join("settings"));
+        for associated in ["", "kryptonite.REAL", "kryptonite.REAL,"] {
+            std::fs::write(
+                &settings,
+                format!(r#"<settings><s key="associated_rcs_sensors" value="{associated}"/></settings>"#),
+            )
+            .unwrap();
+            for _ in 0..2 {
+                prepare_settings(&path, &settings, "S", None).unwrap();
+            }
+            let identity = read_identity(&path).unwrap();
+            let b = std::fs::read(&settings).unwrap();
+            let actual = nlsettings::value(&b, "associated_rcs_sensors").unwrap();
+            let prefix = if associated.is_empty() { "" } else { "kryptonite.REAL," };
+            assert_eq!(actual, format!("{prefix}kryptonite.{},", identity.id).as_bytes());
+        }
     }
 
     #[test]

@@ -41,6 +41,8 @@ use crate::cloud::store::{now_ms, Object, Store};
 use crate::cloud::weather::Outdoor;
 use crate::logf;
 
+pub(crate) const TIER_NAME: &str = "local";
+
 pub struct Cloud {
     pub store: Arc<Store>,
     pub outdoor: Arc<Outdoor>,
@@ -324,7 +326,7 @@ impl Cloud {
             "upload_url": format!("{o}/upload"),
             "software_update_url": "",
             "server_version": "nestlocal",
-            "tier_name": "local",
+            "tier_name": TIER_NAME,
         }))
     }
 

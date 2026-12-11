@@ -115,6 +115,9 @@ pub fn prepare(config: &Config, capacity: usize, thermostat_room: Option<&str>) 
         }
     }
     if !roster.sensors.is_empty() {
+        // A tier change resets nlclient's native RCS associations. Start
+        // nlclient in the tier /entry will advertise.
+        bytes = nlsettings::set(&bytes, "cz_tier", crate::cloud::TIER_NAME)?;
         let mut list = associated.join(",");
         if !list.is_empty() {
             list.push(',');
@@ -430,6 +433,7 @@ mod tests {
         config.settings = settings.to_str().unwrap().into();
         config.external_temperature_store = dir.path().join("identity").to_str().unwrap().into();
         let stock = br#"<settings>
+  <s key="cz_tier" value="production"/>
   <s key="associated_rcs_sensors" value="kryptonite.18B4300000000000,"/>
   <s key="kryptonite.18B4300000000000.key" value="AAAAAAAAAAAAAAAAAAAAAA=="/>
 </settings>
@@ -441,6 +445,7 @@ mod tests {
         assert_eq!(fs::read(&settings).unwrap(), stock);
         fs::remove_file(&path).unwrap();
         prepare(&config, 6, Some("thermostat-room")).unwrap();
+        assert_eq!(nlsettings::value(&fs::read(&settings).unwrap(), "cz_tier"), Some(&b"local"[..]));
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         let archived = fs::read(&path).unwrap();
         prepare(&config, 0, None).unwrap();
@@ -449,6 +454,7 @@ mod tests {
         fs::write(&settings, b"<settings>\n</settings>\n").unwrap();
         prepare(&config, 6, Some("thermostat-room")).unwrap();
         assert_eq!(fs::read(&path).unwrap(), archived);
+        assert_eq!(nlsettings::value(&fs::read(&settings).unwrap(), "cz_tier"), Some(&b"local"[..]));
         assert_eq!(
             nlsettings::value(&fs::read(&settings).unwrap(), "kryptonite.18B4300000000000.key"),
             Some(&b"AAAAAAAAAAAAAAAAAAAAAA=="[..])
@@ -474,6 +480,20 @@ mod tests {
             assert!(!saved.sensors[0].enabled);
             assert_eq!(saved.sensors[0].key, "AAAAAAAAAAAAAAAAAAAAAA==");
         }
+    }
+
+    #[test]
+    fn no_pairings_leave_the_native_tier_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::flags::parse(&[]).ok().unwrap();
+        config.serial = "S".into();
+        config.sensors = dir.path().join("paired.json").to_str().unwrap().into();
+        config.settings = dir.path().join("settings.config").to_str().unwrap().into();
+        config.external_temperature_store = dir.path().join("identity").to_str().unwrap().into();
+        let stock = br#"<settings><s key="cz_tier" value="production"/></settings>"#;
+        fs::write(&config.settings, stock).unwrap();
+        prepare(&config, 6, None).unwrap();
+        assert_eq!(fs::read(&config.settings).unwrap(), stock);
     }
 
     #[test]
