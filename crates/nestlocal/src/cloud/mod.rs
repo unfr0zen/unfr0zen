@@ -490,8 +490,19 @@ impl Cloud {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect(),
             };
+            // The device takes the answer's revision as its copy's: one based
+            // on an older revision lacks a server change (Home Assistant's,
+            // pushed while no subscribe was held), which then needs a newer
+            // revision still for its next subscribe to fetch it.
+            let missed = m
+                .get("base_object_revision")
+                .and_then(Value::as_i64)
+                .is_some_and(|base| self.store.get(key).is_some_and(|srv| srv.revision > base));
             let (o, _) = self.store.merge(key, &fields, 0, 0, true);
             out.push((o, false));
+            if missed {
+                self.store.resend(key);
+            }
         }
         self.reply_bytes(objects_json(&out))
     }
@@ -823,6 +834,47 @@ mod tests {
         let body = r.into_body().collect().await.unwrap().to_bytes();
         assert!(body.is_empty(), "{body:?}");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_put_from_a_copy_lacking_a_server_change_leaves_the_change_to_fetch() {
+        let c = cloud();
+        c.store.merge("shared.S", &fields! {"target_temperature" => 18.5}, 4, 100, true);
+        // Home Assistant's setpoint, which no held subscribe carried.
+        c.store.merge("shared.S", &fields! {"target_temperature" => 20.5}, 0, 0, false);
+        let (_, _, body) = call(
+            &c,
+            "/transport/v7/put",
+            r#"{"objects":[{"object_key":"shared.S","base_object_revision":4,"value":{"current_temperature":21}}]}"#,
+        )
+        .await;
+        // nlclient takes the answer's revision and timestamp as its copy's.
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        let (rev, ts) = (&answer["objects"][0]["object_revision"], &answer["objects"][0]["object_timestamp"]);
+        let (_, _, body) = call(
+            &c,
+            "/transport/v7/subscribe",
+            &format!(r#"{{"objects":[{{"object_key":"shared.S","object_revision":{rev},"object_timestamp":{ts}}}]}}"#),
+        )
+        .await;
+        assert!(body.contains(r#""target_temperature":20.5"#), "{body}");
+        // A copy that has every change answers as before, and its next subscribe gets nothing.
+        let rev = c.store.get("shared.S").unwrap().revision;
+        let (_, _, body) = call(
+            &c,
+            "/transport/v7/put",
+            &format!(r#"{{"objects":[{{"object_key":"shared.S","base_object_revision":{rev},"value":{{"current_temperature":22}}}}]}}"#),
+        )
+        .await;
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        let (rev, ts) = (&answer["objects"][0]["object_revision"], &answer["objects"][0]["object_timestamp"]);
+        let (_, _, body) = call(
+            &c,
+            "/transport/v7/subscribe",
+            &format!(r#"{{"objects":[{{"object_key":"shared.S","object_revision":{rev},"object_timestamp":{ts}}}]}}"#),
+        )
+        .await;
+        assert_eq!(body, r#"{"objects":null}"#);
     }
 
     #[tokio::test]
