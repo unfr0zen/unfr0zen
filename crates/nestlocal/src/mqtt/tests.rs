@@ -95,6 +95,37 @@ fn discovery_follows_the_equipment() {
 }
 
 #[test]
+fn the_front_sensors_are_announced_and_shown() {
+    // As a gen 3: firmware that reports tenths of lux, and no proximity sensor.
+    let b = test_bridge();
+    let dev = fields! {"backplate_mono_version" => "2.3.52"};
+    b.announce(&dev, &Fields::new());
+    let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
+    let config = |kind: &str, key: &str| -> Value {
+        serde_json::from_str(&configs[&format!("homeassistant/{kind}/nestlocal_s/{key}/config")]).unwrap()
+    };
+    let light = config("sensor", "illuminance");
+    assert_eq!((&light["device_class"], &light["unit_of_measurement"]), (&json!("illuminance"), &json!("lx")));
+    assert_eq!(config("sensor", "last_motion")["device_class"], json!("timestamp"));
+    for (kind, key) in [("sensor", "last_approach"), ("binary_sensor", "approach")] {
+        assert!(!configs.contains_key(&format!("homeassistant/{kind}/nestlocal_s/{key}/config")), "{key}");
+    }
+
+    let s = b.shown(&dev, &Fields::new());
+    assert_eq!((&s["last_motion"], &s["illuminance"]), (&Value::Null, &Value::Null), "before any reading");
+    assert_eq!(s["occupancy"], json!(false));
+    assert!(!s.contains_key("approach") && !s.contains_key("last_approach"));
+    let now = chrono::Utc::now().timestamp();
+    b.occupancy.detected(now - 60);
+    b.occupancy.sensed(None, Some(2503));
+    let s = b.shown(&dev, &Fields::new());
+    assert_eq!(s["occupancy"], json!(true));
+    assert_eq!(s["last_motion"], crate::thermostat::bridge::rfc3339((now - 60) as f64));
+    assert_eq!(s["illuminance"], json!(250.3));
+    assert_eq!(b.shown(&Fields::new(), &Fields::new())["illuminance"], Value::Null, "no firmware reported");
+}
+
+#[test]
 fn the_hot_water_schedule_shows_only_on_a_unit_with_hot_water() {
     let b = test_bridge();
     let sent = |b: &Bridge| b.mqtt.hot_water_times.lock().unwrap().clone();

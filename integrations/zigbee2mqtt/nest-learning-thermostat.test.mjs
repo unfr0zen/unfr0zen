@@ -574,3 +574,24 @@ test("theme transport errors are correlated, unsupported devices do not write, a
   assert.match(second.state.theme_install_status.error, /busy/);
   assert.equal((await first).state.theme_install_status.state, "installed");
 });
+
+test("the light is lux from its log scale, and none is no reading", () => {
+  const light = (measuredValue, id = 58) =>
+    definition.fromZigbee
+      .find((c) => c?.cluster === "msIlluminanceMeasurement")
+      .convert(null, { endpoint: { ID: id }, data: { measuredValue } })?.illuminance;
+  assert.equal(light(0), 0);
+  assert.equal(light(1), 1);
+  assert.equal(light(20001), 100);
+  assert.equal(light(0xffff), undefined);
+  assert.equal(light(20001, 2), undefined);
+});
+
+test("motion on its own endpoint is the thermostat's occupancy, and approach a state", () => {
+  const motion = definition.fromZigbee.find((c) => c?.cluster === "msOccupancySensing");
+  const occupancy = (value) => motion.convert(null, { endpoint: { ID: 57 }, data: { occupancy: value } })?.occupancy;
+  assert.equal(occupancy(1), true);
+  assert.equal(occupancy(0), false);
+  const states = definition.fromZigbee.find((c) => c?.cluster === "genBinaryInput");
+  assert.equal(states.convert(null, { endpoint: { ID: 59 }, data: { presentValue: 1 } })?.approach, true);
+});

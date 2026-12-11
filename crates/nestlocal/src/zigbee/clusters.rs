@@ -51,6 +51,13 @@
 //!   54  the temperature lock's low, °C: Analog Output
 //!   55  the temperature lock's high, °C: Analog Output; the same low and
 //!       high lock one temperature
+//!   57  motion: Occupancy Sensing (PIR), occupied for 15 minutes after the
+//!       unit's motion sensors last saw someone (thermostat/occupancy.rs),
+//!       as the Thermostat cluster's Occupancy
+//!   58  the light (gen 3, Thermostat E): Illuminance Measurement
+//!       (thermostat/light.rs)
+//!   59  someone close to the unit in the last 15 minutes, from its
+//!       proximity sensor (the gen 1's): Binary Input
 //!
 //! The Thermostat cluster's weekly schedule is the unit's (thermostat/schedule.rs): Set
 //! Weekly Schedule replaces the days it names, Get Weekly Schedule answers
@@ -85,6 +92,8 @@ pub const FAN: u16 = 0x0202;
 pub const DISPLAY: u16 = 0x0204;
 pub const TEMPERATURE: u16 = 0x0402;
 pub const HUMIDITY: u16 = 0x0405;
+pub const ILLUMINANCE: u16 = 0x0400;
+pub const OCCUPANCY: u16 = 0x0406;
 pub const TIME: u16 = 0x000A;
 /// Weather, manufacturer-specific (zcl::MANUFACTURER_CODE in its frames):
 /// MQTT's set/outdoor_temperature, set/outdoor_humidity and set/weather as
@@ -181,6 +190,9 @@ const COMPRESSOR_LOCKOUT_ENDPOINT: u8 = 49;
 const HEAT_PUMP_BALANCE_ENDPOINT: u8 = 50;
 const LOCK_LOW_ENDPOINT: u8 = 54;
 const LOCK_HIGH_ENDPOINT: u8 = 55;
+const MOTION_ENDPOINT: u8 = 57;
+const LIGHT_ENDPOINT: u8 = 58;
+const APPROACH_ENDPOINT: u8 = 59;
 const STAGE_ENDPOINTS: u8 = 30;
 
 /// The switches, by endpoint: their bucket field and description.
@@ -229,6 +241,8 @@ const TEMPERATURE_SENSOR: u16 = 0x0302;
 const LEVEL_CONTROLLABLE_OUTPUT: u16 = 0x0003;
 const ON_OFF_OUTPUT: u16 = 0x0002;
 const SIMPLE_SENSOR: u16 = 0x000C;
+const LIGHT_SENSOR: u16 = 0x0106;
+const OCCUPANCY_SENSOR: u16 = 0x0107;
 
 const BASIC_ATTRIBUTES: &[u16] = &[0x0000, 0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0007, 0x000D, 0x4000];
 const THERMOSTAT_ATTRIBUTES: &[u16] = &[
@@ -335,6 +349,11 @@ fn centi(celsius: f64) -> i16 {
 /// A ZCL temperature as the °C argument the commands take.
 fn degrees(centi: i16) -> String {
     format!("{}", f64::from(centi) / 100.0)
+}
+
+/// Lux as Illuminance Measurement's MeasuredValue; 0xFFFF is none.
+fn illuminance(lux: Option<f64>) -> u16 {
+    lux.map_or(0xFFFF, crate::thermostat::occupancy::measured_illuminance)
 }
 
 fn view(bridge: &Bridge) -> View {
@@ -457,6 +476,13 @@ impl Nest {
                 clusters: vec![BINARY_INPUT],
             });
         }
+        endpoints.push(Endpoint { id: MOTION_ENDPOINT, device: OCCUPANCY_SENSOR, clusters: vec![OCCUPANCY] });
+        if crate::device::current().light {
+            endpoints.push(Endpoint { id: LIGHT_ENDPOINT, device: LIGHT_SENSOR, clusters: vec![ILLUMINANCE] });
+        }
+        if crate::device::current().proximity {
+            endpoints.push(Endpoint { id: APPROACH_ENDPOINT, device: SIMPLE_SENSOR, clusters: vec![BINARY_INPUT] });
+        }
         Nest {
             bridge,
             endpoints,
@@ -498,7 +524,7 @@ impl Nest {
                     ],
                     BASIC => &[0x0007],
                     POWER => &[0x0020, 0x0021],
-                    FAN | HUMIDITY | TEMPERATURE => &[0x0000],
+                    FAN | HUMIDITY | TEMPERATURE | ILLUMINANCE | OCCUPANCY => &[0x0000],
                     DISPLAY => &[0x0000, 0x0001],
                     ANALOG_OUTPUT | ANALOG_INPUT | BINARY_INPUT | BINARY_OUTPUT => &[0x0055],
                     PAIRED_SENSOR => SENSOR_ATTRIBUTES,
@@ -1047,6 +1073,9 @@ impl Nest {
 
     /// A state endpoint's description and value.
     fn state(&self, endpoint: u8) -> Option<(&'static str, bool)> {
+        if endpoint == APPROACH_ENDPOINT {
+            return Some(("Approach", self.bridge.occupancy.seen().approached));
+        }
         let v = self.view();
         if let Some(&(key, _, name, _)) = endpoint.checked_sub(STAGE_ENDPOINTS).and_then(|i| stages().nth(i as usize)) {
             return Some((name, truthy(v.state.get(key))));
@@ -1184,7 +1213,8 @@ impl Clusters for Nest {
             IDENTIFY => &[0x0000],
             THERMOSTAT => THERMOSTAT_ATTRIBUTES,
             FAN | DISPLAY => &[0x0000, 0x0001],
-            TEMPERATURE | HUMIDITY => MEASUREMENT_ATTRIBUTES,
+            TEMPERATURE | HUMIDITY | ILLUMINANCE => MEASUREMENT_ATTRIBUTES,
+            OCCUPANCY => &[0x0000, 0x0001, 0x0002],
             ANALOG_OUTPUT
                 if matches!(
                     endpoint,
@@ -1276,6 +1306,16 @@ impl Clusters for Nest {
             }
             (TEMPERATURE, 0x0001) => Some(Value::I16(-2000)),
             (TEMPERATURE, 0x0002) => Some(Value::I16(6000)),
+            (OCCUPANCY, 0x0000) => Some(Value::Bitmap8(u8::from(self.bridge.occupancy.occupied()))),
+            (OCCUPANCY, 0x0001) => Some(Value::Enum8(0x00)), // OccupancySensorType: PIR
+            (OCCUPANCY, 0x0002) => Some(Value::Bitmap8(0x01)), // OccupancySensorTypeBitmap: PIR
+            (ILLUMINANCE, 0x0000) => {
+                let reading = self.bridge.occupancy.seen().light;
+                let dev = self.view().dev;
+                Some(Value::U16(illuminance(reading.and_then(|r| crate::thermostat::light::lux(&dev, r)))))
+            }
+            (ILLUMINANCE, 0x0001) => Some(Value::U16(1)),
+            (ILLUMINANCE, 0x0002) => Some(Value::U16(0xFFFE)),
             (ANALOG_OUTPUT, a) => self.analog_output(endpoint, a),
             (ANALOG_INPUT, a) => self.analog_input(endpoint, a),
             (BINARY_INPUT | BINARY_OUTPUT, 0x0051) => Some(Value::Bool(false)),
@@ -1469,7 +1509,7 @@ mod tests {
     fn endpoints_follow_the_equipment() {
         let ids = |n: &Nest| n.endpoints.iter().map(|e| e.id).collect::<Vec<_>>();
         let n = nest(fields! {}, fields! {"can_heat" => true});
-        assert_eq!(ids(&n), [1, 2, 5, 40, 42, 47, 54, 55, 10, 11, 12, 13, 14, 41, 43, 45, 46, 20, 21, 22, 23]);
+        assert_eq!(ids(&n), [1, 2, 5, 40, 42, 47, 54, 55, 10, 11, 12, 13, 14, 41, 43, 45, 46, 20, 21, 22, 23, 57, 58]);
         assert!(!n.has(1, FAN));
         let n = nest(
             fields! {"has_fan" => true, "has_humidifier" => true, "has_air_filter" => true},
@@ -1479,7 +1519,7 @@ mod tests {
             ids(&n),
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 40, 42, 47, 54, 55, 10, 11, 12, 13, 14, 15, 16, 19, 29, 41, 43, 45, 46, 20,
-                21, 22, 23, 24, 26
+                21, 22, 23, 24, 26, 57, 58
             ]
         );
         assert!(n.has(1, FAN));
@@ -1773,6 +1813,40 @@ mod tests {
         assert_eq!(n.read(1, THERMOSTAT, 0x0002), Some(Value::Bitmap8(0))); // no motion: unoccupied
         n.bridge.occupancy.detected(chrono::Utc::now().timestamp());
         assert_eq!(n.read(1, THERMOSTAT, 0x0002), Some(Value::Bitmap8(1)));
+    }
+
+    #[test]
+    fn the_front_sensors_have_standard_endpoints() {
+        // As a gen 3: firmware that reports tenths of lux, and no proximity sensor.
+        let n = nest(fields! {"backplate_mono_version" => "2.3.52"}, fields! {});
+        let endpoint = |id| n.endpoints.iter().find(|e| e.id == id).map(|e| (e.device, e.clusters.clone()));
+        assert_eq!(endpoint(MOTION_ENDPOINT), Some((OCCUPANCY_SENSOR, vec![OCCUPANCY])));
+        assert_eq!(endpoint(LIGHT_ENDPOINT), Some((LIGHT_SENSOR, vec![ILLUMINANCE])));
+        assert_eq!(endpoint(APPROACH_ENDPOINT), None, "the gen 1 alone has a proximity sensor");
+        for (e, c) in [(MOTION_ENDPOINT, OCCUPANCY), (LIGHT_ENDPOINT, ILLUMINANCE)] {
+            assert!(n.reported().contains(&(e, c, &[0x0000][..])), "{e} is reported");
+        }
+
+        assert_eq!(n.read(MOTION_ENDPOINT, OCCUPANCY, 0x0000), Some(Value::Bitmap8(0)));
+        assert_eq!(n.read(MOTION_ENDPOINT, OCCUPANCY, 0x0001), Some(Value::Enum8(0)));
+        assert_eq!(n.read(MOTION_ENDPOINT, OCCUPANCY, 0x0002), Some(Value::Bitmap8(1)));
+        assert_eq!(n.read(LIGHT_ENDPOINT, ILLUMINANCE, 0x0000), Some(Value::U16(0xFFFF)), "no reading yet");
+
+        let now = chrono::Utc::now().timestamp();
+        n.bridge.occupancy.detected(now);
+        n.bridge.occupancy.sensed(None, Some(10000));
+        assert_eq!(n.read(MOTION_ENDPOINT, OCCUPANCY, 0x0000), Some(Value::Bitmap8(1)));
+        assert_eq!(n.read(LIGHT_ENDPOINT, ILLUMINANCE, 0x0000), Some(Value::U16(30001)), "1000 lx");
+    }
+
+    #[test]
+    fn lux_is_measured_value_on_zcls_log_scale() {
+        assert_eq!(illuminance(None), 0xFFFF);
+        assert_eq!(illuminance(Some(0.0)), 0);
+        assert_eq!(illuminance(Some(0.5)), 0, "under 1 lx: too dark to measure");
+        assert_eq!(illuminance(Some(1.0)), 1);
+        assert_eq!(illuminance(Some(10.0)), 10001);
+        assert_eq!(illuminance(Some(1e7)), 0xFFFE, "past the scale: its top");
     }
 
     #[test]

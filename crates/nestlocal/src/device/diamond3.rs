@@ -25,6 +25,8 @@ pub static DEVICE: Device = Device {
     },
     // The sensor MCU's UART, raw at 115200 Bd.
     backplate_uart: Some("/dev/ttymxc5"),
+    light: true,
+    proximity: false,
 };
 
 pub const RADIO: Radio = Radio {

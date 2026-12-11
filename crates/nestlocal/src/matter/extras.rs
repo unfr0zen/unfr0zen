@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use rs_matter::dm::clusters::decl::globals::{LabelStructArrayBuilder, LabelStructBuilder};
 use rs_matter::dm::clusters::decl::{
-    fan_control, fixed_label, mode_select, on_off, power_source, relative_humidity_measurement,
-    temperature_measurement, thermostat_user_interface_configuration as ui_config,
+    fan_control, fixed_label, illuminance_measurement, mode_select, occupancy_sensing, on_off, power_source,
+    relative_humidity_measurement, temperature_measurement, thermostat_user_interface_configuration as ui_config,
 };
 use rs_matter::dm::{ArrayAttributeRead, Cluster, Dataver, InvokeContext, ReadContext, WriteContext};
 use rs_matter::error::{Error, ErrorCode};
@@ -77,6 +77,12 @@ pub const EMERGENCY_HEAT: u16 = 55;
 /// lock itself is the thermostat's keypad lockout (Display).
 pub const LOCK_LOW: u16 = 56;
 pub const LOCK_HIGH: u16 = 57;
+/// The unit's own sensors: its motion sensors (PIR), its proximity sensor
+/// (active infrared; the gen 1 alone), each an occupancy sensor, and its
+/// light sensor (gen 3, Thermostat E).
+pub const MOTION_SENSOR: u16 = 58;
+pub const APPROACH_SENSOR: u16 = 59;
+pub const LIGHT_SENSOR: u16 = 60;
 
 /// The screen timeout's choices, seconds: presets of MQTT's number.
 const SCREEN_SECONDS: [i64; 8] = [10, 15, 30, 45, 60, 120, 300, 600];
@@ -301,6 +307,108 @@ impl temperature_measurement::ClusterHandler for Backplate {
 
     fn max_measured_value(&self, ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
         Ok(Nullable::new((ctx.attr().endpoint_id == BACKPLATE).then_some(6000)))
+    }
+}
+
+/// What the unit's motion sensors saw: occupied for 15 minutes after the
+/// last motion (thermostat/occupancy.rs), as the Thermostat's Occupancy.
+pub struct Motion {
+    pub dataver: Dataver,
+    pub nest: Arc<Nest>,
+}
+
+impl occupancy_sensing::ClusterHandler for Motion {
+    const CLUSTER: Cluster<'static> = occupancy_sensing::FULL_CLUSTER
+        .with_features(occupancy_sensing::Feature::PASSIVE_INFRARED.bits())
+        .with_attrs(with!(required));
+
+    dataver!();
+
+    fn occupancy(&self, _ctx: impl ReadContext) -> Result<occupancy_sensing::OccupancyBitmap, Error> {
+        Ok(occupied(self.nest.bridge.occupancy.seen().occupied))
+    }
+
+    fn occupancy_sensor_type(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<occupancy_sensing::OccupancySensorTypeEnum, Error> {
+        Ok(occupancy_sensing::OccupancySensorTypeEnum::PIR)
+    }
+
+    fn occupancy_sensor_type_bitmap(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<occupancy_sensing::OccupancySensorTypeBitmap, Error> {
+        Ok(occupancy_sensing::OccupancySensorTypeBitmap::PIR)
+    }
+}
+
+/// Someone close to the unit, from its proximity sensor (the gen 1's):
+/// occupied for 15 minutes after. Its OccupancySensorType is PIR, as the cluster has it for
+/// an active infrared sensor.
+pub struct Approach {
+    pub dataver: Dataver,
+    pub nest: Arc<Nest>,
+}
+
+impl occupancy_sensing::ClusterHandler for Approach {
+    const CLUSTER: Cluster<'static> = occupancy_sensing::FULL_CLUSTER
+        .with_features(occupancy_sensing::Feature::ACTIVE_INFRARED.bits())
+        .with_attrs(with!(required));
+
+    dataver!();
+
+    fn occupancy(&self, _ctx: impl ReadContext) -> Result<occupancy_sensing::OccupancyBitmap, Error> {
+        Ok(occupied(self.nest.bridge.occupancy.seen().approached))
+    }
+
+    fn occupancy_sensor_type(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<occupancy_sensing::OccupancySensorTypeEnum, Error> {
+        Ok(occupancy_sensing::OccupancySensorTypeEnum::PIR)
+    }
+
+    fn occupancy_sensor_type_bitmap(
+        &self,
+        _ctx: impl ReadContext,
+    ) -> Result<occupancy_sensing::OccupancySensorTypeBitmap, Error> {
+        Ok(occupancy_sensing::OccupancySensorTypeBitmap::PIR)
+    }
+}
+
+fn occupied(on: bool) -> occupancy_sensing::OccupancyBitmap {
+    if on {
+        occupancy_sensing::OccupancyBitmap::OCCUPIED
+    } else {
+        occupancy_sensing::OccupancyBitmap::empty()
+    }
+}
+
+/// The light, from the unit's light sensor (thermostat/light.rs); null before
+/// its first reading, or where its scale is not known.
+pub struct Light {
+    pub dataver: Dataver,
+    pub nest: Arc<Nest>,
+}
+
+impl illuminance_measurement::ClusterHandler for Light {
+    const CLUSTER: Cluster<'static> = illuminance_measurement::FULL_CLUSTER.with_attrs(with!(required));
+
+    dataver!();
+
+    fn measured_value(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
+        let reading = self.nest.bridge.occupancy.seen().light;
+        let lux = reading.and_then(|r| crate::thermostat::light::lux(&self.nest.view().dev, r));
+        Ok(Nullable::new(lux.map(crate::thermostat::occupancy::measured_illuminance)))
+    }
+
+    fn min_measured_value(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
+        Ok(Nullable::new(Some(1)))
+    }
+
+    fn max_measured_value(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
+        Ok(Nullable::new(Some(0xFFFE)))
     }
 }
 
@@ -1935,6 +2043,32 @@ mod tests {
             Nullable::none()
         );
         assert_eq!(Battery { dataver: Dataver::new(0), nest: unit }.bat_voltage(ctx(3)).unwrap(), Nullable::none());
+    }
+
+    #[test]
+    fn the_front_sensors_read_as_occupancy_and_light_sensors() {
+        use illuminance_measurement::ClusterHandler as _;
+        use occupancy_sensing::ClusterHandler as _;
+        let unit = nest(fields! {"backplate_mono_version" => "2.3.52"}, fields! {});
+        let motion = Motion { dataver: Dataver::new(0), nest: unit.clone() };
+        let approach = Approach { dataver: Dataver::new(0), nest: unit.clone() };
+        let light = Light { dataver: Dataver::new(0), nest: unit.clone() };
+        let empty = occupancy_sensing::OccupancyBitmap::empty();
+        assert_eq!(motion.occupancy(ctx(MOTION_SENSOR)).unwrap(), empty);
+        assert_eq!(approach.occupancy(ctx(APPROACH_SENSOR)).unwrap(), empty);
+        assert_eq!(light.measured_value(ctx(LIGHT_SENSOR)).unwrap(), Nullable::none());
+        assert_eq!(
+            motion.occupancy_sensor_type_bitmap(ctx(MOTION_SENSOR)).unwrap(),
+            occupancy_sensing::OccupancySensorTypeBitmap::PIR
+        );
+
+        let now = chrono::Utc::now().timestamp();
+        unit.bridge.occupancy.detected(now);
+        unit.bridge.occupancy.sensed(Some(now), Some(1000));
+        let occupied = occupancy_sensing::OccupancyBitmap::OCCUPIED;
+        assert_eq!(motion.occupancy(ctx(MOTION_SENSOR)).unwrap(), occupied);
+        assert_eq!(approach.occupancy(ctx(APPROACH_SENSOR)).unwrap(), occupied);
+        assert_eq!(light.measured_value(ctx(LIGHT_SENSOR)).unwrap(), Nullable::some(20001));
     }
 
     #[test]

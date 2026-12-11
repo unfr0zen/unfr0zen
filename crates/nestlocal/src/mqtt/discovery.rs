@@ -153,6 +153,9 @@ impl Bridge {
         let diag = || fields! {"entity_category" => "diagnostic"};
         sensor(&mut add, "current_temperature", "Temperature", "°C", "temperature", Fields::new());
         sensor(&mut add, "current_humidity", "Humidity", "%", "humidity", Fields::new());
+        if crate::device::current().light {
+            sensor(&mut add, "illuminance", "Illuminance", "lx", "illuminance", Fields::new());
+        }
         sensor(&mut add, "backplate_temperature", "Backplate temperature", "°C", "temperature", diag());
         if self.sensor.get().is_some() {
             sensor(&mut add, "external_temperature", "External temperature", "°C", "temperature", diag());
@@ -181,6 +184,14 @@ impl Bridge {
             "Time to temperature",
             fields! {"value_template" => tmpl("time_to_target"), "device_class" => "timestamp"},
         );
+        let proximity = crate::device::current().proximity;
+        let mut times = vec![("last_motion", "Last motion")];
+        if proximity {
+            times.push(("last_approach", "Last approach"));
+        }
+        for (key, name) in times {
+            add("sensor", key, name, fields! {"value_template" => tmpl(key), "device_class" => "timestamp"});
+        }
         add("sensor", "hvac_action", "HVAC action", fields! {"value_template" => tmpl("action"), "icon" => "mdi:hvac"});
         add(
             "sensor",
@@ -243,6 +254,9 @@ impl Bridge {
         }
         binary("leaf", "Leaf", "", fields! {"icon" => "mdi:leaf"});
         binary("occupancy", "Occupancy", "occupancy", Fields::new());
+        if proximity {
+            binary("approach", "Approach", "occupancy", Fields::new());
+        }
         binary("external_power", "External power", "plug", fields! {"entity_category" => "diagnostic"});
         binary("preconditioning_active", "Early-On active", "", fields! {"icon" => "mdi:clock-fast"});
         binary("sunlight_correction_active", "Sunblock active", "", fields! {"icon" => "mdi:weather-sunny"});

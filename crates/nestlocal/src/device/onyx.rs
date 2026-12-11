@@ -75,6 +75,8 @@ pub static DEVICE: Device = Device {
         usb: "/sys/class/power_supply/imx_usb_charger/online",
     },
     backplate_uart: Some("/dev/ttymxc2"),
+    light: true,
+    proximity: false,
 };
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ pub(crate) mod bridge;
 pub(crate) mod commands;
 pub(crate) mod heatlink;
 pub(crate) mod hotwater;
+pub(crate) mod light;
 pub(crate) mod motion;
 pub(crate) mod naming;
 pub(crate) mod occupancy;

@@ -103,6 +103,13 @@ pub struct Device {
     /// The UART nlclient reads the backplate's reports from, where nestlocal
     /// hands it motion seen elsewhere (thermostat/motion.rs).
     pub backplate_uart: Option<&'static str>,
+    /// Whether nestlocal reports its light: the gen 3's and Thermostat E's
+    /// TI OPT3001 (thermostat/light.rs). The gen 1's and gen 2's backplate
+    /// TSL2571 sees too little of the room through the lens to report.
+    pub light: bool,
+    /// Whether it has a proximity sensor, as its product.config's
+    /// hasproximitysensor says: the gen 1 alone.
+    pub proximity: bool,
 }
 
 impl Device {
