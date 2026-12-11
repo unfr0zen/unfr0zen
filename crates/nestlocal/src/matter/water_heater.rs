@@ -192,7 +192,7 @@ impl<'a> HotWater<'a> {
         // MQTT and Zigbee read and replace this same bucket under the command lock.
         let _applying = self.nest.bridge.applying.lock().unwrap();
         let original = self.nest.bridge.hot_water_schedule().ok_or(ErrorCode::InvalidInState)?;
-        if Self::from_bucket(&original.value) != initial {
+        if Self::from_bucket(original.shown()) != initial {
             return Err(ErrorCode::InvalidInState);
         }
         let fields = hotwater::write(&original.value, &hotwater::command(&named), chrono::Utc::now().timestamp())

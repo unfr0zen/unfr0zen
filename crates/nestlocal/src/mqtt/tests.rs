@@ -152,6 +152,31 @@ fn the_hot_water_schedule_shows_only_on_a_unit_with_hot_water() {
 }
 
 #[test]
+fn the_schedule_topics_show_the_week_the_unit_has() {
+    let b = test_bridge();
+    let (client, mut connection) = client::Client::connected_for_tests();
+    let _ = b.mqtt.client.set(client);
+    let day = |temp: f64| json!({"0": {"0": {"entry_type": "setpoint", "time": 23400, "temp": temp, "type": "HEAT"}}});
+    let published = |b: &Bridge, c: &mut client::Connection| {
+        b.publish_raw(&b.store.get("schedule.S").unwrap());
+        client::Client::queued_publishes(c)
+            .into_iter()
+            .filter(|(t, _)| t == "nestlocal/S/schedule" || t == "nestlocal/S/heating_times")
+            .collect::<Vec<_>>()
+    };
+    b.store.merge("schedule.S", &fields! {"schedule_mode" => "HEAT", "days" => day(20.0), "ver" => 2}, 0, 0, true);
+    b.store.confirm("schedule.S", b.store.get("schedule.S").unwrap().revision);
+    let unit = published(&b, &mut connection);
+    assert_eq!(unit.len(), 2);
+    b.store.merge("schedule.S", &fields! {"days" => day(22.0)}, 0, 0, false);
+    assert_eq!(published(&b, &mut connection), unit, "a week the unit has yet to receive");
+    b.store.confirm("schedule.S", b.store.get("schedule.S").unwrap().revision);
+    let received = published(&b, &mut connection);
+    assert_eq!(received.len(), 2, "not sent once the unit has it");
+    assert_ne!(received, unit);
+}
+
+#[test]
 fn the_same_state_is_not_sent_again() {
     let b = test_bridge();
     let (dev, sh) = everything();

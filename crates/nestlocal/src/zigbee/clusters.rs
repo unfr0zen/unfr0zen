@@ -582,7 +582,7 @@ impl Nest {
     /// range schedule's are both, its low the heating setpoint and its high
     /// the cooling one.
     fn schedule(&self) -> (Option<Fields>, Option<u8>) {
-        let bucket = self.bridge.configured_schedule().map(|o| o.value);
+        let bucket = self.bridge.configured_schedule().map(|o| o.shown().clone());
         let mode = schedule::kind(bucket.as_ref().unwrap_or(&Fields::new())).map(|k| match k {
             Kind::Heat => HEAT_SETPOINTS,
             Kind::Cool => COOL_SETPOINTS,
@@ -1346,7 +1346,7 @@ impl Clusters for Nest {
             }
             (WEATHER, a) => self.weather(a),
             (HOT_WATER, day @ 0x0000..=0x0006) => {
-                let hw = self.bridge.hot_water_schedule().map(|o| o.value).unwrap_or_default();
+                let hw = self.bridge.hot_water_schedule().map(|o| o.shown().clone()).unwrap_or_default();
                 Some(Value::Str(hotwater::text(&hotwater::day(&hw, usize::from(day)))))
             }
             _ => None,
@@ -2099,6 +2099,25 @@ mod tests {
             n.command(1, THERMOSTAT, 0x01, &[1, 0x06, 0x01, 0x3C, 0x00, 0x58, 0x02]),
             status::INVALID_VALUE.into()
         );
+    }
+
+    #[test]
+    fn the_weekly_schedule_reads_as_the_unit_has_it() {
+        let n = nest(fields! {}, fields! {"can_heat" => true});
+        let key = format!("schedule.{}", n.bridge.serial);
+        let days =
+            serde_json::json!({"0": {"1": {"entry_type": "setpoint", "time": 23400, "temp": 20.5, "type": "HEAT"}}});
+        n.bridge.store.merge(&key, &fields! {"schedule_mode" => "HEAT", "days" => days, "ver" => 2}, 0, 0, true);
+        let confirm = || n.bridge.store.confirm(&key, n.bridge.store.get(&key).unwrap().revision);
+        confirm();
+        let get = [0x01, 3, 0x02, 0x7F, 0x01];
+        let unit = serve_all(&n, 1, THERMOSTAT, &get);
+        let set =
+            [0x01, 2, 0x01, 2, 0x42, 0x03, 0x86, 0x01, 0x02, 0x08, 0x60, 0x09, 0x28, 0x05, 0xA4, 0x06, 0x60, 0x09];
+        assert!(serve(&n, 1, THERMOSTAT, &set).is_some_and(|out| out == [0x18, 2, 0x0B, 0x01, 0x00]));
+        assert_eq!(serve_all(&n, 1, THERMOSTAT, &get), unit, "a week the unit has yet to receive");
+        confirm();
+        assert_ne!(serve_all(&n, 1, THERMOSTAT, &get), unit);
     }
 
     #[test]

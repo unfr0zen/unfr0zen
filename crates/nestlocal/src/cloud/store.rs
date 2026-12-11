@@ -37,6 +37,28 @@ pub struct Object {
     /// Learning restored after suspension, protected until the device reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_learning: Option<RestoredLearning>,
+    /// The device syncs this bucket: it reports which revision it holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synced: bool,
+    /// A server-side change the device has yet to report holding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed: Option<Unconfirmed>,
+}
+
+/// The bucket as the device holds it, while it lacks the server's changes
+/// up to `revision`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Unconfirmed {
+    pub revision: i64,
+    pub shown: Fields,
+}
+
+impl Object {
+    /// The bucket as the device holds it: without server changes it has yet
+    /// to report holding.
+    pub fn shown(&self) -> &Fields {
+        self.unconfirmed.as_ref().map_or(&self.value, |u| &u.shown)
+    }
 }
 
 /// Until `until` (Unix seconds), a device report of another learning value is
@@ -88,6 +110,25 @@ pub struct Subscription {
 impl Drop for Subscription {
     fn drop(&mut self) {
         self.store.inner.lock().unwrap().subs.remove(&self.id);
+    }
+}
+
+/// Keeps what the device holds of a bucket it syncs while a server change
+/// reaches it: the device's own changes apply to both.
+fn track_unconfirmed(old: Option<&Object>, o: &mut Object, from_device: bool) {
+    if from_device {
+        if let (Some(u), Some(old)) = (&mut o.unconfirmed, old) {
+            for (k, v) in &o.value {
+                if old.value.get(k) != Some(v) {
+                    u.shown.insert(k.clone(), v.clone());
+                }
+            }
+            u.shown.retain(|k, _| o.value.contains_key(k) || !old.value.contains_key(k));
+        }
+    } else if o.synced {
+        let shown =
+            o.unconfirmed.take().map_or_else(|| old.map(|old| old.value.clone()).unwrap_or_default(), |u| u.shown);
+        o.unconfirmed = Some(Unconfirmed { revision: o.revision, shown });
     }
 }
 
@@ -253,6 +294,7 @@ impl Store {
                 } else {
                     now_ms()
                 };
+                track_unconfirmed(old, &mut o, from_device && !corrected);
             }
             if catalog {
                 // The active handle and the days it selects must survive a restart together.
@@ -304,6 +346,7 @@ impl Store {
                     if value_changed {
                         o.revision += 1;
                         o.timestamp = now_ms();
+                        track_unconfirmed(old, o, false);
                     }
                     local |= local_changed;
                     changed.push((o.clone(), value_changed));
@@ -353,6 +396,9 @@ impl Store {
             let o = inner.objects.get_mut(key)?;
             o.revision = o.revision.max(revision).saturating_add(1);
             o.timestamp = now_ms().max(o.timestamp.max(timestamp).saturating_add(1));
+            if let Some(u) = &mut o.unconfirmed {
+                u.revision = o.revision;
+            }
             let object = o.clone();
             (object, inner.subs.values().cloned().collect::<Vec<_>>())
         };
@@ -361,6 +407,29 @@ impl Store {
             let _ = sub.try_send(vec![object.clone()]);
         }
         Some(object)
+    }
+
+    /// The device reports holding `key` at `revision`. True when the bucket
+    /// has server changes it still lacks.
+    pub fn confirm(&self, key: &str, revision: i64) -> bool {
+        let (object, watch) = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(o) = inner.objects.get_mut(key) else {
+                return false;
+            };
+            o.synced = true;
+            match &o.unconfirmed {
+                Some(u) if u.revision > revision => return true,
+                Some(_) => o.unconfirmed = None,
+                None => return false,
+            }
+            (o.clone(), inner.watch.clone())
+        };
+        self.dirty.notify_one();
+        for w in watch {
+            w(&object);
+        }
+        false
     }
 
     /// Server-side changes, for a held subscribe, until the subscription is

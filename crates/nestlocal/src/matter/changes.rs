@@ -101,7 +101,7 @@ pub struct Seen {
 impl Seen {
     pub fn of(nest: &Nest) -> Self {
         Seen {
-            objects: nest.bridge.store.all().into_iter().map(|o| (o.key, o.value)).collect(),
+            objects: nest.bridge.store.all().into_iter().map(|o| (o.key.clone(), o.shown().clone())).collect(),
             state: nest.view().state,
             external: nest.external_reading(),
             source: nest.temperature_source(),
