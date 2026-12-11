@@ -189,7 +189,7 @@ Common options:
   --mqtt <URL>          Relay to this MQTT broker
   --matter              Serve the unit over Matter (default code 0347-100-5534)
   --matter-thread       Serve Matter over Thread too (replaces the wireless Heat Link; excludes --zigbee)
-  --zigbee              Join a Zigbee network as a router (replaces the wireless Heat Link)
+  --zigbee              Join a Zigbee network as a router, or an end device without a C wire (replaces the wireless Heat Link)
   --external-temperature  Regulate from temperatures sent to it (turns off the 3rd generation's Bluetooth)
   --doom                Install Doom, launched from Settings → Doom
   --ssh                 Run an SSH server on the unit

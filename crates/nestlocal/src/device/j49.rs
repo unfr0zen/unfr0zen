@@ -1,6 +1,6 @@
 //! The gen2 (j49, TI AM3703).
 
-use super::{ChipSelect, Device, Radio, OMAP_POWER};
+use super::{ChipSelect, Device, NcpWake, Radio, OMAP_POWER};
 
 pub static DEVICE: Device = Device {
     name: "j49",
@@ -23,6 +23,7 @@ pub static DEVICE: Device = Device {
         version_at: 0x58,
         selects_zigbee: false,
         tx_power_mode: 0x0001,
+        ncp_wake: Some(NcpWake::ChipSelect),
     }),
     // No BLE.
     ble: None,

@@ -11,6 +11,9 @@ pub(super) static EM357: Radio = Radio {
     version_at: 0x58,
     selects_zigbee: false,
     tx_power_mode: 0,
+    // The EM357 image takes no nWAKE interrupt (its board ties nWAKE to chip
+    // select), so it cannot answer this board's wake handshake.
+    ncp_wake: None,
     ..diamond3::RADIO
 };
 pub(super) static EM3581: Radio = Radio { tx_power_mode: 0, ..diamond3::RADIO };

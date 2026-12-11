@@ -1,6 +1,6 @@
 //! The gen3 (diamond3, i.MX6SoloX).
 
-use super::{Ble, Da14580, Device, Power, Radio};
+use super::{Ble, Da14580, Device, NcpWake, Power, Radio};
 
 pub static DEVICE: Device = Device {
     name: "diamond3",
@@ -39,4 +39,5 @@ pub const RADIO: Radio = Radio {
     version_at: 0x2058,
     selects_zigbee: true,
     tx_power_mode: 0x0002,
+    ncp_wake: Some(NcpWake::Handshake),
 };
