@@ -117,6 +117,8 @@ impl Bridge {
             mode(&object.value).and_then(|name| object.local_schedules.as_ref()?.control.get(name)?.saved.as_ref())
         {
             object.value = saved.clone();
+            // The week a hold suspended is the one reported.
+            object.unconfirmed = None;
         }
         Some(object)
     }

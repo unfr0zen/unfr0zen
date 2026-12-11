@@ -157,12 +157,12 @@ impl Nest {
 
     /// The unit's hot water schedule bucket, once nlclient has synced it.
     pub fn hot_water(&self) -> Option<Fields> {
-        self.bridge.hot_water_schedule().map(|o| o.value)
+        self.bridge.hot_water_schedule().map(|o| o.shown().clone())
     }
 
     /// The unit's schedule bucket, once nlclient has synced it.
     pub fn schedule(&self) -> Option<Fields> {
-        self.bridge.configured_schedule().map(|o| o.value)
+        self.bridge.configured_schedule().map(|o| o.shown().clone())
     }
 
     pub fn outdoor_temperature(&self) -> Option<f64> {

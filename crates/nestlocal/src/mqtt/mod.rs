@@ -496,25 +496,25 @@ impl Bridge {
         let mut value = o.value.clone();
         value.remove(LOCK_PIN_HASH);
         let mut published = self.mqtt.raw_published.lock().unwrap();
-        if published.get(&o.key).is_some_and(|last| !raw_differs(typ, last, &value)) {
-            return;
-        }
-        if self.publish(
-            &format!("{}/raw/{typ}", self.mqtt.base),
-            true,
-            Value::Object(value.clone()).to_string().as_bytes(),
-        ) {
+        if published.get(&o.key).is_none_or(|last| raw_differs(typ, last, &value))
+            && self.publish(
+                &format!("{}/raw/{typ}", self.mqtt.base),
+                true,
+                Value::Object(value.clone()).to_string().as_bytes(),
+            )
+        {
             published.insert(o.key.clone(), value);
         }
         drop(published);
+        // Also when only the unit's copy changed: the week it has.
         if o.key == format!("schedule.{}", self.serial) {
             let configured = self.configured_schedule();
             let o = configured.as_ref().unwrap_or(o);
-            let times = crate::thermostat::schedule::shown(&o.value);
+            let times = crate::thermostat::schedule::shown(o.shown());
             self.publish(
                 &format!("{}/schedule", self.mqtt.base),
                 true,
-                crate::thermostat::schedule::schedule_json(&o.value, &times).to_string().as_bytes(),
+                crate::thermostat::schedule::schedule_json(o.shown(), &times).to_string().as_bytes(),
             );
             self.publish(&format!("{}/heating_times", self.mqtt.base), true, times.to_string().as_bytes());
         }
@@ -565,7 +565,7 @@ impl Bridge {
     fn publish_hot_water_times(&self, dev: &Fields) {
         let times = match self.hot_water_schedule() {
             Some(hw) if truthy(dev.get("has_hot_water_control")) => {
-                crate::thermostat::hotwater::shown(&hw.value).to_string()
+                crate::thermostat::hotwater::shown(hw.shown()).to_string()
             }
             _ => String::new(),
         };

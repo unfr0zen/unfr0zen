@@ -120,7 +120,7 @@ impl Bridge {
     fn regulating(&self) -> Option<(&'static str, Option<f64>)> {
         let external = self.sensor.get();
         let settings = self.store.get(&format!("rcs_settings.{}", self.serial));
-        let field = |name| settings.as_ref()?.value.get(name)?.as_array();
+        let field = |name| settings.as_ref()?.shown().get(name)?.as_array();
         let associated = field("associated_rcs_sensors");
         if external.is_none() && associated.is_none_or(Vec::is_empty) {
             return None;
@@ -284,7 +284,8 @@ impl Bridge {
             .find(|o| o.key.starts_with("custom_schedule.") && crate::thermostat::hotwater::is_hot_water(&o.value))
     }
 
-    /// Buckets of this unit, by type: device, shared, ... With
+    /// Buckets of this unit, by type: device, shared, ..., as the unit holds
+    /// them (a change it has yet to receive is left out). With
     /// using_wwn_boiler, shared has can_heat true, as the unit heats.
     pub fn buckets(&self) -> BTreeMap<String, Fields> {
         self.store
@@ -293,7 +294,7 @@ impl Bridge {
             .filter_map(|o| {
                 let (typ, id) = o.key.split_once('.').unwrap_or((o.key.as_str(), ""));
                 (id == self.serial).then(|| {
-                    let mut value = o.value.clone();
+                    let mut value = o.shown().clone();
                     if self.wwn_boiler && typ == "shared" {
                         value.insert("can_heat".into(), true.into());
                     }
@@ -681,6 +682,21 @@ pub mod tests {
         bridge.readings.tick(now.timestamp() + 693);
         assert_eq!(bridge.temperature_source(), Some("backplate"));
         assert_eq!(current(), json!(18));
+    }
+
+    #[test]
+    fn a_sensor_selection_the_unit_lacks_leaves_the_source_as_it_was() {
+        use crate::nlclient::eventlog::Reader;
+        let bridge = test_bridge();
+        let sensor = "kryptonite.18B4300000000001";
+        bridge.store.merge("rcs_settings.S", &fields! {"associated_rcs_sensors"=>vec![sensor]}, 0, 0, true);
+        let now = chrono::Utc::now();
+        bridge.readings.line(&format!("{} KR1Data \"{}\" 21.5", now.format("%Y-%m-%dT%H:%M:%S"), sensor));
+        bridge.store.confirm("rcs_settings.S", bridge.store.get("rcs_settings.S").unwrap().revision);
+        crate::sensor::select(&bridge.store, "S", sensor);
+        assert_eq!(bridge.temperature_source(), Some("backplate"));
+        bridge.store.confirm("rcs_settings.S", bridge.store.get("rcs_settings.S").unwrap().revision);
+        assert_eq!(bridge.temperature_source(), Some("sensor"));
     }
 
     #[test]

@@ -301,8 +301,8 @@ impl<'a> Thermostat<'a> {
 
     fn current(&self) -> Vec<Pending> {
         let Ok(o) = self.snapshot() else { return vec![] };
-        let Some((mode, _)) = Self::bucket_schedule(&o.value) else { return vec![] };
-        self.list(&o.local_schedules.unwrap_or_default(), &o.value, mode)
+        let Some((mode, _)) = Self::bucket_schedule(o.shown()) else { return vec![] };
+        self.list(&o.local_schedules.clone().unwrap_or_default(), o.shown(), mode)
     }
 
     fn list(&self, catalog: &Catalog, bucket: &Fields, mode: SystemModeEnum) -> Vec<Pending> {
@@ -347,7 +347,9 @@ impl<'a> Thermostat<'a> {
         let live = &original.value;
         let (mode, _) = Self::bucket_schedule(live).ok_or(ErrorCode::ConstraintError)?;
         let catalog = original.local_schedules.clone().unwrap_or_default();
-        if self.list(&catalog, live, mode) != initial {
+        // The writer saw the schedule as the unit has it.
+        let shown = Self::bucket_schedule(original.shown()).map(|(m, _)| self.list(&catalog, original.shown(), m));
+        if shown.as_deref() != Some(initial) {
             return Err(ErrorCode::InvalidInState);
         }
         let active = catalog.handle(mode).to_owned();
@@ -1093,7 +1095,7 @@ impl ClusterHandler for Thermostat<'_> {
             return Ok(builder.null()?);
         }
         if let Ok(o) = self.snapshot() {
-            if let Some((mode, points)) = Self::bucket_schedule(&o.value) {
+            if let Some((mode, points)) = Self::bucket_schedule(o.shown()) {
                 let catalog = o.local_schedules.unwrap_or_default();
                 let handle = catalog.handle(mode).as_bytes();
                 if !catalog.named.is_empty() || !points.is_empty() {
@@ -2105,6 +2107,35 @@ mod tests {
         assert_eq!(schedule_types(&t), [(SystemModeEnum::Auto, 0)], "range on heating-only wiring");
         bridge.store.merge(&key, &fields! {"schedule_mode" => "OTHER"}, 0, 0, true);
         assert_eq!(schedule_types(&t), [(SystemModeEnum::Auto, 0)], "never an empty list");
+    }
+
+    #[test]
+    fn schedules_read_as_the_unit_has_them() {
+        let t = thermostat(fields! {}, fields! {"can_heat" => true});
+        heating(&t);
+        let bridge = &t.nest.bridge;
+        let key = format!("schedule.{}", bridge.serial);
+        let confirm = || bridge.store.confirm(&key, bridge.store.get(&key).unwrap().revision);
+        confirm();
+        let unit = schedules(&t);
+        atomic(&t, 1, BEGIN, &[]).unwrap();
+        write_schedules(&t, 1, &[(Some(SCHEDULE), SystemModeEnum::Heat, &[(MONDAY, 420, Some(1900), None)])]).unwrap();
+        assert_eq!(atomic(&t, 1, COMMIT, &[]), Ok((0, vec![(SCHEDULES, 0)], None)));
+        assert_eq!(schedules(&t), unit, "a week the unit has yet to receive");
+        // A write made against the week as read is taken meanwhile.
+        atomic(&t, 1, BEGIN, &[]).unwrap();
+        write_schedules(&t, 1, &[(Some(SCHEDULE), SystemModeEnum::Heat, &[(MONDAY, 450, Some(2000), None)])]).unwrap();
+        assert_eq!(atomic(&t, 1, COMMIT, &[]), Ok((0, vec![(SCHEDULES, 0)], None)));
+        confirm();
+        assert_eq!(
+            schedules(&t),
+            [(
+                Some(SCHEDULE.to_vec()),
+                SystemModeEnum::Heat,
+                Some(true),
+                vec![(MONDAY, 450, Some(2000), None), (0x7F & !MONDAY, 0, Some(2000), None)]
+            )]
+        );
     }
 
     /// The unit's range schedule: Monday 03:00, 18-25 °C.
