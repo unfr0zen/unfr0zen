@@ -434,14 +434,20 @@ async fn run(config: flags::Config) {
     }
 
     let tls = server_tls(&config.cert, &config.key).unwrap_or_else(|e| fatal!("{e}"));
+    let paired_replay = paired_keys
+        .as_ref()
+        .filter(|keys| !keys.read().unwrap().is_empty())
+        .map(|_| format!("rcs_settings.{}", config.serial));
     let cloud = Arc::new(cloud::Cloud {
         store,
         outdoor,
         live: Some(live),
+        tier: cloud::tier::read(&config.settings),
         origin: config.origin,
         verbose: config.verbose,
         hold: config.hold,
         paired_keys,
+        paired_replay: std::sync::Mutex::new(paired_replay),
         display_replay: std::sync::Mutex::new(Some(format!("device.{}", config.serial))),
     });
     let stopped = cloud.serve(&config.listen, tls).await;
