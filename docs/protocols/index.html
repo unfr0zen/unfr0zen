@@ -350,14 +350,14 @@ mosquitto_pub -h broker.lan -t 'nestlocal/&lt;serial&gt;/set/target' -m 21.5</co
 done</code></pre>
 
             <h2 id="zigbee"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></svg>Zigbee</h2>
-            <p>The thermostat is a Zigbee 3.0 router on the Home Automation profile (<code>0x0104</code>), in standard ZCL clusters, plus one manufacturer-specific cluster, <a href="#zigbee-weather">Weather</a>, for what Zigbee has no standard for. Zigbee2MQTT has a <a href="https://github.com/unfr0zen/unfr0zen/blob/main/integrations/zigbee2mqtt/nest-learning-thermostat.mjs" target="_blank" rel="noopener">ready-made converter</a>, which is also a working reference for a converter or quirk elsewhere.</p>
+            <p>The thermostat is a Zigbee 3.0 router, or a sleepy end device without a C wire, on the Home Automation profile (<code>0x0104</code>), in standard ZCL clusters, plus one manufacturer-specific cluster, <a href="#zigbee-weather">Weather</a>, for what Zigbee has no standard for. Zigbee2MQTT has a <a href="https://github.com/unfr0zen/unfr0zen/blob/main/integrations/zigbee2mqtt/nest-learning-thermostat.mjs" target="_blank" rel="noopener">ready-made converter</a>, which is also a working reference for a converter or quirk elsewhere.</p>
             <div class="table-scroll">
                 <table>
                     <thead><tr><th>Network</th><th>Value</th></tr></thead>
                     <tbody>
-                        <tr><td data-label="Network">Joining</td><td data-label="Value">Active scan of channels 11–26; joins, as a router, the network permitting joins with the best link quality (Zigbee PRO stack profile only).</td></tr>
+                        <tr><td data-label="Network">Joining</td><td data-label="Value">Active scan of channels 11–26; joins the network permitting joins with the best link quality (Zigbee PRO stack profile only): as a router, or as a sleepy end device when the backplate has R and no C wire. An end device polls its parent every 5 s; every 1 s only while a message it sent awaits its acknowledgement, and for 2 s after a message arrives.</td></tr>
                         <tr><td data-label="Network">Security</td><td data-label="Value">Zigbee 3.0; coordinators that predate Zigbee 3.0 are supported.</td></tr>
-                        <tr><td data-label="Network">Rejoin</td><td data-label="Value">The network is kept on the unit and in the radio: restarts don't need pairing again.</td></tr>
+                        <tr><td data-label="Network">Rejoin</td><td data-label="Value">The network is kept on the unit and in the radio: restarts don't need pairing again. An end device whose parent stops answering rejoins the network by itself.</td></tr>
                         <tr><td data-label="Network">Manufacturer code</td><td data-label="Value"><code>0x10D6</code> (Nest Labs): the ZDO node descriptor's, and the code in the Weather cluster's frames</td></tr>
                         <tr><td data-label="Network">Basic: ManufacturerName</td><td data-label="Value"><code>Google Nest</code></td></tr>
                         <tr><td data-label="Network">Basic: ModelIdentifier</td><td data-label="Value">2nd generation: <code>Nest Learning Thermostat (gen2)</code>; 3rd generation: <code>Nest Learning Thermostat</code></td></tr>

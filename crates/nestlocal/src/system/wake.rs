@@ -549,7 +549,8 @@ struct SleepClient {
     /// Matter needs both wake filters and a closed commissioning window.
     matter: bool,
     ready: Arc<AtomicBool>,
-    /// Zigbee is on: the unit stays awake while the radio has something to say.
+    /// Zigbee is on: the unit stays awake while the radio has something to
+    /// say, and while a sleepy end device polls fast for an answer due.
     zigbee: bool,
     /// The WiFi interface.
     iface: String,
@@ -564,7 +565,8 @@ impl SleepClient {
     async fn request_sleep(&self) -> (String, bool) {
         if sleep_blocked(self.matter, self.ready.load(Ordering::SeqCst), crate::matter::sleep_blocked())
             || holding()
-            || (self.zigbee && (crate::zigbee::wakeup::pending() || crate::zigbee::updating()))
+            || (self.zigbee
+                && (crate::zigbee::wakeup::pending() || crate::zigbee::updating() || crate::zigbee::polling_fast()))
             || crate::system::thread_sleep::blocked()
         {
             return (ENTITY_PATH.into(), false);

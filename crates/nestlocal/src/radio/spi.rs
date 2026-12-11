@@ -30,6 +30,19 @@ pub const MAX_FRAME: usize = 133;
 /// How long the radio may take to answer, and to come out of reset.
 const ANSWER: Duration = Duration::from_millis(300);
 const STARTUP: Duration = Duration::from_millis(7500);
+/// How long the wake handshake may take: the SDK's Linux host allows this.
+const WAKE_HANDSHAKE: Duration = Duration::from_millis(300);
+/// How long chip select is held to wake an NCP whose nWAKE follows it: past
+/// its wake from deep sleep and its stack's power-up, when it checks the
+/// line and, finding it held, stays awake.
+const WAKE_HOLD: Duration = Duration::from_millis(20);
+/// The SPI protocol's report of a transaction cut short.
+const ABORTED: u8 = 0x02;
+/// How many chip select wakes are tried. One can find the NCP awake but
+/// asked to sleep (a poll of its own woke it): it then stays awake only for
+/// the pulse, sleeps again, and the alive check after is lost; the next
+/// pulse finds it asleep and keeps it awake.
+const WAKE_TRIES: u32 = 3;
 
 #[repr(C)]
 #[derive(Default)]
@@ -251,6 +264,43 @@ impl Spi {
         }
     }
 
+    /// Wakes an NCP that may be in deep sleep, so the next transaction
+    /// reaches it; it stays awake until a command asks it to sleep again.
+    pub fn wake(&mut self, how: crate::device::NcpWake) -> Result<(), String> {
+        match how {
+            crate::device::NcpWake::Handshake => {
+                let wake = self.wake.as_mut().ok_or("no nWAKE line to wake the radio with")?;
+                wake.write_all(b"0").map_err(io("nWAKE"))?;
+                let woke = self.wait_host_int(WAKE_HANDSHAKE);
+                let released = self.wake.as_mut().map_or(Ok(()), |wake| wake.write_all(b"1").map_err(io("nWAKE")));
+                released?;
+                if !woke {
+                    return Err("the radio did not answer the wake handshake".into());
+                }
+                // The NCP releases nHOST_INT once it sees nWAKE released.
+                sleep(Duration::from_millis(1));
+                Ok(())
+            }
+            crate::device::NcpWake::ChipSelect => {
+                if self.chip_select.is_none() {
+                    return Err("no chip select line to wake the radio with".into());
+                }
+                let mut tries = 1;
+                loop {
+                    self.select(true)?;
+                    sleep(WAKE_HOLD);
+                    self.select(false)?;
+                    sleep(Duration::from_millis(1));
+                    match self.transaction(&[ALIVE]) {
+                        Ok(answer) => return woken(&answer),
+                        Err(_) if tries < WAKE_TRIES => tries += 1,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+    }
+
     /// One EZSP frame out, its answer back.
     pub fn ezsp(&mut self, frame: &[u8]) -> Result<Vec<u8>, String> {
         if frame.len() > MAX_FRAME {
@@ -355,9 +405,50 @@ impl Spi {
     }
 }
 
+/// The answer to the alive check after a chip select wake: the report of the
+/// empty transaction the wake made, or alive where the NCP saw none.
+fn woken(answer: &[u8]) -> Result<(), String> {
+    match answer {
+        [ALIVE_OK] | [ABORTED, _] => Ok(()),
+        [0x00, cause] => Err(format!("the radio reset (cause {cause:#04x})")),
+        other => Err(format!("the radio did not wake: {other:02x?}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chip_select_wake_takes_the_aborted_report_or_alive() {
+        assert_eq!(woken(&[ABORTED, 0x00]), Ok(()));
+        assert_eq!(woken(&[ALIVE_OK]), Ok(()));
+        assert!(woken(&[0x00, 0x09]).unwrap_err().contains("reset"));
+        assert!(woken(&[0x03, 0x00]).is_err());
+        assert!(woken(&[]).is_err());
+    }
+
+    #[test]
+    fn a_chip_select_wake_needs_chip_select_as_a_gpio() {
+        let path = std::env::temp_dir().join(format!("nestlocal-spi-wake-{}", std::process::id()));
+        std::fs::write(&path, "1\n").unwrap();
+        let mut spi = fake(&path);
+        assert!(spi.wake(crate::device::NcpWake::ChipSelect).unwrap_err().contains("chip select"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn the_wake_handshake_waits_for_nhost_int_and_releases_nwake() {
+        let path = std::env::temp_dir().join(format!("nestlocal-spi-handshake-{}", std::process::id()));
+        std::fs::write(&path, "1\n").unwrap();
+        let mut spi = fake(&path);
+        // nWAKE and nHOST_INT are one file here: nWAKE low reads as the
+        // NCP's answer.
+        assert_eq!(spi.wake(crate::device::NcpWake::Handshake), Ok(()));
+        spi.wake = None;
+        assert!(spi.wake(crate::device::NcpWake::Handshake).unwrap_err().contains("nWAKE"));
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn each_ioctl_encodes_the_size_of_what_it_passes() {

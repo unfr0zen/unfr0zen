@@ -300,7 +300,7 @@
   "setup.next_mount": "Put it back on its base",
   "setup.next_mount_about": "Unplug it and push it back on. It starts as usual, on your schedule.",
   "setup.next_zigbee": "Let it join Zigbee",
-  "setup.next_zigbee_about": "Permit joining in Zigbee2MQTT or ZHA; the thermostat joins as a thermostat and router.",
+  "setup.next_zigbee_about": "Permit joining in Zigbee2MQTT or ZHA; the thermostat joins as a thermostat: a router, or a sleepy end device when it has no C wire.",
   "setup.none": "None",
   "setup.off": "Off",
   "setup.on": "On",

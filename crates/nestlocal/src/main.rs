@@ -421,7 +421,7 @@ async fn run(config: flags::Config) {
         }
     }
     if let (true, Some(bridge)) = (config.zigbee, &bridge) {
-        zigbee::start(bridge.clone(), config.zigbee_store.clone().into());
+        zigbee::start(bridge.clone(), config.zigbee_store.clone().into(), config.settings.clone().into());
     }
     if let (true, Some(bridge)) = (config.matter, bridge) {
         let settings = matter::Settings {

@@ -1,8 +1,10 @@
 //! Zigbee (-zigbee): the thermostat on a Zigbee network (Zigbee2MQTT's, or
-//! any Zigbee 3.0 coordinator's) as a router, through the unit's own
-//! 802.15.4 radio, an EM3581 running EmberZNet's network coprocessor
-//! firmware (platform/common/radio/ in the repository) in place of Nest's:
-//! nestlocal carries it, installs it as needed, and keeps wpantund away.
+//! any Zigbee 3.0 coordinator's), through the unit's own 802.15.4 radio, an
+//! EM3581 running EmberZNet's network coprocessor firmware
+//! (platform/common/radio/ in the repository) in place of Nest's: nestlocal
+//! carries it, installs it as needed, and keeps wpantund away. It joins as a
+//! router, or, on power stealing, as a sleepy end device (role.rs) that polls
+//! its parent (polling.rs).
 //!
 //! Like matter/, it reads the same buckets and runs the same commands as the
 //! MQTT side. The network it joined is kept in the radio and on the unit
@@ -20,10 +22,13 @@ mod clusters;
 mod ezsp;
 mod network;
 mod ota;
+mod polling;
 mod radio;
+mod role;
 use nestlocal::radio::spi;
 pub use nestlocal::radio::wakeup;
 pub use ota::busy as updating;
+pub use polling::polling_fast;
 mod zcl;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -37,6 +42,8 @@ use crate::{logf, system::clock};
 
 use clusters::{Nest, THERMOSTAT, THERMOSTAT_ENDPOINT, TIME};
 use ezsp::{id, status, Aps, Callback, Ezsp, Incoming, Neighbor, Network, Reader, Sent};
+use polling::{Orphan, Polling};
+use role::Role;
 use zcl::Value;
 
 /// Home Automation, and where reports go: the coordinator's first endpoint.
@@ -84,6 +91,14 @@ const REPORTS_IN_FLIGHT: usize = 2;
 const REPORT_EXPIRY: Duration = Duration::from_secs(30);
 /// sendUnicast's tag for report frames, which messageSentHandler returns.
 const REPORT_TAG: u8 = 1;
+/// networkInit's options (EmberNetworkInitBitmask): an end device keeps its
+/// parent in a token, and resumes with it without a word on the air.
+const NETWORK_INIT_PARENT_INFO_IN_TOKEN: u16 = 0x0001;
+/// EmberNetworkStatus values: joining (a rejoin under way), and joined but
+/// with no parent answering.
+const JOINING_NETWORK: u8 = 1;
+const JOINED_NETWORK: u8 = 2;
+const JOINED_NETWORK_NO_PARENT: u8 = 3;
 /// UTCTime's zero, 2000-01-01 UTC, in seconds since 1970.
 const ZIGBEE_EPOCH: u64 = 946_684_800;
 const NO_TIME: u32 = 0xFFFF_FFFF;
@@ -150,8 +165,9 @@ fn moved(cluster: u16, attribute: u16, before: &Value, after: &Value) -> bool {
 
 /// Runs the unit on Zigbee, on a thread of its own, once it has reported
 /// (its equipment decides what it offers); again after the radio fails, or
-/// when equipment it reports later adds endpoints.
-pub fn start(bridge: Arc<Bridge>, store: PathBuf) {
+/// when equipment it reports later adds endpoints. `settings` is nlclient's
+/// settings file, whose saved wiring decides the role a join takes.
+pub fn start(bridge: Arc<Bridge>, store: PathBuf, settings: PathBuf) {
     // OTA downloads over Wi-Fi run on the caller's runtime.
     let runtime = tokio::runtime::Handle::try_current().ok();
     let spawned = std::thread::Builder::new().name("zigbee".into()).spawn(move || {
@@ -188,7 +204,7 @@ pub fn start(bridge: Arc<Bridge>, store: PathBuf) {
         let mut attempt = PairingAttempt::default();
         attempt.look(Instant::now());
         loop {
-            match run(&nest, &mut ota, &store, &changed, &mut failed_install, &mut attempt) {
+            match run(&nest, &mut ota, &store, &settings, &changed, &mut failed_install, &mut attempt) {
                 // The radio takes endpoints only after a reset: start it again with them.
                 Ok(()) => {
                     if let Some(endpoints) = nest.grown() {
@@ -222,6 +238,7 @@ fn run(
     nest: &Nest,
     ota: &mut ota::Ota,
     store: &Path,
+    settings: &Path,
     changed: &AtomicBool,
     failed_install: &mut Option<Instant>,
     attempt: &mut PairingAttempt,
@@ -229,7 +246,7 @@ fn run(
     let (mut ezsp, stack) = open(failed_install)?;
     logf!("zigbee: radio up, EmberZNet {}.{}.{}.{}", stack >> 12, (stack >> 8) & 0xF, (stack >> 4) & 0xF, stack & 0xF);
     configure(&mut ezsp, nest)?;
-    let mut up = match ezsp.command(id::NETWORK_INIT, &0u16.to_le_bytes())?.first() {
+    let mut up = match ezsp.command(id::NETWORK_INIT, &NETWORK_INIT_PARENT_INFO_IN_TOKEN.to_le_bytes())?.first() {
         Some(&status::SUCCESS) => {
             wait_for_network(&mut ezsp)? || {
                 logf!("zigbee: leaving the network the radio could not resume");
@@ -242,7 +259,13 @@ fn run(
     if !up {
         up = resume(&mut ezsp, store)?;
     }
+    let mut polling = Polling::default();
+    // The role on the network, and the network's channel, while on one.
+    let mut joined = None;
+    // While the unit's parent does not answer: finding one again.
+    let mut orphan: Option<Orphan> = None;
     if up {
+        joined = Some(on_network(&mut ezsp, settings, &mut polling)?);
         keep(&mut ezsp, store);
     }
     let mut server = Server {
@@ -265,7 +288,7 @@ fn run(
         if up { "Paired" } else { "Not paired. Permit joining, then enable pairing." },
     );
     loop {
-        if !up {
+        if !up || orphan.is_some() {
             ota.offline();
         }
         let request_age = crate::nlclient::settings_ui::take_request_age("zigbee");
@@ -277,6 +300,7 @@ fn run(
             logf!("zigbee: pairing requested from settings");
             beeper::beep();
             if up {
+                off_network(&mut ezsp, &mut polling, &mut joined, &mut orphan)?;
                 up = leave(&mut ezsp)?;
                 let rejoin = Instant::now() + REJOIN_AFTER_LEAVE;
                 while Instant::now() < rejoin {
@@ -309,7 +333,7 @@ fn run(
                 logf!("zigbee: on no network: permit joining on the coordinator to pair");
                 asked = true;
             }
-            up = join(&mut ezsp, attempt.deadline)?;
+            up = join(&mut ezsp, attempt.deadline, role::wanted(settings), &mut polling)?;
             if !up {
                 let retry = attempt
                     .deadline
@@ -327,43 +351,167 @@ fn run(
             server.interview_until = Some(Instant::now() + INTERVIEW);
             server.next_full = Instant::now() + FIRST_REPORT;
             server.next_time = server.next_full;
+            joined = Some(on_network(&mut ezsp, settings, &mut polling)?);
             keep(&mut ezsp, store);
         }
+        if let (Some((Role::SleepyEndDevice, _)), None) = (joined, &orphan) {
+            let now = Instant::now();
+            let busy = ota::busy()
+                || ezsp.awaiting_delivery(now, polling::DELIVERY)
+                || ezsp.heard().is_some_and(|at| now.duration_since(at) < polling::FOLLOW_UP);
+            polling.pace(&mut ezsp, busy)?;
+        }
+        ezsp.rest()?;
         if ezsp.wait(Duration::from_secs(1)) {
             while let Some(callback) = ezsp.callback()? {
                 match callback.id {
                     id::STACK_STATUS_HANDLER if callback.params.first() == Some(&status::NETWORK_DOWN) => {
-                        logf!("zigbee: left the network");
+                        let state = Reader(&ezsp.command(id::NETWORK_STATE, &[])?).u8()?;
+                        if let (Some((Role::SleepyEndDevice, channel)), true) = (joined, parentless(state)) {
+                            if orphan.is_none() {
+                                logf!("zigbee: lost the parent (network state {state}); looking for one");
+                                orphan = Some(orphaned(&mut ezsp, &mut polling, channel)?);
+                            }
+                            continue;
+                        }
+                        logf!("zigbee: left the network (network state {state})");
+                        off_network(&mut ezsp, &mut polling, &mut joined, &mut orphan)?;
                         network::forget(store);
                         up = false;
                         asked = false;
                         attempt.look(Instant::now());
                         crate::nlclient::settings_ui::status("zigbee", "Network disconnected");
                     }
+                    id::STACK_STATUS_HANDLER
+                        if callback.params.first() == Some(&status::NETWORK_UP) && orphan.is_some() =>
+                    {
+                        orphan = None;
+                        let node = Reader(&ezsp.command(id::GET_NODE_ID, &[])?).u16()?;
+                        logf!("zigbee: rejoined as {node:#06x}");
+                        joined = Some(on_network(&mut ezsp, settings, &mut polling)?);
+                        keep(&mut ezsp, store);
+                    }
+                    id::STACK_STATUS_HANDLER if orphan.is_some() => {
+                        let state = Reader(&ezsp.command(id::NETWORK_STATE, &[])?).u8()?;
+                        logf!(
+                            "zigbee: rejoining: stack status {:#04x}, network state {state}",
+                            callback.params.first().copied().unwrap_or(0xFF)
+                        );
+                        // A rejoin that ended without a parent: the NCP may
+                        // sleep until the next.
+                        ezsp.sleep_between_exchanges(state != JOINING_NETWORK);
+                    }
+                    id::POLL_COMPLETE_HANDLER => {
+                        let s = callback.params.first().copied().unwrap_or(0xFF);
+                        if let (Some((Role::SleepyEndDevice, channel)), None, true) =
+                            (joined, &orphan, polling::failed(s))
+                        {
+                            logf!("zigbee: polls of the parent failing (status {s:#04x}); looking for a parent");
+                            orphan = Some(orphaned(&mut ezsp, &mut polling, channel)?);
+                        }
+                    }
                     _ => server.callback(&mut ezsp, nest, ota, callback)?,
                 }
             }
         }
+        if orphan.as_ref().is_some_and(|o| o.due(Instant::now())) {
+            // The stack may have its parent back by itself, or be finding
+            // one, which a rejoin may not interrupt.
+            match Reader(&ezsp.command(id::NETWORK_STATE, &[])?).u8()? {
+                JOINED_NETWORK => {
+                    orphan = None;
+                    logf!("zigbee: the parent answers again");
+                    joined = Some(on_network(&mut ezsp, settings, &mut polling)?);
+                }
+                JOINING_NETWORK => {
+                    ezsp.sleep_between_exchanges(false);
+                }
+                state => {
+                    if let Some(orphan) = &mut orphan {
+                        logf!("zigbee: network state {state}");
+                        ezsp.sleep_between_exchanges(false);
+                        orphan.tick(&mut ezsp, Instant::now())?;
+                    }
+                }
+            }
+        }
+        // On the network, with a parent where it needs one.
+        let on = up && orphan.is_none();
         let reported = changed.swap(false, Ordering::Relaxed);
         if reported && nest.grown().is_some() {
             return Ok(());
         }
         let stepped = server.boost_step.is_some_and(|at| SystemTime::now() >= at);
-        if up && (reported || stepped || server.pending) {
+        if on && (reported || stepped || server.pending) {
             server.report(&mut ezsp, nest, false)?;
         }
-        if up && Instant::now() >= server.next_full {
+        if on && Instant::now() >= server.next_full {
             server.report(&mut ezsp, nest, true)?;
             keep(&mut ezsp, store);
-            log_links(&mut ezsp);
+            log_links(&mut ezsp, joined.map(|(role, _)| role));
         }
-        if up && Instant::now() >= server.next_time {
+        if on && Instant::now() >= server.next_time {
             server.ask_time(&mut ezsp)?;
         }
-        if up {
+        if on {
             ota.poll(&mut ezsp)?;
         }
     }
+}
+
+/// Takes up the unit's role on the network it is on: a sleepy end device
+/// polls its parent, and its NCP sleeps between exchanges where it can be
+/// woken; a router does neither. Its role and the network's channel.
+fn on_network(ezsp: &mut Ezsp, settings: &Path, polling: &mut Polling) -> Result<(Role, u8), String> {
+    let (role, channel) = network::joined(ezsp)?;
+    let wanted = role::wanted(settings);
+    if role != wanted {
+        logf!("zigbee: on the network as a {role}, where the wiring calls for a {wanted}: pairing again joins as one");
+    }
+    match role {
+        Role::SleepyEndDevice => {
+            logf!("zigbee: a sleepy end device: no C wire, so the radio sleeps between polls of its parent");
+            if !ezsp.sleep_between_exchanges(true) {
+                logf!("zigbee: this radio cannot be woken from deep sleep here: its processor stays awake");
+            }
+        }
+        Role::Router => {
+            polling.stop(ezsp)?;
+            ezsp.sleep_between_exchanges(false);
+        }
+    }
+    Ok((role, channel))
+}
+
+/// A sleepy end device that lost its parent: it stops polling, and its NCP
+/// stays awake while the stack rejoins, since a deep-sleeping NCP wakes for
+/// its own timers (its polls) and not for the stack's, which a rejoin runs
+/// on; between rejoins it sleeps again.
+fn orphaned(ezsp: &mut Ezsp, polling: &mut Polling, channel: u8) -> Result<Orphan, String> {
+    polling.stop(ezsp)?;
+    ezsp.sleep_between_exchanges(false);
+    Ok(Orphan::new(channel, Instant::now()))
+}
+
+/// Leaves the role the unit had on its network, before it leaves it or once
+/// it has.
+fn off_network(
+    ezsp: &mut Ezsp,
+    polling: &mut Polling,
+    joined: &mut Option<(Role, u8)>,
+    orphan: &mut Option<Orphan>,
+) -> Result<(), String> {
+    *joined = None;
+    *orphan = None;
+    polling.stop(ezsp)?;
+    ezsp.sleep_between_exchanges(false);
+    Ok(())
+}
+
+/// Whether a network state (EmberNetworkStatus) has the unit joined but with
+/// no parent, or rejoining one: a network down that is not a leave.
+fn parentless(state: u8) -> bool {
+    matches!(state, JOINING_NETWORK | JOINED_NETWORK_NO_PARENT)
 }
 
 /// Puts back the network kept on the unit, if it is this radio's.
@@ -396,8 +544,23 @@ fn keep(ezsp: &mut Ezsp, store: &Path) {
 
 /// Logs the unit's neighbours on one line: each one's short ID, the average
 /// LQI of what the unit hears from it, and the link costs of hearing it and
-/// of it hearing the unit (1 best, 7 worst; out cost 0: it has not said).
-fn log_links(ezsp: &mut Ezsp) {
+/// of it hearing the unit (1 best, 7 worst; out cost 0: it has not said). An
+/// end device has only its parent.
+fn log_links(ezsp: &mut Ezsp, role: Option<Role>) {
+    if role == Some(Role::SleepyEndDevice) {
+        // getParentChildParameters: the child count, the parent's EUI64 and
+        // short ID.
+        let parent = ezsp.command(id::GET_PARENT_CHILD_PARAMETERS, &[]).and_then(|answer| {
+            let mut r = Reader(&answer);
+            r.bytes(9)?;
+            r.u16()
+        });
+        match parent {
+            Ok(node) => logf!("zigbee: parent {node:#06x}; the host has woken the radio {} times", ezsp.wakes()),
+            Err(e) => logf!("zigbee: reading the parent: {e}"),
+        }
+        return;
+    }
     let links = (|| {
         let count = Reader(&ezsp.command(id::NEIGHBOR_COUNT, &[])?).u8()?;
         let mut links = Vec::new();
@@ -494,12 +657,12 @@ fn configure(ezsp: &mut Ezsp, nest: &Nest) -> Result<(), String> {
     ezsp.expect(id::SET_POLICY, &[BINDING_MODIFICATION, ALLOW_BINDING_MODIFICATION])
 }
 
-/// Joins the strongest network that permits joining, as a router, the way a
+/// Joins the strongest network that permits joining, as `role`, the way a
 /// Zigbee 3.0 device does: the global link key, then the network key from
 /// the trust centre, encrypted, then a trust-centre link key of the unit's
 /// own (update_trust_center_link_key). False when none permits joining, or
 /// when the unit left again.
-fn join(ezsp: &mut Ezsp, ui_deadline: Option<Instant>) -> Result<bool, String> {
+fn join(ezsp: &mut Ezsp, ui_deadline: Option<Instant>, role: Role, polling: &mut Polling) -> Result<bool, String> {
     const HAVE_PRECONFIGURED_KEY: u16 = 0x0100;
     const REQUIRE_ENCRYPTED_KEY: u16 = 0x0800;
     const TRUST_CENTER_GLOBAL_LINK_KEY: u16 = 0x0004;
@@ -570,9 +733,8 @@ fn join(ezsp: &mut Ezsp, ui_deadline: Option<Instant>) -> Result<bool, String> {
     let Some((network, lqi)) = found else {
         return Ok(false);
     };
-    logf!("zigbee: joining PAN {:#06x} on channel {} (LQI {lqi})", network.pan_id, network.channel);
-    const ROUTER: u8 = 0x02;
-    let mut params = vec![ROUTER];
+    logf!("zigbee: joining PAN {:#06x} on channel {} (LQI {lqi}) as a {role}", network.pan_id, network.channel);
+    let mut params = vec![role.node_type()];
     params.extend(network.extended_pan_id);
     params.extend(network.pan_id.to_le_bytes());
     params.push(TX_POWER_DBM as u8);
@@ -582,7 +744,15 @@ fn join(ezsp: &mut Ezsp, ui_deadline: Option<Instant>) -> Result<bool, String> {
     params.push(network.update_id);
     params.extend(0u32.to_le_bytes()); // channels: the stack's
     ezsp.expect(id::JOIN_NETWORK, &params)?;
-    Ok(wait_for_network_until(ezsp, ui_deadline)? && update_trust_center_link_key(ezsp)?)
+    if !wait_for_network_until(ezsp, ui_deadline)? {
+        return Ok(false);
+    }
+    // An end device hears the trust centre's answers through its parent:
+    // it polls for them.
+    if role == Role::SleepyEndDevice {
+        polling.pace(ezsp, true)?;
+    }
+    update_trust_center_link_key(ezsp)
 }
 
 /// What a zigbeeKeyEstablishmentHandler status means for the exchange of

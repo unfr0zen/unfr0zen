@@ -8,29 +8,36 @@
 //! while nHOST_INT says some are waiting.
 
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::spi::Spi;
+use crate::device::NcpWake;
 
 pub mod id {
     pub const VERSION: u8 = 0x00;
     pub const ADD_ENDPOINT: u8 = 0x02;
+    pub const NOP: u8 = 0x05;
     pub const CALLBACK: u8 = 0x06;
     pub const GET_XNCP_INFO: u8 = 0x13;
     pub const SET_MANUFACTURER_CODE: u8 = 0x15;
     pub const NO_CALLBACKS: u8 = 0x07;
     pub const NETWORK_INIT: u8 = 0x17;
+    pub const NETWORK_STATE: u8 = 0x18;
     pub const STACK_STATUS_HANDLER: u8 = 0x19;
     pub const START_SCAN: u8 = 0x1A;
     pub const NETWORK_FOUND_HANDLER: u8 = 0x1B;
     pub const SCAN_COMPLETE_HANDLER: u8 = 0x1C;
     pub const JOIN_NETWORK: u8 = 0x1F;
     pub const LEAVE_NETWORK: u8 = 0x20;
+    pub const FIND_AND_REJOIN_NETWORK: u8 = 0x21;
     pub const GET_EUI64: u8 = 0x26;
     pub const GET_NODE_ID: u8 = 0x27;
     pub const GET_NETWORK_PARAMETERS: u8 = 0x28;
+    pub const GET_PARENT_CHILD_PARAMETERS: u8 = 0x29;
     pub const SEND_UNICAST: u8 = 0x34;
     pub const MESSAGE_SENT_HANDLER: u8 = 0x3F;
+    pub const POLL_FOR_DATA: u8 = 0x42;
+    pub const POLL_COMPLETE_HANDLER: u8 = 0x43;
     pub const INCOMING_MESSAGE_HANDLER: u8 = 0x45;
     pub const SET_CONFIGURATION_VALUE: u8 = 0x53;
     pub const SET_POLICY: u8 = 0x55;
@@ -57,11 +64,29 @@ pub mod status {
     pub const NO_BUFFERS: u8 = 0x18;
 }
 
+/// The frame control's sleep mode for deep sleep: once it has answered, the
+/// NCP sleeps, waking for its own timers (a sleepy end device's polls) or
+/// for the host. It stays awake while callbacks wait.
+const DEEP_SLEEP: u8 = 0x01;
+
 pub struct Ezsp {
     spi: Spi,
     sequence: u8,
     /// Callbacks read early and put back, handed out before the radio's.
     held: VecDeque<Callback>,
+    /// How the radio is woken from deep sleep; none where it cannot be.
+    wake: Option<NcpWake>,
+    /// The NCP may deep-sleep between exchanges (rest).
+    sleepy: bool,
+    /// The NCP was asked to sleep and has not been woken since.
+    resting: bool,
+    /// When each unicast awaiting its delivery result (messageSentHandler)
+    /// went out, oldest first.
+    awaiting: VecDeque<Instant>,
+    /// When a message last came from the network.
+    heard: Option<Instant>,
+    /// How many times the host woke the NCP.
+    wakes: u64,
 }
 
 /// A callback the radio sent: its frame ID and parameters.
@@ -78,12 +103,23 @@ impl Ezsp {
         spi.reset().map_err(|e| format!("resetting the radio: {e}"))?;
         // An image from before the selection boots straight into EZSP and
         // refuses the frame; it still answers `version`, which names it.
-        if crate::device::radio()?.selects_zigbee {
+        let radio = crate::device::radio()?;
+        if radio.selects_zigbee {
             if let Err(e) = spi.select_zigbee() {
                 crate::logf!("zigbee: selecting Zigbee: {e}");
             }
         }
-        let mut ezsp = Ezsp { spi, sequence: 0, held: VecDeque::new() };
+        let mut ezsp = Ezsp {
+            spi,
+            sequence: 0,
+            held: VecDeque::new(),
+            wake: radio.ncp_wake,
+            sleepy: false,
+            resting: false,
+            awaiting: VecDeque::new(),
+            heard: None,
+            wakes: 0,
+        };
         let answer = ezsp.command(id::VERSION, &[PROTOCOL]).map_err(|e| format!("EZSP version: {e}"))?;
         let mut r = Reader(&answer);
         let (protocol, _stack_type, stack) = (r.u8()?, r.u8()?, r.u16()?);
@@ -120,7 +156,51 @@ impl Ezsp {
             return Ok(None);
         }
         let (frame_id, params) = self.exchange(id::CALLBACK, &[])?;
+        match frame_id {
+            id::INCOMING_MESSAGE_HANDLER => self.heard = Some(Instant::now()),
+            id::MESSAGE_SENT_HANDLER => {
+                self.awaiting.pop_front();
+            }
+            _ => {}
+        }
         Ok((frame_id != id::NO_CALLBACKS).then_some(Callback { id: frame_id, params }))
+    }
+
+    /// Lets the NCP deep-sleep between exchanges, where the host can wake
+    /// it: a sleepy end device's, whose radio is off between its polls.
+    /// False where its wiring cannot wake it: it then stays awake.
+    pub fn sleep_between_exchanges(&mut self, on: bool) -> bool {
+        self.sleepy = on && self.wake.is_some();
+        self.sleepy
+    }
+
+    /// Asks the NCP to deep-sleep until its next poll or the host's next
+    /// command, when it may (sleep_between_exchanges). With callbacks
+    /// waiting it stays awake, and says so on nHOST_INT.
+    pub fn rest(&mut self) -> Result<(), String> {
+        if !self.sleepy || self.resting {
+            return Ok(());
+        }
+        let (answered, params) = self.exchange_with(id::NOP, &[], DEEP_SLEEP)?;
+        if answered != id::NOP {
+            return Err(format!("EZSP nop answered with {answered:#04x} {params:02x?}"));
+        }
+        self.resting = true;
+        Ok(())
+    }
+
+    /// Whether a unicast sent in the last `expiry` still awaits its delivery
+    /// result; one whose result never came stops counting after it.
+    pub fn awaiting_delivery(&mut self, now: Instant, expiry: Duration) -> bool {
+        while self.awaiting.front().is_some_and(|sent| now.duration_since(*sent) >= expiry) {
+            self.awaiting.pop_front();
+        }
+        !self.awaiting.is_empty()
+    }
+
+    /// When a message last came from the network.
+    pub fn heard(&self) -> Option<Instant> {
+        self.heard
     }
 
     /// Puts back callbacks read before their handler was ready for them,
@@ -135,21 +215,61 @@ impl Ezsp {
     }
 
     fn exchange(&mut self, frame_id: u8, params: &[u8]) -> Result<(u8, Vec<u8>), String> {
+        self.exchange_with(frame_id, params, 0x00)
+    }
+
+    /// An exchange whose command carries `control`, its sleep mode.
+    fn exchange_with(&mut self, frame_id: u8, params: &[u8], control: u8) -> Result<(u8, Vec<u8>), String> {
+        if self.resting {
+            self.resting = false;
+            // nHOST_INT low: callbacks wait, and the NCP is awake for them.
+            if !self.spi.host_int() {
+                self.awaken()?;
+            }
+        }
         self.sequence = self.sequence.wrapping_add(1);
         // version in the legacy form, the rest extended: the radio answers
         // all but version extended, and builds that answer right only for
         // an extended command.
         let mut frame = match frame_id {
-            id::VERSION => vec![self.sequence, 0x00, frame_id],
-            _ => vec![self.sequence, 0x00, EXTENDED, 0x00, frame_id],
+            id::VERSION => vec![self.sequence, control, frame_id],
+            _ => vec![self.sequence, control, EXTENDED, 0x00, frame_id],
         };
         frame.extend_from_slice(params);
-        let answer = self.spi.ezsp(&frame)?;
+        let answer = match self.spi.ezsp(&frame) {
+            // An NCP that went back to sleep before the command reached it
+            // lost it: wake it and send it again.
+            Err(e) if self.sleepy => {
+                crate::logf!("zigbee: EZSP {frame_id:#04x}: {e}; waking the radio and sending it again");
+                self.awaken()?;
+                self.spi.ezsp(&frame)?
+            }
+            answer => answer?,
+        };
         let (answered, params) = parse(&answer)?;
+        // A unicast the stack took gets a delivery result later.
+        if frame_id == id::SEND_UNICAST && answered == id::SEND_UNICAST && params.first() == Some(&status::SUCCESS) {
+            self.awaiting.push_back(Instant::now());
+        }
         if answered == id::INVALID_COMMAND {
             return Err(format!("the radio refused EZSP {frame_id:#04x} (status {params:02x?})"));
         }
         Ok((answered, params.to_vec()))
+    }
+
+    fn awaken(&mut self) -> Result<(), String> {
+        match self.wake {
+            Some(how) => {
+                self.wakes += 1;
+                self.spi.wake(how).map_err(|e| format!("waking the radio: {e}"))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// How many times the host woke the NCP from deep sleep.
+    pub fn wakes(&self) -> u64 {
+        self.wakes
     }
 }
 

@@ -38,6 +38,21 @@ pub struct Radio {
     pub selects_zigbee: bool,
     /// EmberZNet's transmit power mode for the board's front end.
     pub tx_power_mode: u16,
+    /// How the host wakes the Zigbee NCP from deep sleep; none where its
+    /// image cannot be woken with this wiring, and the NCP then stays awake.
+    pub ncp_wake: Option<NcpWake>,
+}
+
+/// How the host wakes a deep-sleeping EmberZNet NCP before a transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NcpWake {
+    /// nWAKE, its own line: the SPI protocol's wake handshake (nWAKE low
+    /// until the NCP answers on nHOST_INT).
+    Handshake,
+    /// nWAKE follows chip select, and the image takes no wake interrupt: a
+    /// chip select held long enough wakes the NCP and keeps it awake, and
+    /// the empty transaction it makes is reported as aborted.
+    ChipSelect,
 }
 
 /// Where the unit says it has outside power, as Nest's shutdown daemon
