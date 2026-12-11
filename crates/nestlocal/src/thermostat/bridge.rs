@@ -168,6 +168,10 @@ impl Bridge {
         s.insert("hold".into(), schedule.hold_until.is_some().into());
         s.insert("hold_duration".into(), schedule.hold_minutes.into());
         s.insert("hold_until".into(), schedule.hold_until.map_or(Value::Null, Value::from));
+        let change = self.store.get(&format!("shared.{}", self.serial)).and_then(|o| o.setpoint_change);
+        s.insert("setpoint_change_source".into(), change.map_or(Value::Null, |c| c.source.name().into()));
+        s.insert("setpoint_change_amount".into(), change.map_or(Value::Null, |c| (f64::from(c.amount) / 100.0).into()));
+        s.insert("setpoint_change_time".into(), change.map_or(Value::Null, |c| c.at.into()));
         match self.regulating() {
             None | Some(("backplate", _)) => {}
             Some((_, Some(reading))) => {
