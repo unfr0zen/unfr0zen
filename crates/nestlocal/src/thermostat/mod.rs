@@ -12,3 +12,4 @@ pub(crate) mod opentherm;
 pub(crate) mod report;
 pub(crate) mod schedule;
 pub(crate) mod schedule_control;
+pub(crate) mod setpoint_change;

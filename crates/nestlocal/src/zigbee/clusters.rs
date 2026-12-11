@@ -86,6 +86,7 @@ use crate::thermostat::bridge::{self, Bridge};
 use super::zcl::{status, Answer, Clusters, Value, HOLD_EXPIRY};
 use crate::thermostat::hotwater;
 use crate::thermostat::schedule::{self, Kind};
+use crate::thermostat::setpoint_change::Source;
 
 pub const BASIC: u16 = 0x0000;
 pub const POWER: u16 = 0x0001;
@@ -288,6 +289,9 @@ const THERMOSTAT_ATTRIBUTES: &[u16] = &[
     0x0024,
     0x0025,
     0x0029,
+    0x0030,
+    0x0031,
+    0x0032,
     HOLD_EXPIRY,
 ];
 const ANALOG_OUTPUT_ATTRIBUTES: &[u16] = &[0x001C, 0x0041, 0x0045, 0x0051, 0x0055, 0x006F, 0x0075];
@@ -563,7 +567,7 @@ impl Nest {
                     POWER if e.id > SENSOR_ENDPOINTS => &[0x0021],
                     THERMOSTAT => &[
                         0x0000, 0x0001, 0x0002, 0x0011, 0x0012, 0x0013, 0x0014, 0x001B, 0x001C, 0x0023, 0x0024, 0x0025,
-                        0x0029,
+                        0x0029, 0x0030, 0x0031, 0x0032,
                     ],
                     BASIC => &[0x0007],
                     POWER => &[0x0020, 0x0021],
@@ -871,6 +875,16 @@ impl Nest {
                 }
                 Value::Bitmap16(running)
             }
+            // The last setpoint change: Manual before one is seen, as Matter.
+            0x0030 => Value::Enum8(match self.bridge.setpoint_change().map(|c| c.source) {
+                None | Some(Source::Manual) => 0,
+                Some(Source::Schedule) => 1,
+                Some(Source::External) => 2,
+            }),
+            0x0031 => Value::I16(self.bridge.setpoint_change().map_or(NONE, |c| c.amount)),
+            0x0032 => Value::Utc(
+                self.bridge.setpoint_change().and_then(|c| u32::try_from(c.at - ZIGBEE_EPOCH).ok()).unwrap_or(0),
+            ),
             _ => return None,
         })
     }
@@ -1778,6 +1792,28 @@ mod tests {
         assert_eq!(n.write(46, BINARY_OUTPUT, 0x0055, Value::Bool(false)), status::SUCCESS);
         assert_eq!(n.read(45, BINARY_OUTPUT, 0x0055), Some(Value::Bool(true)));
         assert_eq!(n.read(46, BINARY_OUTPUT, 0x0055), Some(Value::Bool(false)));
+    }
+
+    #[test]
+    fn setpoint_changes_report_their_source_amount_and_zigbee_epoch_seconds() {
+        let n = nest(
+            fields! {},
+            fields! {"can_heat" => true, "target_temperature_type" => "heat", "target_temperature" => 20},
+        );
+        assert!(n.reported().iter().any(|&(e, c, a)| e == 1 && c == THERMOSTAT && a.contains(&0x0030)));
+        assert_eq!(n.read(1, THERMOSTAT, 0x0030), Some(Value::Enum8(0)));
+        assert_eq!(n.read(1, THERMOSTAT, 0x0031), Some(Value::I16(NONE)));
+        assert_eq!(n.read(1, THERMOSTAT, 0x0032), Some(Value::Utc(0)));
+        assert_eq!(n.write(1, THERMOSTAT, 0x0012, Value::I16(2150)), status::SUCCESS);
+        let change = n.bridge.setpoint_change().unwrap();
+        assert_eq!(n.read(1, THERMOSTAT, 0x0030), Some(Value::Enum8(2)));
+        assert_eq!(n.read(1, THERMOSTAT, 0x0031), Some(Value::I16(150)));
+        assert_eq!(n.read(1, THERMOSTAT, 0x0032), Some(Value::Utc((change.at - ZIGBEE_EPOCH) as u32)));
+        let key = format!("shared.{}", n.bridge.serial);
+        n.bridge.store.merge(&key, &fields! {"target_temperature" => 20.5}, 0, 0, true);
+        assert_eq!(n.read(1, THERMOSTAT, 0x0030), Some(Value::Enum8(0)));
+        assert_eq!(n.read(1, THERMOSTAT, 0x0031), Some(Value::I16(-100)));
+        assert_eq!(n.write(1, THERMOSTAT, 0x0030, Value::Enum8(1)), status::READ_ONLY);
     }
 
     #[test]

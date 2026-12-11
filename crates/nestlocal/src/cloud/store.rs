@@ -43,6 +43,9 @@ pub struct Object {
     /// A server-side change the device has yet to report holding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unconfirmed: Option<Unconfirmed>,
+    /// The targets' last change, on the shared bucket (setpoint_change.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setpoint_change: Option<crate::thermostat::setpoint_change::Change>,
 }
 
 /// The bucket as the device holds it, while it lacks the server's changes
@@ -245,6 +248,25 @@ impl Store {
             }
             let mut corrected =
                 from_device && old.is_some_and(|old| crate::thermostat::schedule_control::reconcile(old, &mut o));
+            if let (Some(old), Some(serial)) = (old, key.strip_prefix("shared.")) {
+                use crate::thermostat::setpoint_change::{of_unit, on_write, Source};
+                let bucket = |kind: &str| inner.objects.get(&format!("{kind}.{serial}"));
+                let (week, dev) = (bucket("schedule"), bucket("device").map(|d| &d.value));
+                let now = chrono::Utc::now().timestamp();
+                on_write(
+                    dev.unwrap_or(&Fields::new()),
+                    old,
+                    &mut o,
+                    |after, last| {
+                        if from_device {
+                            of_unit(week.map(|w| &w.value), after, last, now)
+                        } else {
+                            Source::External
+                        }
+                    },
+                    now,
+                );
+            }
             if from_device {
                 if o.backplate_selected
                     && o.value
@@ -344,6 +366,23 @@ impl Store {
             let mut local = false;
             for (key, o) in &mut objects {
                 let old = inner.objects.get(key);
+                // Every transaction is nestlocal's own write, so a target it
+                // moves is external. That holds while no internal transaction
+                // moves a target without recording its own source: a hold
+                // expiring records the schedule's in `resume`, and `cap_hold`
+                // leaves the targets alone.
+                if let (Some(old), Some(serial)) = (old, key.strip_prefix("shared.")) {
+                    let now = chrono::Utc::now().timestamp();
+                    let dev =
+                        inner.objects.get(&format!("device.{serial}")).map(|d| d.value.clone()).unwrap_or_default();
+                    crate::thermostat::setpoint_change::on_write(
+                        &dev,
+                        old,
+                        o,
+                        |_, _| crate::thermostat::setpoint_change::Source::External,
+                        now,
+                    );
+                }
                 let value_changed = old.is_none_or(|old| old.value != o.value);
                 let local_changed = old.is_some_and(|o| o.backplate_selected) != o.backplate_selected
                     || old.map(|o| o.paired_modes.as_slice()).unwrap_or_default() != o.paired_modes
@@ -527,6 +566,20 @@ pub mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static N: AtomicU64 = AtomicU64::new(0);
         N.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[test]
+    fn the_last_setpoint_change_survives_a_restart() {
+        let s = temp_store();
+        s.merge("shared.S", &fields! {"target_temperature" => 20.0}, 0, 0, true);
+        s.merge("shared.S", &fields! {"target_temperature" => 19.5}, 0, 0, false);
+        let change = s.get("shared.S").unwrap().setpoint_change;
+        assert_eq!(
+            change.map(|c| (c.source, c.amount)),
+            Some((crate::thermostat::setpoint_change::Source::External, -50))
+        );
+        s.save().unwrap();
+        assert_eq!(Store::new(&s.path).get("shared.S").unwrap().setpoint_change, change);
     }
 
     #[test]

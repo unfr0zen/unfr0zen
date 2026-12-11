@@ -236,6 +236,10 @@ impl Bridge {
         s.insert("hold".into(), schedule.hold_until.is_some().into());
         s.insert("hold_duration".into(), schedule.hold_minutes.into());
         s.insert("hold_until".into(), schedule.hold_until.map_or(Value::Null, Value::from));
+        let change = self.setpoint_change();
+        s.insert("setpoint_change_source".into(), change.map_or(Value::Null, |c| c.source.name().into()));
+        s.insert("setpoint_change_amount".into(), change.map_or(Value::Null, |c| (f64::from(c.amount) / 100.0).into()));
+        s.insert("setpoint_change_time".into(), change.map_or(Value::Null, |c| c.at.into()));
         match self.regulating() {
             None | Some(("backplate", _)) => {}
             Some((_, Some(reading))) => {
@@ -523,7 +527,7 @@ pub(crate) fn backplate_temperature(dev: &Fields) -> Option<f64> {
 
 /// A temperature as the unit's screen shows it: to the half degree in °C,
 /// the whole degree in °F, given in °C to the hundredth.
-fn on_screen(dev: &Fields, v: Option<&Value>) -> Option<f64> {
+pub(crate) fn on_screen(dev: &Fields, v: Option<&Value>) -> Option<f64> {
     let shown = crate::thermostat::commands::round_temperature(number(v)?, sprint(dev.get("temperature_scale")) == "F");
     Some((shown * 100.0).round() / 100.0)
 }
