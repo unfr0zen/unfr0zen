@@ -1,7 +1,10 @@
 //! Relay the DA14580 ROM upload, then multiplex complete GTL messages on the PTY.
-use super::chip::{self, Scan, ACK, SOH, TO_CHIP};
+use super::chip::{self, Scan, ACK, SOH, STX, TO_CHIP};
 
 const NAK: u8 = 0x15;
+/// The boot ROM's STX, sent at 57600 Bd, as the UART reads it at the
+/// firmware's 115200 Bd.
+const STX_AT_FIRMWARE_SPEED: u8 = 0x18;
 
 fn gtl_frame(input: &mut Vec<u8>) -> Option<Vec<u8>> {
     chip::take_frame(input, &[0x05], 0..=usize::from(u16::MAX))
@@ -73,6 +76,13 @@ impl Relay {
         send
     }
 
+    /// The chip is back in its boot ROM: an STX where the next message would start.
+    fn chip_restarted(&self, bytes: &[u8]) -> bool {
+        matches!(self.phase, Phase::Running)
+            && self.radio.is_empty()
+            && matches!(bytes.first(), Some(&(STX | STX_AT_FIRMWARE_SPEED)))
+    }
+
     /// The checksum follows the ROM's header ACK, even if both arrive in one read.
     fn radio_bytes(&mut self, bytes: &[u8]) -> (Vec<u8>, Option<u8>) {
         let mut reply = None;
@@ -113,7 +123,6 @@ impl Relay {
 
 #[cfg(target_os = "linux")]
 pub(super) mod uart {
-    use super::chip::STX;
     use super::*;
     use crate::sensor::Sensor;
     use std::collections::VecDeque;
@@ -260,10 +269,7 @@ pub(super) mod uart {
             }
             if polls[2].revents != 0 {
                 let count = radio.read(&mut buffer)?;
-                if matches!(relay.phase, Phase::Running)
-                    && relay.radio.is_empty()
-                    && buffer[..count].starts_with(&[STX])
-                {
+                if relay.chip_restarted(&buffer[..count]) {
                     return Err(io::Error::other("BLE chip restarted"));
                 }
                 let (bytes, reply) = relay.radio_bytes(&buffer[..count]);
@@ -531,6 +537,20 @@ mod tests {
         assert_eq!(relay.radio_bytes(&frames[4..]), (frames.clone(), None));
         assert!(relay.host_bytes(&frames[..5]).is_empty());
         assert_eq!(relay.host_bytes(&frames[5..]), frames);
+    }
+
+    #[test]
+    fn a_rom_stx_between_messages_at_either_speed_is_a_restart() {
+        let mut relay = Relay::new();
+        assert!(!relay.chip_restarted(&[STX]), "the ROM offers firmware before the upload");
+        relay.host_bytes(&[SOH, 1, 0, 17]);
+        relay.radio_bytes(&[ACK, 17]);
+        for stx in [STX, STX_AT_FIRMWARE_SPEED] {
+            assert!(relay.chip_restarted(&[stx, 0]));
+        }
+        assert!(!relay.chip_restarted(&chip::Chip::advertisement(&[1])));
+        relay.radio_bytes(&chip::Chip::advertisement(&[1])[..5]);
+        assert!(!relay.chip_restarted(&[STX_AT_FIRMWARE_SPEED]), "a byte inside a message");
     }
 
     #[test]
