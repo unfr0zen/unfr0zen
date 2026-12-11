@@ -37,6 +37,9 @@ pub struct Object {
     /// Learning restored after suspension, protected until the device reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_learning: Option<RestoredLearning>,
+    /// The targets' last change, on the shared bucket (setpoint_change.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setpoint_change: Option<crate::thermostat::setpoint_change::Change>,
 }
 
 /// Until `until` (Unix seconds), a device report of another learning value is
@@ -197,6 +200,18 @@ impl Store {
             }
             let mut corrected =
                 from_device && old.is_some_and(|old| crate::thermostat::schedule_control::reconcile(old, &mut o));
+            if let Some(old) = old {
+                use crate::thermostat::setpoint_change::{of_unit, on_write, Source};
+                let week =
+                    key.strip_prefix("shared.").and_then(|serial| inner.objects.get(&format!("schedule.{serial}")));
+                let now = chrono::Utc::now().timestamp();
+                on_write(
+                    old,
+                    &mut o,
+                    |after| if from_device { of_unit(week.map(|w| &w.value), after, now) } else { Source::External },
+                    now,
+                );
+            }
             if from_device {
                 if o.backplate_selected
                     && o.value
@@ -295,6 +310,15 @@ impl Store {
             let mut local = false;
             for (key, o) in &mut objects {
                 let old = inner.objects.get(key);
+                if let Some(old) = old {
+                    let now = chrono::Utc::now().timestamp();
+                    crate::thermostat::setpoint_change::on_write(
+                        old,
+                        o,
+                        |_| crate::thermostat::setpoint_change::Source::External,
+                        now,
+                    );
+                }
                 let value_changed = old.is_none_or(|old| old.value != o.value);
                 let local_changed = old.is_some_and(|o| o.backplate_selected) != o.backplate_selected
                     || old.map(|o| o.paired_modes.as_slice()).unwrap_or_default() != o.paired_modes
@@ -451,6 +475,20 @@ pub mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static N: AtomicU64 = AtomicU64::new(0);
         N.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[test]
+    fn the_last_setpoint_change_survives_a_restart() {
+        let s = temp_store();
+        s.merge("shared.S", &fields! {"target_temperature" => 20.0}, 0, 0, true);
+        s.merge("shared.S", &fields! {"target_temperature" => 19.5}, 0, 0, false);
+        let change = s.get("shared.S").unwrap().setpoint_change;
+        assert_eq!(
+            change.map(|c| (c.source, c.amount)),
+            Some((crate::thermostat::setpoint_change::Source::External, -50))
+        );
+        s.save().unwrap();
+        assert_eq!(Store::new(&s.path).get("shared.S").unwrap().setpoint_change, change);
     }
 
     #[test]

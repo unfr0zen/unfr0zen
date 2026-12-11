@@ -26,7 +26,7 @@ use rs_matter::dm::clusters::decl::thermostat::{
     PresetStructArrayBuilder, PresetStructBuilder, PresetTypeFeaturesBitmap, PresetTypeStructArrayBuilder,
     PresetTypeStructBuilder, ProgrammingOperationModeBitmap, RelayStateBitmap, ScheduleStructArrayBuilder,
     ScheduleStructBuilder, ScheduleTypeFeaturesBitmap, ScheduleTypeStructArrayBuilder, ScheduleTypeStructBuilder,
-    SetpointRaiseLowerModeEnum, SystemModeEnum, TemperatureSetpointHoldEnum,
+    SetpointChangeSourceEnum, SetpointRaiseLowerModeEnum, SystemModeEnum, TemperatureSetpointHoldEnum,
 };
 use rs_matter::dm::{
     ArrayAttributeRead, ArrayAttributeWrite, Attribute, Cluster, Dataver, InvokeContext, Quality, ReadContext,
@@ -128,6 +128,9 @@ fn attributes(attr: &Attribute, _revision: u16, features: u32) -> bool {
             | A::TemperatureSetpointHoldDuration
             | A::ThermostatProgrammingOperationMode
             | A::SetpointHoldExpiryTimestamp
+            | A::SetpointChangeSource
+            | A::SetpointChangeAmount
+            | A::SetpointChangeSourceTimestamp
             | A::PresetTypes
             | A::NumberOfPresets
             | A::ActivePresetHandle
@@ -670,6 +673,11 @@ impl<'a> Thermostat<'a> {
         )
     }
 
+    /// The targets' last change, as the shared bucket keeps it.
+    fn setpoint_change(&self) -> Option<crate::thermostat::setpoint_change::Change> {
+        self.nest.bridge.store.get(&format!("shared.{}", self.nest.bridge.serial))?.setpoint_change
+    }
+
     fn sequence(&self) -> ControlSequenceOfOperationEnum {
         match self.equipment {
             Equipment::Heat => ControlSequenceOfOperationEnum::HeatingOnly,
@@ -742,6 +750,23 @@ impl ClusterHandler for Thermostat<'_> {
     fn setpoint_hold_expiry_timestamp(&self, _ctx: impl ReadContext) -> Result<Nullable<u32>, Error> {
         let expiry = self.nest.bridge.schedule_status().hold_until;
         Ok(Nullable::new(expiry.and_then(|s| u32::try_from(s - 946_684_800).ok())))
+    }
+
+    fn setpoint_change_source(&self, _ctx: impl ReadContext) -> Result<SetpointChangeSourceEnum, Error> {
+        use crate::thermostat::setpoint_change::Source;
+        Ok(match self.setpoint_change().map(|c| c.source) {
+            None | Some(Source::Manual) => SetpointChangeSourceEnum::Manual,
+            Some(Source::Schedule) => SetpointChangeSourceEnum::Schedule,
+            Some(Source::External) => SetpointChangeSourceEnum::External,
+        })
+    }
+
+    fn setpoint_change_amount(&self, _ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
+        Ok(Nullable::new(self.setpoint_change().map(|c| c.amount)))
+    }
+
+    fn setpoint_change_source_timestamp(&self, _ctx: impl ReadContext) -> Result<u32, Error> {
+        Ok(self.setpoint_change().and_then(|c| u32::try_from(c.at - 946_684_800).ok()).unwrap_or(0))
     }
 
     fn thermostat_programming_operation_mode(
@@ -1906,6 +1931,26 @@ mod tests {
         let key = format!("schedule.{}", bridge.serial);
         let days = json!({"0": {"1": {"entry_type": "setpoint", "time": 23400, "temp": 20.5, "type": "HEAT"}}});
         bridge.store.merge(&key, &fields! {"schedule_mode" => "HEAT", "days" => days, "ver" => 2}, 0, 0, true);
+    }
+
+    #[test]
+    fn setpoint_changes_report_their_source_amount_and_matter_epoch_seconds() {
+        let t = thermostat(
+            fields! {},
+            fields! {"can_heat" => true, "target_temperature_type" => "heat", "target_temperature" => 20},
+        );
+        assert_eq!(t.setpoint_change_source(ctx(1)).unwrap(), SetpointChangeSourceEnum::Manual);
+        assert_eq!(t.setpoint_change_amount(ctx(1)).unwrap(), Nullable::none());
+        assert_eq!(t.setpoint_change_source_timestamp(ctx(1)).unwrap(), 0);
+        t.set_occupied_heating_setpoint(ctx(1), 2150).unwrap();
+        let change = t.setpoint_change().unwrap();
+        assert_eq!(t.setpoint_change_source(ctx(1)).unwrap(), SetpointChangeSourceEnum::External);
+        assert_eq!(t.setpoint_change_amount(ctx(1)).unwrap(), Nullable::some(150));
+        assert_eq!(t.setpoint_change_source_timestamp(ctx(1)).unwrap(), (change.at - 946_684_800) as u32);
+        let key = format!("shared.{}", t.nest.bridge.serial);
+        t.nest.bridge.store.merge(&key, &fields! {"target_temperature" => 20.5}, 0, 0, true);
+        assert_eq!(t.setpoint_change_source(ctx(1)).unwrap(), SetpointChangeSourceEnum::Manual);
+        assert_eq!(t.setpoint_change_amount(ctx(1)).unwrap(), Nullable::some(-100));
     }
 
     #[test]

@@ -328,7 +328,7 @@ impl Bridge {
                     }
                 }
                 if resume_current {
-                    resume(objects, &self.serial, now)?;
+                    resume(objects, &self.serial, now, crate::thermostat::setpoint_change::Source::Schedule)?;
                 } else if catalog.control.values().all(|c| c.saved.is_none()) {
                     if let Some(learning) = catalog.learning.take() {
                         let device =
@@ -451,10 +451,12 @@ impl Bridge {
     }
 }
 
+/// Resumes the current mode's saved week and its due target, a change from `source`.
 pub(crate) fn resume(
     objects: &mut std::collections::BTreeMap<String, Object>,
     serial: &str,
     now: i64,
+    source: crate::thermostat::setpoint_change::Source,
 ) -> Result<(), String> {
     let shared = objects.get(&format!("shared.{serial}")).map(|o| o.value.clone()).unwrap_or_default();
     let object = objects.get_mut(&format!("schedule.{serial}")).ok_or("no schedule bucket yet")?;
@@ -485,9 +487,11 @@ pub(crate) fn resume(
         set_learning(objects.get_mut(&format!("device.{serial}")).ok_or("no device bucket yet")?, learning, true);
     }
     if !due.is_empty() {
-        let shared = &mut objects.get_mut(&format!("shared.{serial}")).ok_or("no shared bucket yet")?.value;
-        shared.extend(due);
-        shared.insert("target_change_pending".into(), true.into());
+        let shared = objects.get_mut(&format!("shared.{serial}")).ok_or("no shared bucket yet")?;
+        let before = shared.value.clone();
+        shared.value.extend(due);
+        shared.value.insert("target_change_pending".into(), true.into());
+        crate::thermostat::setpoint_change::record(&before, shared, source, now);
     }
     Ok(())
 }
@@ -522,7 +526,7 @@ fn duration(arg: &str) -> Result<u16, String> {
 }
 
 /// Last setpoint at the thermostat's local wall time, wrapping over Sunday.
-fn due_target(bucket: &Fields, now: i64) -> Fields {
+pub(crate) fn due_target(bucket: &Fields, now: i64) -> Fields {
     if !clock_ready(now) {
         return Fields::new();
     }
@@ -679,6 +683,12 @@ mod tests {
         assert_eq!(b.store.get("shared.S").unwrap().value["target_temperature_type"], "off");
         assert_eq!(b.store.get("device.S").unwrap().value["eco"]["mode"], "manual-eco");
         assert_eq!(b.store.get("shared.S").unwrap().value["target_temperature"], 19);
+        let change = b.store.get("shared.S").unwrap().setpoint_change.unwrap();
+        assert_eq!(
+            (change.source, change.amount, change.at),
+            (crate::thermostat::setpoint_change::Source::Schedule, -400, NOW + 120 * 60),
+            "an expiring hold resumes the schedule"
+        );
     }
 
     #[test]
@@ -783,7 +793,9 @@ mod tests {
         b.control_schedule("hold", "OFF", NOW).unwrap();
         b.store.merge("schedule.S", &week("HEAT", 19.0), 0, 0, true);
         b.store.merge("shared.S", &fields! {"target_temperature" => 22}, 0, 0, true);
-        b.store.transaction(|objects| resume(objects, "S", NOW)).unwrap();
+        b.store
+            .transaction(|objects| resume(objects, "S", NOW, crate::thermostat::setpoint_change::Source::External))
+            .unwrap();
         assert_eq!(b.store.get("shared.S").unwrap().value["target_temperature"], 22);
         b.store.merge("schedule.S", &week("HEAT", 21.0), 0, 0, true);
         assert_eq!(b.store.get("schedule.S").unwrap().value, week("HEAT", 21.0), "edits on the unit are kept");

@@ -372,7 +372,12 @@ impl Bridge {
                 }
             }
             if resume {
-                crate::thermostat::schedule_control::resume(objects, &self.serial, chrono::Utc::now().timestamp())?;
+                crate::thermostat::schedule_control::resume(
+                    objects,
+                    &self.serial,
+                    chrono::Utc::now().timestamp(),
+                    crate::thermostat::setpoint_change::Source::External,
+                )?;
             }
             if objects[&expected.key].value != native || objects.get(&shared_key).is_some_and(|o| o.value != shared) {
                 let _ = crate::nlclient::settings_ui::request_wake();
