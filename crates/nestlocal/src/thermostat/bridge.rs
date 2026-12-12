@@ -18,6 +18,16 @@ use crate::thermostat::commands::{
 use crate::thermostat::naming::Naming;
 use crate::thermostat::occupancy::Occupancy;
 
+/// A Nest Temperature Sensor the unit regulates with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairedSensor {
+    /// The 16 hex digits after `kryptonite.`, its serial number.
+    pub id: String,
+    /// Its name on the unit, or the id.
+    pub label: String,
+    pub reading: Option<crate::sensor::readings::Sample>,
+}
+
 pub struct Bridge {
     pub(crate) me: Weak<Bridge>,
     pub serial: String,
@@ -137,6 +147,32 @@ impl Bridge {
             }
         }
         Some(("backplate", None))
+    }
+
+    /// The Nest Temperature Sensors associated with the unit, without the
+    /// external temperature's stand-in, with their latest fresh reading.
+    pub fn paired_sensors(&self) -> Vec<PairedSensor> {
+        let external = self.sensor.get().map(|sensor| sensor.bucket.as_str());
+        let settings = self.store.get(&format!("rcs_settings.{}", self.serial));
+        let now = chrono::Utc::now().timestamp();
+        let associated = settings.as_ref().and_then(|s| s.shown().get("associated_rcs_sensors")?.as_array().cloned());
+        associated
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|bucket| Some(*bucket) != external)
+            .filter_map(|bucket| {
+                let id = bucket.strip_prefix("kryptonite.").filter(|id| nest_sensors::valid_id(id))?;
+                let label = self.store.get(bucket).and_then(|o| {
+                    o.shown().get("description").and_then(Value::as_str).filter(|d| !d.is_empty()).map(str::to_owned)
+                });
+                Some(PairedSensor {
+                    id: id.to_owned(),
+                    label: label.unwrap_or_else(|| id.to_owned()),
+                    reading: self.readings.latest(bucket, now),
+                })
+            })
+            .collect()
     }
 
     pub fn temperature_source(&self) -> Option<&'static str> {

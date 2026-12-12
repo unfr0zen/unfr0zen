@@ -10,6 +10,8 @@
 //!   <prefix>/<serial>/state            the computed state (retained)
 //!   <prefix>/<serial>/opentherm/state  read-only boiler state (retained)
 //!   <prefix>/<serial>/opentherm/availability  freshness of boiler diagnostics
+//!   <prefix>/<serial>/sensors/<id>     a paired Nest Temperature Sensor's
+//!                                      reading (retained; empty once gone)
 //!   <prefix>/<serial>/raw/<bucket>     each bucket, whole (retained)
 //!   <prefix>/<serial>/heating_times    the schedule by day, thermostat/schedule.rs's
 //!                                      shown (retained); set/heating_times
@@ -49,6 +51,20 @@ use crate::system::clock;
 use crate::thermostat::bridge::{eco_targets, hot_water_boost, hot_water_boost_step, Bridge};
 use crate::thermostat::commands::LOCK_PIN_HASH;
 
+/// A paired sensor's state topic: nulls while it has no fresh reading.
+fn sensor_state(sensor: &crate::thermostat::bridge::PairedSensor) -> String {
+    let reading = sensor.reading.as_ref();
+    let seen = reading.and_then(|r| chrono::DateTime::from_timestamp(r.at, 0)).map(|at| at.to_rfc3339());
+    serde_json::json!({
+        "name": sensor.label,
+        "temperature": reading.map(|r| num(r.temperature)),
+        "battery": reading.and_then(|r| r.battery),
+        "rssi": reading.and_then(|r| r.rssi),
+        "last_seen": seen,
+    })
+    .to_string()
+}
+
 /// A shared theme installer request; direct MQTT also receives its published status.
 struct ThemeRequest {
     request: Value,
@@ -60,6 +76,8 @@ pub(crate) struct State {
     discovery: String,
     live: Option<Arc<Liveness>>,
     boiler_published: Mutex<Option<crate::thermostat::opentherm::Snapshot>>,
+    /// Each paired sensor's state as last published, by id.
+    sensors_published: Mutex<BTreeMap<String, String>>,
     client: OnceLock<client::Client>,
     /// The unit's wakes since nestlocal started (system/wake.rs).
     wakes: AtomicU64,
@@ -99,6 +117,7 @@ impl State {
             discovery: discovery.into(),
             live,
             boiler_published: Mutex::new(None),
+            sensors_published: Mutex::default(),
             client: OnceLock::new(),
             wakes: AtomicU64::new(0),
             announced: Mutex::new(None),
@@ -267,9 +286,12 @@ impl Bridge {
         *self.mqtt.state_published.lock().unwrap() = None;
         self.mqtt.raw_published.lock().unwrap().clear();
         *self.mqtt.boiler_published.lock().unwrap() = None;
+        self.mqtt.sensors_published.lock().unwrap().clear();
         if let Some(c) = self.mqtt.client.get() {
             c.subscribe(&format!("{}/set/#", self.mqtt.base));
             c.subscribe("homeassistant/status");
+            // Retained sensor states, to clear those of sensors gone since.
+            c.subscribe(&format!("{}/sensors/+", self.mqtt.base));
         }
         self.publish_availability(self.mqtt.live.as_ref().is_some_and(|l| l.alive()));
         self.ask_time();
@@ -295,8 +317,13 @@ impl Bridge {
                 self.naming.lock().unwrap().home_assistant_started();
                 *self.mqtt.announced.lock().unwrap() = None;
                 *self.mqtt.boiler_published.lock().unwrap() = None;
+                self.mqtt.sensors_published.lock().unwrap().clear();
                 *self.mqtt.state_published.lock().unwrap() = None;
                 self.publish_state();
+            }
+        } else if let Some(id) = topic.strip_prefix(&format!("{}/sensors/", self.mqtt.base)) {
+            if !payload.is_empty() {
+                self.forget_sensor(id);
             }
         } else if topic == format!("{}/set/update", self.mqtt.base) {
             let text = String::from_utf8_lossy(payload);
@@ -523,6 +550,7 @@ impl Bridge {
     /// What nlclient runs with since thermostat/heatlink.rs restarted it.
     pub(crate) fn publish_state(&self) {
         self.publish_boiler();
+        self.publish_sensors();
         let buckets = self.buckets();
         let (Some(dev), Some(sh)) = (buckets.get("device"), buckets.get("shared")) else {
             return; // the unit has not reported yet
@@ -557,6 +585,26 @@ impl Bridge {
         let available = if snapshot.available() { b"online".as_slice() } else { b"offline".as_slice() };
         if self.publish(&format!("{}/opentherm/availability", self.mqtt.base), true, available) && sent {
             *last = Some(snapshot);
+        }
+    }
+
+    /// Each paired sensor is a linked device with its own state topic,
+    /// cleared once the sensor is gone.
+    fn publish_sensors(&self) {
+        let sensors: BTreeMap<String, String> =
+            self.paired_sensors().into_iter().map(|sensor| (sensor.id.clone(), sensor_state(&sensor))).collect();
+        let mut last = self.mqtt.sensors_published.lock().unwrap();
+        for id in last.keys().filter(|id| !sensors.contains_key(*id)).cloned().collect::<Vec<_>>() {
+            if self.publish(&format!("{}/sensors/{id}", self.mqtt.base), true, b"") {
+                last.remove(&id);
+            }
+        }
+        for (id, state) in sensors {
+            if last.get(&id) != Some(&state)
+                && self.publish(&format!("{}/sensors/{id}", self.mqtt.base), true, state.as_bytes())
+            {
+                last.insert(id, state);
+            }
         }
     }
 
