@@ -190,12 +190,17 @@ test("the power source says whether the unit has outside power", () => {
   assert.equal(power.convert({}, { data: { modelId: "Nest" } }), undefined);
 });
 
-test("the serial comes from Basic's SerialNumber, by name or by id", () => {
-  const serial = definition.fromZigbee.find((c) => c?.cluster === "genBasic" && c.convert({}, { data: { 13: "x" } }));
-  assert.equal(serial.convert({}, { data: { serialNumber: "09AA01AC25160NMZ" } }).serial_number, "09AA01AC25160NMZ");
-  assert.equal(serial.convert({}, { data: { 13: "09AA01AC25160NMZ" } }).serial_number, "09AA01AC25160NMZ");
-  assert.equal(serial.convert({}, { data: { powerSource: 1 } }), undefined);
-  assert.equal(serial.convert({}, { data: { serialNumber: "" } }), undefined);
+test("the serial comes from Basic's SerialNumber, by name or by id, on endpoint 1 alone", () => {
+  const thermostat = { ID: 1 };
+  const serial = definition.fromZigbee.find(
+    (c) => c?.cluster === "genBasic" && c.convert({}, { endpoint: thermostat, data: { 13: "x" } }),
+  );
+  const read = (data, endpoint = thermostat) => serial.convert({}, { endpoint, data });
+  assert.equal(read({ serialNumber: "09AA01AC25160NMZ" }).serial_number, "09AA01AC25160NMZ");
+  assert.equal(read({ 13: "09AA01AC25160NMZ" }).serial_number, "09AA01AC25160NMZ");
+  assert.equal(read({ powerSource: 1 }), undefined);
+  assert.equal(read({ serialNumber: "" }), undefined);
+  assert.equal(read({ serialNumber: "18B4300000000001" }, { ID: 101 }), undefined, "a paired sensor's");
 });
 
 test("configure reads the serial, and firmware without one is no failure", async () => {
@@ -594,4 +599,21 @@ test("motion on its own endpoint is the thermostat's occupancy, and approach a s
   assert.equal(occupancy(0), false);
   const states = definition.fromZigbee.find((c) => c?.cluster === "genBinaryInput");
   assert.equal(states.convert(null, { endpoint: { ID: 59 }, data: { presentValue: 1 } })?.approach, true);
+});
+
+test("each paired sensor reports on its own endpoint and the thermostat's battery stays its own", () => {
+  const msg = (id, data) => ({ endpoint: { ID: id }, data });
+  const plain = (value) => JSON.parse(JSON.stringify(value ?? null));
+  const results = (cluster, id, data) =>
+    plain(
+      definition.fromZigbee
+        .filter((c) => c?.cluster === cluster)
+        .map((c) => c.convert(null, msg(id, data), null, {}, {})),
+    ).filter(Boolean);
+  assert.deepEqual(results("msTemperatureMeasurement", 101, { measuredValue: 2080 }), [{ sensor_1_temperature: 20.8 }]);
+  assert.deepEqual(results("msTemperatureMeasurement", 103, { measuredValue: -32768 }), [
+    { sensor_3_temperature: null },
+  ]);
+  assert.deepEqual(results("msTemperatureMeasurement", 2, { measuredValue: 2080 }), [{ backplate_temperature: 20.8 }]);
+  assert.deepEqual(results("genPowerCfg", 101, { batteryPercentageRemaining: 174 }), [{ sensor_1_battery: 87 }]);
 });

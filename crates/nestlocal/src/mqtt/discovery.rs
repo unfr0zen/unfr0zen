@@ -15,6 +15,14 @@ use crate::thermostat::bridge::{
 use crate::thermostat::commands::{AUX_LOCKOUT, COMPRESSOR_LOCKOUT, ECO_HIGH, ECO_LOW, HEAT_PUMP_BALANCE, LOCK};
 use crate::thermostat::naming::Names;
 
+/// A paired sensor's entities: key, name, unit, device class, category.
+const SENSOR_ENTITIES: [(&str, &str, &str, &str, Option<&str>); 4] = [
+    ("temperature", "Temperature", "°C", "temperature", None),
+    ("battery", "Battery", "%", "battery", Some("diagnostic")),
+    ("rssi", "Signal strength", "dBm", "signal_strength", Some("diagnostic")),
+    ("last_seen", "Last seen", "", "timestamp", Some("diagnostic")),
+];
+
 /// How long Home Assistant is given to remove the entities before they are
 /// announced under a new root; announced sooner, it would keep their IDs.
 const RENAME_WAIT: Duration = Duration::from_secs(2);
@@ -22,6 +30,23 @@ const RENAME_WAIT: Duration = Duration::from_secs(2);
 impl Bridge {
     /// Publishes Home Assistant discovery, for what this unit's equipment
     /// can do (can_heat, has_fan, ...). Again only when that changes.
+    /// A sensor the broker still holds retained state for from an earlier
+    /// connection or run: its state and entities go once it is no longer
+    /// paired. Left alone until the unit's sensor list is known.
+    pub(super) fn forget_sensor(&self, id: &str) {
+        if self.store.get(&format!("rcs_settings.{}", self.serial)).is_none()
+            || self.paired_sensors().iter().any(|s| s.id == id)
+        {
+            return;
+        }
+        self.publish(&format!("{}/sensors/{id}", self.mqtt.base), true, b"");
+        let root = Names::default_for(&self.serial).root;
+        let serial = id.to_lowercase();
+        for (key, ..) in SENSOR_ENTITIES {
+            self.publish(&format!("{}/sensor/{root}/sensor_{serial}_{key}/config", self.mqtt.discovery), true, b"");
+        }
+    }
+
     pub(super) fn announce(&self, dev: &Fields, sh: &Fields) {
         let connected = self.mqtt.client.get().is_some_and(|c| c.is_connected());
         let (names, rename) = {
@@ -773,6 +798,31 @@ impl Bridge {
                     extra.insert("state_class".into(), "measurement".into());
                 }
                 add(if binary { "binary_sensor" } else { "sensor" }, &key, metric.name, extra);
+            }
+        }
+
+        // Each paired Nest Temperature Sensor is a device of its own, reached through the thermostat.
+        for sensor in self.paired_sensors() {
+            let serial = sensor.id.to_lowercase();
+            let paired = fields! {
+                "name" => format!("{} Temperature Sensor", sensor.label), "model" => "Nest Temperature Sensor",
+                "manufacturer" => "Google Nest", "serial_number" => sensor.id.clone(),
+                "identifiers" => [format!("{id}_sensor_{serial}")], "via_device" => id.as_str(),
+            };
+            let topic = format!("{}/sensors/{}", self.mqtt.base, sensor.id);
+            for (key, name, unit, class, category) in SENSOR_ENTITIES {
+                let mut extra = fields! {
+                    "device" => Value::Object(paired.clone()), "state_topic" => topic.clone(),
+                    "value_template" => tmpl(key), "device_class" => class,
+                };
+                if !unit.is_empty() {
+                    extra.insert("unit_of_measurement".into(), unit.into());
+                    extra.insert("state_class".into(), "measurement".into());
+                }
+                if let Some(category) = category {
+                    extra.insert("entity_category".into(), category.into());
+                }
+                add("sensor", &format!("sensor_{serial}_{key}"), name, extra);
             }
         }
 

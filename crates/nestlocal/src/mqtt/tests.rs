@@ -957,3 +957,74 @@ fn deployment_capability_is_cleared_only_if_themes_are_disabled() {
         }
     }
 }
+
+#[test]
+fn each_paired_sensor_is_a_device_with_its_own_state_until_it_is_gone() {
+    use crate::nlclient::eventlog::Reader;
+    let b = test_bridge();
+    let (dev, sh) = everything();
+    b.store.merge("device.S", &dev, 0, 0, true);
+    b.store.merge("shared.S", &sh, 0, 0, true);
+    let (client, mut connection) = client::Client::connected_for_tests();
+    let _ = b.mqtt.client.set(client);
+    let id = "18B4300000000001";
+    b.store.merge(&format!("kryptonite.{id}"), &fields! {"description" => "Hall"}, 0, 0, true);
+    let mut associate = |sensors: Vec<&str>| {
+        b.store.merge("rcs_settings.S", &fields! {"associated_rcs_sensors" => sensors}, 0, 0, true);
+        b.publish_state();
+        client::Client::queued_publishes(&mut connection)
+    };
+    let now = chrono::Utc::now();
+    b.readings.line(&format!(
+        "{} KR1Data \"kryptonite.{id}\" 20.8 20.8 20.8 20.8 20.8 87 1334 -71",
+        now.format("%Y-%m-%dT%H:%M:%S")
+    ));
+
+    let sent = associate(vec!["kryptonite.18B4300000000001"]);
+    let state = sent.iter().find(|(t, _)| t == "nestlocal/S/sensors/18B4300000000001").expect("its state");
+    let state: Value = serde_json::from_slice(&state.1).unwrap();
+    assert_eq!((state["name"].clone(), state["temperature"].clone()), (json!("Hall"), json!(20.8)));
+    assert_eq!((state["battery"].clone(), state["rssi"].clone()), (json!(87), json!(-71)));
+    let config = sent
+        .iter()
+        .find(|(t, _)| t == "homeassistant/sensor/nestlocal_s/sensor_18b4300000000001_temperature/config")
+        .expect("its temperature entity");
+    let config: Value = serde_json::from_slice(&config.1).unwrap();
+    assert_eq!(config["device"]["name"], "Hall Temperature Sensor");
+    assert_eq!(config["device"]["serial_number"], id);
+    assert_eq!(config["device"]["via_device"], "nestlocal_s");
+    assert_eq!(config["state_topic"], "nestlocal/S/sensors/18B4300000000001");
+
+    let sent = associate(vec![]);
+    let cleared: Vec<_> = sent.iter().filter(|(_, payload)| payload.is_empty()).map(|(t, _)| t.as_str()).collect();
+    assert!(cleared.contains(&"nestlocal/S/sensors/18B4300000000001"), "{cleared:?}");
+    assert!(cleared.contains(&"homeassistant/sensor/nestlocal_s/sensor_18b4300000000001_battery/config"));
+}
+
+#[test]
+fn a_sensor_gone_since_an_earlier_run_loses_its_retained_state_and_entities() {
+    let b = test_bridge();
+    let (client, mut connection) = client::Client::connected_for_tests();
+    let _ = b.mqtt.client.set(client);
+    let retained = |id: &str| b.message(&format!("nestlocal/S/sensors/{id}"), br#"{"temperature":20.8}"#);
+    retained("18B4300000000009");
+    assert!(client::Client::queued_publishes(&mut connection).is_empty(), "left alone before the list is known");
+    b.store.merge(
+        "rcs_settings.S",
+        &fields! {"associated_rcs_sensors" => vec!["kryptonite.18B4300000000001"]},
+        0,
+        0,
+        true,
+    );
+    retained("18B4300000000001");
+    assert!(client::Client::queued_publishes(&mut connection).is_empty(), "a paired sensor's is kept");
+    retained("18B4300000000009");
+    let cleared: Vec<_> = client::Client::queued_publishes(&mut connection)
+        .into_iter()
+        .filter(|(_, payload)| payload.is_empty())
+        .map(|(topic, _)| topic)
+        .collect();
+    assert!(cleared.contains(&"nestlocal/S/sensors/18B4300000000009".to_string()));
+    assert!(cleared.contains(&"homeassistant/sensor/nestlocal_s/sensor_18b4300000000009_last_seen/config".to_string()));
+    assert_eq!(cleared.len(), 5);
+}
