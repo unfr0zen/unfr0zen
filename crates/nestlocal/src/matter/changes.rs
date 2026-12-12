@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 
+use rs_matter::dm::clusters::decl::bridged_device_basic_information::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::illuminance_measurement::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::mode_select::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::occupancy_sensing::ClusterHandler as _;
@@ -96,7 +97,12 @@ pub struct Seen {
     external: Option<f64>,
     source: Option<&'static str>,
     sensed: Sensed,
+    /// Each paired sensor's endpoint, name, temperature and battery (sensors.rs).
+    sensors: Vec<(u16, Option<SensorSeen>)>,
 }
+
+/// A paired sensor's name, temperature and battery.
+type SensorSeen = (String, Option<f64>, Option<i64>);
 
 impl Seen {
     pub fn of(nest: &Nest) -> Self {
@@ -109,6 +115,13 @@ impl Seen {
                 let seen = nest.bridge.occupancy.seen();
                 Sensed { occupied: seen.occupied, approached: seen.approached, light: seen.light }
             },
+            sensors: super::sensors::endpoints(nest)
+                .into_iter()
+                .map(|e| {
+                    let sensor = super::sensors::sensor(nest, e);
+                    (e, sensor.map(|s| (s.label, s.reading.map(|r| r.temperature), s.reading.and_then(|r| r.battery))))
+                })
+                .collect(),
         }
     }
 
@@ -153,6 +166,19 @@ impl Seen {
         }
         if self.sensed.light != now.sensed.light {
             paths.push(Path::Cluster(LIGHT_SENSOR, Light::CLUSTER.id));
+        }
+        let (before, after): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            (self.sensors.iter().cloned().collect(), now.sensors.iter().cloned().collect());
+        for endpoint in before.keys().chain(after.keys()) {
+            if before.get(endpoint) != after.get(endpoint) {
+                for cluster in [
+                    super::sensors::Info::CLUSTER.id,
+                    super::sensors::Temperature::CLUSTER.id,
+                    super::sensors::Battery::CLUSTER.id,
+                ] {
+                    paths.push(Path::Cluster(*endpoint, cluster));
+                }
+            }
         }
         let (device, shared) = (format!("device.{serial}"), format!("shared.{serial}"));
         let empty = Fields::new();
@@ -222,7 +248,7 @@ mod tests {
         let mut objects = BTreeMap::new();
         objects.insert("device.S".to_string(), dev);
         objects.insert("shared.S".to_string(), sh);
-        Seen { objects, state, external: None, source: Some("backplate"), sensed: Sensed::default() }
+        Seen { objects, state, external: None, source: Some("backplate"), sensed: Sensed::default(), sensors: vec![] }
     }
 
     fn base() -> Seen {
@@ -231,6 +257,23 @@ mod tests {
             fields! {"current_temperature" => 21.0, "target_temperature" => 20},
             fields! {"current_temperature" => 21.0, "current_humidity" => 41, "battery" => 90, "mode" => "heat"},
         )
+    }
+
+    #[test]
+    fn a_paired_sensors_reading_reaches_its_own_endpoint_alone() {
+        let mut before = base();
+        before.sensors = vec![(101, Some(("Hall".into(), Some(20.8), Some(100)))), (102, None)];
+        let mut now = before.clone();
+        now.sensors[0] = (101, Some(("Hall".into(), Some(20.9), Some(100))));
+        use super::super::sensors::{Battery, Info, Temperature};
+        assert_eq!(
+            before.changes(&now, "S"),
+            Changed::Paths(vec![
+                Path::Cluster(101, Battery::CLUSTER.id),
+                Path::Cluster(101, Info::CLUSTER.id),
+                Path::Cluster(101, Temperature::CLUSTER.id),
+            ])
+        );
     }
 
     #[test]

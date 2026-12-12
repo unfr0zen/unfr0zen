@@ -40,6 +40,8 @@ pub struct Bridge {
     /// The stand-in sensor, with -external-temperature (sensor/).
     pub sensor: OnceLock<Arc<crate::sensor::Sensor>>,
     sensor_endpoint: OnceLock<()>,
+    /// The paired sensors' slots offered since nestlocal started (sensor_slots).
+    sensor_slots: Mutex<std::collections::BTreeSet<u8>>,
     /// The home screen themes, with -themes (nlclient/theme.rs).
     themes: OnceLock<Arc<crate::nlclient::theme::Catalog>>,
     /// unfr0zen's versions and updates (update/).
@@ -96,6 +98,7 @@ impl Bridge {
             readings: Arc::default(),
             sensor: OnceLock::new(),
             sensor_endpoint: OnceLock::new(),
+            sensor_slots: Mutex::default(),
             themes: OnceLock::new(),
             updates: OnceLock::new(),
             occupancy: Arc::new(Occupancy::default()),
@@ -173,6 +176,31 @@ impl Bridge {
                 })
             })
             .collect()
+    }
+
+    /// The paired sensors that have a slot in the sensor selection (1 to
+    /// 254, kept while the sensor stays paired), by slot.
+    pub fn paired_sensor_slots(&self) -> Vec<(u8, PairedSensor)> {
+        let menu = self.paired_menu();
+        let mut slots: Vec<_> = self
+            .paired_sensors()
+            .into_iter()
+            .filter_map(|sensor| {
+                let slot = menu.choices.iter().find(|c| c.id == sensor.id && (1..=254).contains(&c.mode))?.mode;
+                Some((slot, sensor))
+            })
+            .collect();
+        slots.sort_by_key(|(slot, _)| *slot);
+        slots
+    }
+
+    /// Every slot a paired sensor has had since nestlocal started, ascending:
+    /// a Matter endpoint, once served, stays until restart, as a controller
+    /// drops a device whose endpoint goes.
+    pub fn sensor_slots(&self) -> Vec<u8> {
+        let mut slots = self.sensor_slots.lock().unwrap();
+        slots.extend(self.paired_sensor_slots().into_iter().map(|(slot, _)| slot));
+        slots.iter().copied().collect()
     }
 
     pub fn temperature_source(&self) -> Option<&'static str> {

@@ -25,6 +25,7 @@ mod netstore;
 mod ota;
 mod pairing;
 mod schedules;
+mod sensors;
 mod srp;
 mod theme_deploy;
 mod thermostat;
@@ -54,6 +55,7 @@ use rs_matter::dm::clusters::identify::{self, IdentifyAction, IdentifyHandler, I
 use rs_matter::dm::clusters::ota_req::{ClusterHandler as _, OtaRequestorHandler};
 // Every cluster's handler trait, for their CLUSTER constants.
 use rs_matter::dm::clusters::basic_info::BasicInfoConfig;
+use rs_matter::dm::clusters::decl::bridged_device_basic_information::{self, ClusterHandler as _};
 use rs_matter::dm::clusters::decl::fan_control::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::fixed_label::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::illuminance_measurement::ClusterHandler as _;
@@ -67,8 +69,8 @@ use rs_matter::dm::clusters::decl::thermostat::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::thermostat_user_interface_configuration::ClusterHandler as _;
 use rs_matter::dm::clusters::net_comm::{NetworkType, Networks};
 use rs_matter::dm::devices::{
-    DEV_TYPE_FAN, DEV_TYPE_LIGHT_SENSOR, DEV_TYPE_MODE_SELECT, DEV_TYPE_OCCUPANCY_SENSOR, DEV_TYPE_OTA_REQUESTOR,
-    DEV_TYPE_POWER_SOURCE, DEV_TYPE_ROOT_NODE, DEV_TYPE_THERMOSTAT,
+    DEV_TYPE_AGGREGATOR, DEV_TYPE_BRIDGED_NODE, DEV_TYPE_FAN, DEV_TYPE_LIGHT_SENSOR, DEV_TYPE_MODE_SELECT,
+    DEV_TYPE_OCCUPANCY_SENSOR, DEV_TYPE_OTA_REQUESTOR, DEV_TYPE_POWER_SOURCE, DEV_TYPE_ROOT_NODE, DEV_TYPE_THERMOSTAT,
 };
 use rs_matter::dm::endpoints;
 use rs_matter::dm::AttrChangeNotifier;
@@ -410,6 +412,8 @@ struct Shape {
     themes: bool,
     paired: bool,
     heat_pump: HeatPump,
+    /// The paired sensors' bridged endpoints (sensors.rs).
+    sensors: Vec<u16>,
 }
 
 impl Shape {
@@ -457,6 +461,7 @@ impl Shape {
             themes: nest.bridge.themes().is_some(),
             paired: nest.bridge.has_sensor_endpoint(),
             heat_pump: HeatPump::of(nest),
+            sensors: sensors::endpoints(nest),
         }
     }
 }
@@ -939,7 +944,7 @@ const THERMOSTAT_ENDPOINT: Endpoint<'static> = thermostat_endpoint!(Equipment::B
 
 /// The node's endpoints, ascending.
 fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'static>> {
-    let Shape { has_fan, equipment, hot_water, switches, themes, paired, heat_pump, boiler } = shape;
+    let Shape { has_fan, equipment, hot_water, switches, themes, paired, heat_pump, boiler, sensors } = shape;
     use extras::{BACKPLATE, BATTERY, EXTERNAL_TEMPERATURE, FAN, FAN_SCHEDULE, FAN_TIMER, TEMPERATURE_SOURCE};
     let mut endpoints = vec![
         if thread { THREAD_ROOT } else { ROOT },
@@ -1114,6 +1119,26 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
             endpoints.push(Endpoint::new(id, devices!(DEV_TYPE_TEMPERATURE_SENSOR), clusters));
         }
     }
+    if !sensors.is_empty() {
+        endpoints.push(Endpoint::new(
+            sensors::AGGREGATOR,
+            devices!(DEV_TYPE_AGGREGATOR),
+            clusters!(desc::DescHandler::CLUSTER),
+        ));
+    }
+    for &id in sensors {
+        endpoints.push(Endpoint::new(
+            id,
+            devices!(DEV_TYPE_TEMPERATURE_SENSOR, DEV_TYPE_BRIDGED_NODE, DEV_TYPE_POWER_SOURCE),
+            clusters!(
+                desc::DescHandler::CLUSTER,
+                identify::CLUSTER,
+                sensors::Info::CLUSTER,
+                sensors::Temperature::CLUSTER,
+                sensors::Battery::CLUSTER
+            ),
+        ));
+    }
     endpoints.sort_by_key(|e| e.id);
     endpoints
 }
@@ -1189,8 +1214,29 @@ fn data_model<'a>(
                 ),
             )
             .chain(
+                |e, c| e > sensors::AGGREGATOR && c == sensors::Info::CLUSTER.id,
+                Async(bridged_device_basic_information::HandlerAdaptor(sensors::Info {
+                    dataver: Dataver::new_rand(&mut rand),
+                    nest: nest.clone(),
+                })),
+            )
+            .chain(
+                |e, c| e > sensors::AGGREGATOR && c == sensors::Temperature::CLUSTER.id,
+                Async(temperature_measurement::HandlerAdaptor(sensors::Temperature {
+                    dataver: Dataver::new_rand(&mut rand),
+                    nest: nest.clone(),
+                })),
+            )
+            .chain(
+                |e, c| e > sensors::AGGREGATOR && c == sensors::Battery::CLUSTER.id,
+                Async(power_source::HandlerAdaptor(sensors::Battery {
+                    dataver: Dataver::new_rand(&mut rand),
+                    nest: nest.clone(),
+                })),
+            )
+            .chain(
                 |e, c| e != 0 && c == desc::DescHandler::CLUSTER.id,
-                Async(desc::DescHandler::new(Dataver::new_rand(&mut rand)).adapt()),
+                Async(desc::DescHandler::new_matching(Dataver::new_rand(&mut rand), &sensors::PARTS).adapt()),
             )
             .chain(
                 |e, c| e != 0 && c == identify::CLUSTER.id,
@@ -1896,6 +1942,37 @@ mod tests {
         ] {
             assert!(unit.apply(key, target).is_err());
         }
+    }
+
+    #[test]
+    fn each_paired_sensor_is_a_bridged_device_on_its_slots_endpoint() {
+        use crate::sensor::paired::offer;
+        use rs_matter::dm::clusters::desc::PartsMatcher;
+        let unit = nest(crate::fields! {}, crate::fields! {"can_heat" => true});
+        offer(&unit.bridge, &[("18B4300000000001", "Hall"), ("18B4300000000002", "Office")]);
+        let shape = Shape::of(&unit);
+        assert_eq!(shape.sensors, [101, 102]);
+        let endpoints = endpoints_for(&shape, false, false);
+        let endpoint = |id| endpoints.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(endpoint(sensors::AGGREGATOR).device_types[0].dtype, DEV_TYPE_AGGREGATOR.dtype);
+        let hall = endpoint(101);
+        assert!(hall.device_types.iter().any(|d| d.dtype == DEV_TYPE_BRIDGED_NODE.dtype));
+        assert!(hall.clusters.iter().any(|c| c.id == sensors::Info::CLUSTER.id));
+        assert_eq!(sensors::sensor(&unit, 102).unwrap().label, "Office");
+        // The parts of every endpoint but the root's, whose handler lists them all.
+        assert!(sensors::PARTS.matches(sensors::AGGREGATOR, 101));
+        assert!(!sensors::PARTS.matches(sensors::AGGREGATOR, extras::BACKPLATE));
+        assert!(!sensors::PARTS.matches(sensors::AGGREGATOR, sensors::AGGREGATOR));
+        assert!(!sensors::PARTS.matches(THERMOSTAT, 101), "only the aggregator has parts");
+        assert!(!sensors::PARTS.matches(101, 102));
+        // A sensor gone keeps its endpoint, unreachable, and the next one still grows the node.
+        offer(&unit.bridge, &[("18B4300000000002", "Office")]);
+        let without = Shape::of(&unit);
+        assert_eq!(without.sensors, [101, 102]);
+        assert!(sensors::sensor(&unit, 101).is_none());
+        offer(&unit.bridge, &[("18B4300000000002", "Office"), ("18B4300000000003", "Hall")]);
+        assert!(shape.grows_into(&Shape::of(&unit), false, false));
+        assert_eq!(Shape::of(&unit).sensors, [101, 102, 103]);
     }
 
     #[test]
