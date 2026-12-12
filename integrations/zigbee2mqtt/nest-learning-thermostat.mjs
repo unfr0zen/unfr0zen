@@ -69,6 +69,9 @@
 //   58  light                   Illuminance Measurement (gen 3): 0 is under 1 lx
 //   59  approach                Binary Input (gen 1, the one with a proximity sensor): someone close to the
 //                               unit in the last 15 minutes
+//   101-240  paired sensors     each paired Nest Temperature Sensor, on 100 + its slot in the sensor
+//                               selection: Basic (its name as LocationDescription, its serial number),
+//                               Power Configuration's battery percentage and Temperature Measurement
 //
 // The temperature lock itself is Thermostat User Interface Configuration's
 // keypad lockout (0 off, 1 on), which takes a PIN set first: four digits,
@@ -159,6 +162,8 @@ const HOT_WATER_BOOST_MAX_MINUTES = 120;
 const TEMPERATURE_SOURCE = 28;
 const MOTION_SENSOR = 57;
 const LIGHT = 58;
+// A paired Nest Temperature Sensor's endpoint: this plus its slot.
+const SENSOR_ENDPOINTS = 100;
 const SWITCHES = {
   auto_schedule: 10,
   home_away_assist: 11,
@@ -766,6 +771,37 @@ const nest = {
     },
   },
   // MeasuredValue is 10000 log10(lux) + 1; 0 too dark to measure, 0xffff none.
+  // Each paired sensor's temperature and battery, on its own endpoint.
+  sensor_temperature: {
+    cluster: "msTemperatureMeasurement",
+    type: ["attributeReport", "readResponse"],
+    convert: (model, msg) => {
+      const value = msg.data.measuredValue;
+      if (msg.endpoint.ID > SENSOR_ENDPOINTS && value !== undefined) {
+        return { [`${sensorKey(msg.endpoint)}_temperature`]: value === -32768 ? null : value / 100 };
+      }
+    },
+  },
+  sensor_battery: {
+    cluster: "genPowerCfg",
+    type: ["attributeReport", "readResponse"],
+    convert: (model, msg) => {
+      const value = msg.data.batteryPercentageRemaining;
+      if (msg.endpoint.ID > SENSOR_ENDPOINTS && value !== undefined) {
+        return { [`${sensorKey(msg.endpoint)}_battery`]: value === 0xff ? null : value / 2 };
+      }
+    },
+  },
+  // The thermostat's own battery: a paired sensor's is its own.
+  battery: {
+    cluster: "genPowerCfg",
+    type: ["attributeReport", "readResponse"],
+    convert: (model, msg, publish, options, meta) => {
+      if (msg.endpoint.ID === THERMOSTAT) {
+        return fz.battery.convert(model, msg, publish, options, meta);
+      }
+    },
+  },
   light: {
     cluster: "msIlluminanceMeasurement",
     type: ["attributeReport", "readResponse"],
@@ -850,13 +886,14 @@ const nest = {
     },
   },
   // Basic's SerialNumber (0x000d), the serial MQTT and Matter report, for
-  // Home Assistant to tell the same unit over each.
+  // Home Assistant to tell the same unit over each: endpoint 1's, as a
+  // paired sensor's endpoint has its own.
   serial: {
     cluster: "genBasic",
     type: ["attributeReport", "readResponse"],
     convert: (model, msg) => {
       const serial = msg.data.serialNumber ?? msg.data[SERIAL_NUMBER];
-      if (typeof serial === "string" && serial) {
+      if (msg.endpoint.ID === THERMOSTAT && typeof serial === "string" && serial) {
         return { serial_number: serial };
       }
     },
@@ -1382,6 +1419,20 @@ const set = {
   },
 };
 
+/** The paired sensors' endpoints. */
+function sensorEndpoints(device) {
+  if (isDummyDevice(device)) {
+    return [];
+  }
+  return device.endpoints.filter(
+    (endpoint) =>
+      endpoint.ID > SENSOR_ENDPOINTS && endpoint.ID <= 240 && endpoint.supportsInputCluster("msTemperatureMeasurement"),
+  );
+}
+
+/** A paired sensor's state keys start with this. */
+const sensorKey = (endpoint) => `sensor_${endpoint.ID - SENSOR_ENDPOINTS}`;
+
 /** Whether the unit has an endpoint, or a cluster on it (all, for the docs' dummy device). */
 function has(device, id, cluster) {
   if (isDummyDevice(device)) {
@@ -1414,7 +1465,7 @@ const definition = {
     fz.thermostat,
     fz.fan,
     fz.humidity,
-    fz.battery,
+    nest.battery,
     fz.hvac_user_interface,
     nest.preset,
     nest.hold,
@@ -1426,6 +1477,8 @@ const definition = {
     nest.backplate,
     nest.motion,
     nest.light,
+    nest.sensor_temperature,
+    nest.sensor_battery,
     nest.paired_sensor,
     nest.outputs,
     nest.heat_pump,
@@ -1868,6 +1921,27 @@ const definition = {
           .withDescription("Version of the signed theme installation protocol"),
       );
     }
+    for (const endpoint of sensorEndpoints(device)) {
+      const key = sensorKey(endpoint);
+      const name = endpoint.getClusterAttributeValue("genBasic", "locationDesc") || key.replace("_", " ");
+      const serial = endpoint.getClusterAttributeValue("genBasic", "serialNumber");
+      const sensor = `the paired Nest Temperature Sensor ${name}${serial ? ` (${serial})` : ""}`;
+      result.push(
+        e
+          .numeric(`${key}_temperature`, ea.STATE)
+          .withLabel(`${name} temperature`)
+          .withUnit("°C")
+          .withHomeAssistant({ deviceClass: "temperature", name: `${name} temperature` })
+          .withDescription(`Temperature at ${sensor}; null while it is silent`),
+        e
+          .numeric(`${key}_battery`, ea.STATE)
+          .withLabel(`${name} battery`)
+          .withUnit("%")
+          .withCategory("diagnostic")
+          .withHomeAssistant({ deviceClass: "battery", name: `${name} battery` })
+          .withDescription(`Battery of ${sensor}`),
+      );
+    }
     return result;
   },
   meta: {
@@ -1996,6 +2070,19 @@ const definition = {
     // kept the 0x81 earlier firmware gave, which it can't name.
     await device.getEndpoint(THERMOSTAT).read("genBasic", ["powerSource"]);
     await readSerial(device.getEndpoint(THERMOSTAT));
+    // The paired sensors report unbound; their names label the exposes. A
+    // sensor's read failing leaves the rest of the configuration to run.
+    for (const endpoint of sensorEndpoints(device)) {
+      for (const [cluster, attributes] of [
+        ["genBasic", ["locationDesc", "serialNumber"]],
+        ["msTemperatureMeasurement", ["measuredValue"]],
+        ["genPowerCfg", ["batteryPercentageRemaining"]],
+      ]) {
+        await endpoint
+          .read(cluster, attributes)
+          .catch((error) => logger.debug(`Sensor ${endpoint.ID} ${cluster} read: ${error}`, "zhc:nest"));
+      }
+    }
     await report(BACKPLATE, "msTemperatureMeasurement", ["measuredValue"]);
     // The unit reports to the coordinator bound or not, and its binding
     // table (16 entries) is about full: the rest are only read.

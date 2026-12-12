@@ -193,6 +193,12 @@ const LOCK_HIGH_ENDPOINT: u8 = 55;
 const MOTION_ENDPOINT: u8 = 57;
 const LIGHT_ENDPOINT: u8 = 58;
 const APPROACH_ENDPOINT: u8 = 59;
+/// The paired sensor in slot N of the sensor selection is on endpoint
+/// SENSOR_ENDPOINTS + N, for slots 1 to 140: Basic (its name as
+/// LocationDescription, cut to 16 bytes, and its serial number), Power
+/// Configuration's battery percentage and Temperature Measurement.
+const SENSOR_ENDPOINTS: u8 = 100;
+const SENSOR_BASIC_ATTRIBUTES: &[u16] = &[0x0000, 0x0004, 0x0005, 0x000D, 0x0010];
 const STAGE_ENDPOINTS: u8 = 30;
 
 /// The switches, by endpoint: their bucket field and description.
@@ -307,7 +313,7 @@ const CELSIUS: u16 = 62;
 const NO_UNITS: u16 = 95;
 
 /// An endpoint: its number, device type and server clusters.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Endpoint {
     pub id: u8,
     pub device: u16,
@@ -476,6 +482,11 @@ impl Nest {
                 clusters: vec![BINARY_INPUT],
             });
         }
+        for (slot, _) in bridge.paired_sensor_slots() {
+            if let Some(id) = SENSOR_ENDPOINTS.checked_add(slot).filter(|&id| id <= 240) {
+                endpoints.push(Endpoint { id, device: TEMPERATURE_SENSOR, clusters: vec![BASIC, POWER, TEMPERATURE] });
+            }
+        }
         endpoints.push(Endpoint { id: MOTION_ENDPOINT, device: OCCUPANCY_SENSOR, clusters: vec![OCCUPANCY] });
         if crate::device::current().light {
             endpoints.push(Endpoint { id: LIGHT_ENDPOINT, device: LIGHT_SENSOR, clusters: vec![ILLUMINANCE] });
@@ -494,12 +505,21 @@ impl Nest {
 
     /// Add endpoints as they become available. Keep served endpoints until restart.
     pub fn grown(&self) -> Option<Vec<Endpoint>> {
-        let now = Nest::new(self.bridge.clone()).endpoints;
+        let mut now = Nest::new(self.bridge.clone()).endpoints;
+        // A sensor no longer paired keeps its endpoint, without readings, until restart.
+        let gone: Vec<Endpoint> = self
+            .endpoints
+            .iter()
+            .filter(|e| e.id > SENSOR_ENDPOINTS && !now.iter().any(|n| n.id == e.id))
+            .cloned()
+            .collect();
+        now.extend(gone);
         let kept = self
             .endpoints
             .iter()
             .all(|e| now.iter().any(|n| n.id == e.id && e.clusters.iter().all(|c| n.clusters.contains(c))));
-        (kept && now != self.endpoints).then_some(now)
+        let same = now.len() == self.endpoints.len() && now.iter().all(|n| self.endpoints.contains(n));
+        (kept && !same).then_some(now)
     }
 
     /// Seconds until the running hot water boost's length (endpoint 44)
@@ -518,6 +538,8 @@ impl Nest {
         for e in &self.endpoints {
             for &cluster in &e.clusters {
                 let attributes: &'static [u16] = match cluster {
+                    BASIC if e.id > SENSOR_ENDPOINTS => continue,
+                    POWER if e.id > SENSOR_ENDPOINTS => &[0x0021],
                     THERMOSTAT => &[
                         0x0000, 0x0001, 0x0002, 0x0011, 0x0012, 0x0013, 0x0014, 0x001B, 0x001C, 0x0023, 0x0024, 0x0025,
                         0x0029,
@@ -543,6 +565,32 @@ impl Nest {
 
     fn view(&self) -> View {
         view(&self.bridge)
+    }
+
+    /// A paired sensor's endpoint (SENSOR_ENDPOINTS). One whose sensor is
+    /// gone reads as unknown: no name or serial, no temperature or battery.
+    fn paired_sensor(&self, endpoint: u8, cluster: u16, attribute: u16) -> Option<Value> {
+        let slot = endpoint - SENSOR_ENDPOINTS;
+        let sensor = self.bridge.paired_sensor_slots().into_iter().find(|(s, _)| *s == slot).map(|(_, s)| s);
+        let reading = sensor.as_ref().and_then(|s| s.reading);
+        Some(match (cluster, attribute) {
+            (BASIC, 0x0000) => Value::U8(3),
+            (BASIC, 0x0004) => Value::Str("Google Nest".into()),
+            (BASIC, 0x0005) => Value::Str("Nest Temperature Sensor".into()),
+            (BASIC, 0x000D) => Value::Str(sensor.map(|s| s.id).unwrap_or_default()),
+            (BASIC, 0x0010) => {
+                Value::Str(sensor.map_or(String::new(), |s| s.label[..s.label.floor_char_boundary(16)].into()))
+            }
+            // Percent, in halves.
+            (POWER, 0x0021) => {
+                let percent = reading.and_then(|r| r.battery).and_then(|b| u8::try_from(b.clamp(0, 100)).ok());
+                Value::U8(percent.map_or(0xFF, |p| p * 2))
+            }
+            (TEMPERATURE, 0x0000) => Value::I16(reading.map_or(NONE, |r| centi(r.temperature))),
+            (TEMPERATURE, 0x0001) => Value::I16(-2000),
+            (TEMPERATURE, 0x0002) => Value::I16(6000),
+            _ => return None,
+        })
     }
 
     fn has(&self, endpoint: u8, cluster: u16) -> bool {
@@ -1208,6 +1256,8 @@ impl Clusters for Nest {
             return None;
         }
         Some(match cluster {
+            BASIC if endpoint > SENSOR_ENDPOINTS => SENSOR_BASIC_ATTRIBUTES,
+            POWER if endpoint > SENSOR_ENDPOINTS => &[0x0021],
             BASIC => BASIC_ATTRIBUTES,
             POWER => &[0x0020, 0x0021],
             IDENTIFY => &[0x0000],
@@ -1242,6 +1292,9 @@ impl Clusters for Nest {
     }
 
     fn read(&self, endpoint: u8, cluster: u16, attribute: u16) -> Option<Value> {
+        if endpoint > SENSOR_ENDPOINTS {
+            return self.paired_sensor(endpoint, cluster, attribute);
+        }
         match (cluster, attribute) {
             (BASIC, 0x0000) => Some(Value::U8(3)), // ZCL version
             (BASIC, 0x0001) => Some(Value::U8(1)), // application version
@@ -1456,6 +1509,34 @@ mod tests {
             n.write(THERMOSTAT_ENDPOINT, THEME_INSTALL, THEME_RESPONSE, Value::Octets(vec![])),
             status::READ_ONLY
         );
+    }
+
+    #[test]
+    fn each_paired_sensor_has_an_endpoint_of_its_own_until_restart() {
+        use crate::nlclient::eventlog::Reader;
+        use crate::sensor::paired::offer;
+        let mut n = nest(fields! {}, fields! {});
+        offer(&n.bridge, &[("18B4300000000001", "Living room by the window"), ("18B4300000000002", "Office")]);
+        n.endpoints = n.grown().unwrap();
+        assert!(n.has(101, TEMPERATURE) && n.has(102, POWER) && n.has(102, BASIC));
+        assert_eq!(n.read(101, BASIC, 0x000D), Some(Value::Str("18B4300000000001".into())));
+        assert_eq!(n.read(101, BASIC, 0x0010), Some(Value::Str("Living room by t".into())));
+        assert_eq!(n.read(101, TEMPERATURE, 0x0000), Some(Value::I16(NONE)), "no reading yet");
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S");
+        n.bridge
+            .readings
+            .line(&format!("{now} KR1Data \"kryptonite.18B4300000000001\" 20.8 20.8 20.8 20.8 20.8 87 9 -71"));
+        assert_eq!(n.read(101, TEMPERATURE, 0x0000), Some(Value::I16(2080)));
+        assert_eq!(n.read(101, POWER, 0x0021), Some(Value::U8(174)));
+        assert!(n.reported().contains(&(101, POWER, &[0x0021][..])));
+        assert!(!n.reported().iter().any(|&(e, c, _)| e == 101 && c == BASIC), "nothing of Basic reported");
+        assert_eq!(n.read(THERMOSTAT_ENDPOINT, BASIC, 0x000D), Some(Value::Str(n.bridge.serial.clone())));
+        // A sensor removed keeps its endpoint, which reports it unknown.
+        offer(&n.bridge, &[("18B4300000000002", "Office")]);
+        assert!(n.grown().is_none());
+        assert_eq!(n.read(101, TEMPERATURE, 0x0000), Some(Value::I16(NONE)));
+        assert_eq!(n.read(101, POWER, 0x0021), Some(Value::U8(0xFF)));
+        assert_eq!(n.read(101, BASIC, 0x0010), Some(Value::Str(String::new())));
     }
 
     #[test]
