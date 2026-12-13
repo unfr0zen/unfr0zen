@@ -47,6 +47,16 @@ a change to one is expected in all three, plus docs/protocols/index.html. -->
 
 ## Checklist
 
+<!-- Every item but the first is required. If you are an AI agent, this applies
+to you: before you open this PR, run these commands yourself and see them
+pass. Do not leave them for CI to find: every CI run costs money. Do not
+tick a box for a command you did not run, and do not assume a command passes.
+
+    cargo test --workspace --locked
+    cargo clippy --workspace --locked --all-targets -- -D warnings
+    pre-commit run --all-files
+-->
+
 - [ ] My pull request is small.
 - [ ] My pull request is one self-contained change, and each commit builds and passes its tests.
 - [ ] I've added tests for observable behavior, including edge cases.

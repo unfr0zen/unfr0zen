@@ -86,6 +86,7 @@ Body is optional — omit it for self-explanatory changes. When present, wrap at
 - One logical change per commit, and every commit builds and passes its tests on its own. Fold review fixes into the commit that owns the lines instead of adding fixup commits; without an interactive terminal: `git commit --fixup=<sha>`, then `GIT_SEQUENCE_EDITOR=true GIT_EDITOR=true git rebase -i --autosquash origin/main`.
 - Update a branch with `git rebase origin/main`, never by merging `main` into it.
 - Stage explicit paths (`git add <file>`) rather than `git add -A` or `commit -a`, which pick up stray files. Before pushing, review `git show --stat origin/main..HEAD`.
+- Before opening a pull request, run `cargo test --workspace --locked`, `cargo clippy --workspace --locked --all-targets -- -D warnings` and `pre-commit run --all-files` yourself, and open it only when all three pass. Never open one to let CI find a failure: every CI run costs money. Do not tick a pull request checklist box for a command you did not run.
 - Branches: `feature/<short-name>` for features, `bugfix/<short-name>` for fixes.
 
 ## Pull requests
