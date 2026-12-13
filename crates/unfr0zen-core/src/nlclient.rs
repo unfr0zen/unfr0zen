@@ -1,6 +1,7 @@
 //! Build the native account-screen replacement from the unit's own ELF.
 //! Keep hash-guarded byte edits as an undo journal for rollback and upgrades.
 mod arm;
+pub mod band;
 pub mod builder;
 pub mod dark_theme;
 pub mod discovery;
