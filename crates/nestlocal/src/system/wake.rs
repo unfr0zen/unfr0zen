@@ -415,7 +415,9 @@ fn release_when_idle(bus: zbus::Connection, matter: bool, ready: Arc<AtomicBool>
             if !ready.load(Ordering::SeqCst) {
                 return;
             }
-            let reason = if sleep_blocked(matter, true, crate::matter::sleep_blocked()) {
+            let reason = if matter && crate::matter::exchange_open() {
+                Some("an open Matter exchange")
+            } else if sleep_blocked(matter, true, crate::matter::sleep_blocked()) {
                 Some("Matter commissioning or Thread")
             } else {
                 holder()

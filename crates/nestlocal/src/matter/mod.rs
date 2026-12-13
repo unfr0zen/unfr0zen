@@ -243,13 +243,22 @@ pub fn failed(_reason: String) -> Error {
 
 // Stay awake until the service is operational and its pairing window is closed.
 static SLEEP_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+// An open exchange (a request, a report and its retransmits) holds the unit
+// up: asleep halfway through, it answers nothing.
+static EXCHANGE_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static THREAD_REQUIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn sleep_blocked() -> bool {
     SLEEP_BLOCKED.load(std::sync::atomic::Ordering::SeqCst)
         || ble::sleep_blocked()
         || ota::busy()
+        || exchange_open()
         || (THREAD_REQUIRED.load(std::sync::atomic::Ordering::SeqCst) && !crate::system::thread_sleep::ready())
+}
+
+/// Whether a Matter exchange is open, which holds the unit awake.
+pub fn exchange_open() -> bool {
+    EXCHANGE_OPEN.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// The max interval granted to every subscription: the spec's publisher limit,
@@ -272,12 +281,20 @@ pub fn start(settings: Settings, bridge: Arc<Bridge>) {
             std::thread::sleep(Duration::from_secs(5));
         }
         let changes = watch_changes(&nest.bridge);
+        // Wakes a sleeping unit for its next keep-alive report: the unit's
+        // timers stop while it sleeps (timer.rs), and WakeUp resumes them.
+        let alarm =
+            crate::system::wake::Alarm::new().map_err(|e| logf!("matter: no wake for keep-alive reports: {e}")).ok();
         let mut wait = RESTART_WAIT;
         loop {
             let started = std::time::Instant::now();
-            let result = run(&settings, nest.clone(), &changes);
+            let result = run(&settings, nest.clone(), &changes, alarm.as_ref());
             // Not operational again until the next run says so.
             SLEEP_BLOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
+            EXCHANGE_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+            if let Some(alarm) = &alarm {
+                let _ = alarm.set(None);
+            }
             if started.elapsed() >= RESTART_WAIT_MAX {
                 wait = RESTART_WAIT;
             }
@@ -375,12 +392,40 @@ fn leak(s: String) -> &'static str {
 
 /// Serves the unit until an error, or until its equipment changes the node
 /// (true).
-fn run(settings: &Settings, nest: Arc<Nest>, changes: &Changes) -> Result<bool, Error> {
+fn run(
+    settings: &Settings,
+    nest: Arc<Nest>,
+    changes: &Changes,
+    alarm: Option<&crate::system::wake::Alarm>,
+) -> Result<bool, Error> {
     if settings.thread {
-        run_network(settings, nest, changes, thread::ThreadNetworks::new(), thread::Controller::default())
+        run_network(settings, nest, changes, alarm, thread::ThreadNetworks::new(), thread::Controller::default())
     } else {
-        run_network(settings, nest, changes, wifi::WifiNetworks::new(), wifi::Controller::default())
+        run_network(settings, nest, changes, alarm, wifi::WifiNetworks::new(), wifi::Controller::default())
     }
+}
+
+/// Woken this long before rs-matter's keep-alive deadline, shortly before
+/// the earliest subscription's max interval runs out.
+const KEEP_ALIVE_LEAD: Duration = Duration::from_secs(2);
+
+/// The wall-clock time to wake at, seconds since 1970, for a keep-alive due
+/// in `due_in`.
+fn keep_alive_wake(due_in: Option<Duration>, unix_now: f64) -> Option<f64> {
+    due_in.map(|due_in| unix_now + due_in.saturating_sub(KEEP_ALIVE_LEAD).as_secs_f64())
+}
+
+/// Whether the alarm has to move from `armed` to `wake`: the same deadline
+/// read a moment later leaves it.
+fn alarm_moved(armed: Option<f64>, wake: Option<f64>) -> bool {
+    match (armed, wake) {
+        (Some(armed), Some(wake)) => (armed - wake).abs() > 1.0,
+        (armed, wake) => armed.is_some() != wake.is_some(),
+    }
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
 /// Before the interaction model starts, nothing is subscribed.
@@ -560,6 +605,7 @@ fn run_network<C: NetworkController>(
     settings: &Settings,
     nest: Arc<Nest>,
     changes: &Changes,
+    alarm: Option<&crate::system::wake::Alarm>,
     networks: C::Store,
     controller: C,
 ) -> Result<bool, Error> {
@@ -744,6 +790,8 @@ fn run_network<C: NetworkController>(
         let mut outcome: Option<attempt::Outcome> = None;
         // The settings menu asks before forgetting a controller only when there is one.
         let mut published_paired = None;
+        // The keep-alive wake the alarm is set for, seconds since 1970.
+        let mut armed = None;
         loop {
             if ble_ready != ble::ready() {
                 ble_ready = ble::ready();
@@ -853,6 +901,20 @@ fn run_network<C: NetworkController>(
                 attempt.is_some() || !matches!(matter.comm_window_state(), CommWindowState::Closed),
                 std::sync::atomic::Ordering::SeqCst,
             );
+            EXCHANGE_OPEN.store(matter.is_icd_busy(), std::sync::atomic::Ordering::SeqCst);
+            if let Some(alarm) = alarm {
+                let due = rs_matter::dm::ImStats::next_keep_alive_at(&im);
+                let wake = keep_alive_wake(
+                    due.map(|due| due.saturating_duration_since(rs_matter::utils::timers::Instant::now()).into()),
+                    unix_now(),
+                );
+                if alarm_moved(armed, wake) {
+                    match alarm.set(wake) {
+                        Ok(()) => armed = wake,
+                        Err(e) => logf!("matter: cannot set the keep-alive wake: {e}"),
+                    }
+                }
+            }
             let paired = pairing::has_committed_fabrics(&matter, &kv)?;
             if published_paired != Some(paired) {
                 match crate::nlclient::settings_ui::publish("matter.paired", if paired { b"1" } else { b"0" }) {
@@ -1620,6 +1682,25 @@ impl log::Log for Log {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_keep_alive_wake_comes_a_little_before_the_deadline() {
+        assert_eq!(keep_alive_wake(Some(Duration::from_secs(3597)), 1000.0), Some(1000.0 + 3595.0));
+        assert_eq!(
+            keep_alive_wake(Some(Duration::from_secs(1)), 1000.0),
+            Some(1000.0),
+            "due sooner than the lead: now"
+        );
+        assert_eq!(keep_alive_wake(None, 1000.0), None, "no subscription: no wake");
+    }
+
+    #[test]
+    fn the_alarm_moves_only_when_the_wake_does() {
+        assert!(!alarm_moved(Some(5000.0), Some(5000.4)), "the same deadline read a moment later");
+        assert!(alarm_moved(Some(5000.0), Some(5030.0)), "a report went out: the next is later");
+        assert!(alarm_moved(None, Some(5000.0)) && alarm_moved(Some(5000.0), None));
+        assert!(!alarm_moved(None, None));
+    }
     use crate::cloud::json::Fields;
     use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
     use rs_matter::dm::{
