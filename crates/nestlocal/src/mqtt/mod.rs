@@ -192,6 +192,12 @@ impl Bridge {
             }
         });
         let bridge = Arc::downgrade(self);
+        self.band.on_change(move || {
+            if let Some(bridge) = bridge.upgrade() {
+                bridge.publish_state();
+            }
+        });
+        let bridge = Arc::downgrade(self);
         self.power.on_change(move || {
             if let Some(bridge) = bridge.upgrade() {
                 bridge.publish_state();
@@ -627,7 +633,8 @@ impl Bridge {
     }
 
     /// The state, with what no bucket holds: what the front sensors saw, the
-    /// brightness the unit shows, outside power and the stand-in sensor.
+    /// brightness the unit shows, the maintenance band in force, outside
+    /// power and the stand-in sensor.
     fn shown(&self, dev: &Fields, sh: &Fields) -> Fields {
         let mut shown = self.state(dev, sh);
         if let Some((heat, cool)) = eco_targets(&shown) {
@@ -662,6 +669,13 @@ impl Bridge {
         let (brightness, automatic) = crate::nlclient::brightness::reported(dev, self.brightness.shown());
         shown.insert("screen_brightness".into(), brightness.map_or(Value::Null, Value::from));
         shown.insert("screen_brightness_auto".into(), automatic.into());
+        if self.band.offered() {
+            for side in crate::nlclient::band::Side::ALL {
+                let (band, learned) = crate::nlclient::band::reported(dev, side, self.band.shown());
+                shown.insert(side.command().into(), band.map_or(Value::Null, Value::from));
+                shown.insert(side.auto_command().into(), learned.into());
+            }
+        }
         shown.insert("external_power".into(), self.power.external().map_or(Value::Null, Value::from));
         if let Some(sensor) = self.sensor.get() {
             shown.insert("external_temperature".into(), sensor.reading().map_or(Value::Null, Value::from));

@@ -1,5 +1,6 @@
 //! Integration with nlclient's settings, display and event log.
 
+pub(crate) mod band;
 pub(crate) mod brightness;
 pub(crate) mod doom;
 pub(crate) mod eventlog;

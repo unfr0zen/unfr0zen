@@ -343,6 +343,7 @@ fn every_entity_reads_the_state_and_commands_what_commands_take() {
         0,
         true,
     );
+    b.band.set_shown(Some(crate::nlclient::band::Shown { heat: Some(0.39), cool: Some(0.28) }));
     b.announce(&dev, &sh);
     let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
     let s = b.shown(&dev, &sh);
@@ -382,6 +383,7 @@ fn every_entity_reads_the_state_and_commands_what_commands_take() {
                     "temperature_scale" => "F",
                     "target_humidity" => "40",
                     "screen_timeout" | "screen_brightness" => "60",
+                    "heat_band" | "cool_band" => "0.2",
                     "clear_schedule" | "wake_screen" | "motion" => "PRESS",
                     n if n.ends_with("_enabled") => "ON",
                     "away_temperature_high" => "28",
@@ -459,6 +461,58 @@ fn the_themes_are_a_select_whose_options_follow_the_folder() {
     assert_eq!(config["options"], json!(["Stock"]));
     assert_eq!(s["theme"], json!("Stock"));
     assert!(config["options"].as_array().unwrap().contains(&s["theme"]));
+}
+
+#[test]
+fn the_maintenance_band_is_offered_for_each_side_the_unit_does_once_it_takes_one() {
+    use crate::nlclient::band::{Shown, Side};
+    let b = test_bridge();
+    let (dev, mut sh) = everything();
+    b.store.merge("device.S", &dev, 0, 0, true);
+    let announced = |b: &Bridge, sh: &Fields| {
+        *b.mqtt.announced.lock().unwrap() = None;
+        b.announce(&dev, sh);
+        let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
+        configs.keys().filter(|topic| topic.contains("_band")).cloned().collect::<Vec<_>>()
+    };
+    assert!(announced(&b, &sh).is_empty(), "nlclient not set up to take a band");
+    assert!(!b.shown(&dev, &sh).contains_key("heat_band"));
+    assert!(b.apply("test", "heat_band", "0.28").is_err(), "nor a band set for it");
+    assert!(!b.store.get("device.S").unwrap().value.contains_key(Side::Heat.field()));
+
+    b.band.set_shown(Some(Shown { heat: Some(0.39), cool: None }));
+    assert_eq!(
+        announced(&b, &sh),
+        [
+            "homeassistant/number/nestlocal_s/cool_band/config",
+            "homeassistant/number/nestlocal_s/heat_band/config",
+            "homeassistant/switch/nestlocal_s/cool_band_auto/config",
+            "homeassistant/switch/nestlocal_s/heat_band_auto/config",
+        ]
+    );
+    sh.insert("can_cool".into(), false.into());
+    assert_eq!(
+        announced(&b, &sh),
+        ["homeassistant/number/nestlocal_s/heat_band/config", "homeassistant/switch/nestlocal_s/heat_band_auto/config"]
+    );
+
+    // Auto: the band in force, while there is one.
+    let state = |b: &Bridge| {
+        let s = b.shown(&b.store.get("device.S").unwrap().value, &sh);
+        [&s["heat_band"], &s["heat_band_auto"], &s["cool_band"], &s["cool_band_auto"]].map(Value::clone)
+    };
+    assert_eq!(state(&b), [json!(0.39), json!(true), Value::Null, json!(true)]);
+    // Set: the band set, applied or not.
+    b.apply("test", "heat_band", "0.2").unwrap();
+    assert_eq!(state(&b), [json!(0.2), json!(false), Value::Null, json!(true)]);
+    let dev = b.store.get("device.S").unwrap().value;
+    assert_eq!((&dev[Side::Heat.field()], &dev[Side::Heat.auto_field()]), (&json!(0.2), &json!(false)));
+    // Leaving auto keeps the band in force.
+    b.apply("test", "cool_band_auto", "ON").unwrap();
+    b.band.set_shown(Some(Shown { heat: Some(0.2), cool: Some(0.28) }));
+    b.apply("test", "cool_band_auto", "OFF").unwrap();
+    assert_eq!(state(&b), [json!(0.2), json!(false), json!(0.28), json!(false)]);
+    assert!(b.apply("test", "heat_band", "0.9").is_err());
 }
 
 #[test]

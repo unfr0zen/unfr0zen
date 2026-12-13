@@ -18,7 +18,7 @@ mod zigbee;
 use nestlocal::device;
 
 use cloud::{liveness, store, structure, weather};
-use nlclient::{brightness, doom, eventlog, screen, settings_ui, theme};
+use nlclient::{band, brightness, doom, eventlog, screen, settings_ui, theme};
 use system::{clock, entropy, logger, network, power, wake};
 use thermostat::{bridge, heatlink, motion, naming};
 use update::scratch;
@@ -289,10 +289,11 @@ async fn run(config: flags::Config) {
         }
     }
     // nestlocal.init holds nlclient back until here; its first commit takes
-    // the screen timeout and brightness.
+    // the screen timeout, brightness and maintenance band.
     if std::fs::create_dir_all(settings_ui::DIR).is_ok() {
         screen::republish(&store, &config.serial);
         brightness::republish(&store, &config.serial);
+        band::republish(&store, &config.serial);
         let _ = std::fs::write(std::path::Path::new(settings_ui::DIR).join(NLCLIENT_MAY_START), b"");
     }
     // Before anything looks a name up: until it has read connman's services,
@@ -361,6 +362,10 @@ async fn run(config: flags::Config) {
             let _ = bridge.motion.set(Arc::new(motion::Motion::new(uart)));
         }
         brightness::watch(bridge.brightness.clone());
+        if config.maintenance_band {
+            bridge.band.offer();
+            band::watch(bridge.band.clone());
+        }
         power::watch(bridge.power.clone());
         bridge.wake_for_boost();
     }

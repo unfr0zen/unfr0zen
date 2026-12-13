@@ -69,6 +69,13 @@
 //   58  light                   Illuminance Measurement (gen 3): 0 is under 1 lx
 //   59  approach                Binary Input (gen 1, the one with a proximity sensor): someone close to the
 //                               unit in the last 15 minutes
+//   60  heating band            Analog Output, °C, 0.17-0.83 (where the unit takes it, with heating): how far the
+//                               room may drift below the setpoint before heating runs again; writing it turns 61
+//                               off
+//   61  heating band auto       Binary Output (as 60): the unit picks the band itself
+//   62  cooling band            Analog Output, °C (as 60, with cooling): above the setpoint, before cooling runs
+//                               again; writing it turns 63 off
+//   63  cooling band auto       Binary Output (as 62)
 //   101-240  paired sensors     each paired Nest Temperature Sensor, on 100 + its slot in the sensor
 //                               selection: Basic (its name as LocationDescription, its serial number),
 //                               Power Configuration's battery percentage and Temperature Measurement
@@ -180,6 +187,8 @@ const SWITCHES = {
   aux_heat_lockout: 51,
   compressor_lockout: 52,
   emergency_heat_mode: 53,
+  heat_band_auto: 61,
+  cool_band_auto: 63,
 };
 // A heat pump's outdoor lockouts, °C, and Heat Pump Balance.
 const LOCKOUTS = { aux_heat_lockout_temperature: 48, compressor_lockout_temperature: 49 };
@@ -187,6 +196,9 @@ const HEAT_PUMP_BALANCE = 50;
 // The temperature lock's range, °C.
 const LOCK_RANGE = { temperature_lock_low: 54, temperature_lock_high: 55 };
 const LOCK_LIMITS = [4.5, 35];
+// The maintenance band of each side, °C.
+const BANDS = { heat_band: 60, cool_band: 62 };
+const BAND_LIMITS = [0.17, 0.83];
 const BALANCE_LEVELS = ["off", "max_comfort", "balanced", "max_savings"];
 // Label, icon, description.
 const SWITCH_LABELS = {
@@ -224,6 +236,16 @@ const SWITCH_LABELS = {
     "Emergency heat mode",
     "mdi:fire-alert",
     "Heats with the emergency heat alone; any other system mode ends it",
+  ],
+  heat_band_auto: [
+    "Heating band auto",
+    "mdi:auto-mode",
+    "The unit picks the band itself, learned on firmware 6.2 and later; off keeps heat_band",
+  ],
+  cool_band_auto: [
+    "Cooling band auto",
+    "mdi:auto-mode",
+    "The unit picks the band itself, learned on firmware 6.2 and later; off keeps cool_band",
   ],
 };
 const STATES = {
@@ -832,6 +854,16 @@ const nest = {
       }
     },
   },
+  bands: {
+    cluster: "genAnalogOutput",
+    type: ["attributeReport", "readResponse"],
+    convert: (model, msg) => {
+      const name = byEndpoint(BANDS, msg.endpoint.ID);
+      if (name && msg.data.presentValue !== undefined) {
+        return { [name]: Math.round(msg.data.presentValue * 100) / 100 };
+      }
+    },
+  },
   temperature_lock: {
     cluster: "hvacUserInterfaceCfg",
     type: ["attributeReport", "readResponse"],
@@ -1103,6 +1135,29 @@ const set = {
     },
     convertGet: async (entity, key, meta) => {
       await meta.device.getEndpoint(LOCK_RANGE[key]).read("genAnalogOutput", ["presentValue"]);
+    },
+  },
+  bands: {
+    key: Object.keys(BANDS),
+    // Zigbee2MQTT calls a converter once a message: this one writes every
+    // band the message sets, in hundredths, as the unit keeps them.
+    convertSet: async (entity, key, value, meta) => {
+      const given = Object.keys(BANDS).filter((name) => name === key || meta.message?.[name] !== undefined);
+      const state = {};
+      for (const name of given) {
+        const band = Math.round(Number(name === key ? value : meta.message[name]) * 100) / 100;
+        if (!Number.isFinite(band)) {
+          throw new Error(`${name}: expected a band, °C`);
+        }
+        state[name] = band;
+      }
+      for (const name of given) {
+        await meta.device.getEndpoint(BANDS[name]).write("genAnalogOutput", { presentValue: state[name] });
+      }
+      return { state };
+    },
+    convertGet: async (entity, key, meta) => {
+      await meta.device.getEndpoint(BANDS[key]).read("genAnalogOutput", ["presentValue"]);
     },
   },
   temperature_lock_pin: {
@@ -1483,6 +1538,7 @@ const definition = {
     nest.outputs,
     nest.heat_pump,
     nest.lock_range,
+    nest.bands,
     nest.temperature_lock,
     nest.inputs,
     nest.states,
@@ -1510,6 +1566,7 @@ const definition = {
     set.heat_pump,
     set.temperature_lock,
     set.temperature_lock_range,
+    set.bands,
     set.temperature_lock_pin,
     set.clear_schedule,
     set.heating_times,
@@ -1899,6 +1956,26 @@ const definition = {
         );
       }
     }
+    for (const [name, id] of Object.entries(BANDS)) {
+      if (has(device, id)) {
+        const [label, side, runs] =
+          name === "heat_band" ? ["Heating band", "below", "heating"] : ["Cooling band", "above", "cooling"];
+        result.push(
+          e
+            .numeric(name, ea.ALL)
+            .withLabel(label)
+            .withUnit("°C")
+            .withValueMin(BAND_LIMITS[0])
+            .withValueMax(BAND_LIMITS[1])
+            .withValueStep(0.01)
+            .withCategory("config")
+            .withHomeAssistant({ icon: "mdi:arrow-expand-vertical" })
+            .withDescription(
+              `How far the room may drift ${side} the setpoint before ${runs} runs again; setting it turns ${name}_auto off`,
+            ),
+        );
+      }
+    }
     for (const [name, id] of Object.entries(SWITCHES)) {
       if (has(device, id)) {
         const [label, icon, description] = SWITCH_LABELS[name];
@@ -2102,9 +2179,15 @@ const definition = {
       if (
         name.startsWith("hot_water") ||
         name.startsWith("screen_") ||
-        ["filter_reminder", "fan_schedule", "aux_heat_lockout", "compressor_lockout", "emergency_heat_mode"].includes(
-          name,
-        )
+        [
+          "filter_reminder",
+          "fan_schedule",
+          "aux_heat_lockout",
+          "compressor_lockout",
+          "emergency_heat_mode",
+          "heat_band_auto",
+          "cool_band_auto",
+        ].includes(name)
       ) {
         await read(id, "genBinaryOutput");
       } else {
@@ -2112,7 +2195,12 @@ const definition = {
       }
     }
     await read(HOT_WATER_BOOST, "genAnalogOutput");
-    for (const id of [...Object.values(LOCKOUTS), HEAT_PUMP_BALANCE, ...Object.values(LOCK_RANGE)]) {
+    for (const id of [
+      ...Object.values(LOCKOUTS),
+      HEAT_PUMP_BALANCE,
+      ...Object.values(LOCK_RANGE),
+      ...Object.values(BANDS),
+    ]) {
       await read(id, "genAnalogOutput");
     }
     for (const id of Object.values(INPUTS)) {

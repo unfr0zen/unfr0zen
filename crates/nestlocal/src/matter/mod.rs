@@ -341,6 +341,10 @@ fn watch_changes(bridge: &Bridge) -> Changes {
     bridge.brightness.on_change(move || {
         let _ = brightness.try_send(());
     });
+    let band = changed.clone();
+    bridge.band.on_change(move || {
+        let _ = band.try_send(());
+    });
     if let Some(themes) = bridge.themes() {
         let themes_changed = changed.clone();
         themes.on_change(move || {
@@ -457,6 +461,8 @@ struct Shape {
     themes: bool,
     paired: bool,
     heat_pump: HeatPump,
+    /// The maintenance band's endpoints (extras::bands).
+    bands: Vec<u16>,
     /// The paired sensors' bridged endpoints (sensors.rs).
     sensors: Vec<u16>,
 }
@@ -506,6 +512,7 @@ impl Shape {
             themes: nest.bridge.themes().is_some(),
             paired: nest.bridge.has_sensor_endpoint(),
             heat_pump: HeatPump::of(nest),
+            bands: extras::bands(nest),
             sensors: sensors::endpoints(nest),
         }
     }
@@ -1006,7 +1013,7 @@ const THERMOSTAT_ENDPOINT: Endpoint<'static> = thermostat_endpoint!(Equipment::B
 
 /// The node's endpoints, ascending.
 fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'static>> {
-    let Shape { has_fan, equipment, hot_water, switches, themes, paired, heat_pump, boiler, sensors } = shape;
+    let Shape { has_fan, equipment, hot_water, switches, themes, paired, heat_pump, bands, boiler, sensors } = shape;
     use extras::{BACKPLATE, BATTERY, EXTERNAL_TEMPERATURE, FAN, FAN_SCHEDULE, FAN_TIMER, TEMPERATURE_SOURCE};
     let mut endpoints = vec![
         if thread { THREAD_ROOT } else { ROOT },
@@ -1153,6 +1160,13 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
             clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, Light::CLUSTER, Labels::CLUSTER),
         ));
     }
+    for &id in bands {
+        endpoints.push(Endpoint::new(
+            id,
+            devices!(DEV_TYPE_MODE_SELECT),
+            clusters!(desc::DescHandler::CLUSTER, Screen::CLUSTER, Labels::CLUSTER),
+        ));
+    }
     let selects = [
         (extras::RADIANT_DURATION, boiler.radiant_duration),
         (extras::DHW_TARGET, boiler.dhw_target),
@@ -1262,6 +1276,8 @@ fn data_model<'a>(
         (extras::MOTION_SENSOR, "Motion"),
         (extras::APPROACH_SENSOR, "Approach"),
         (extras::LIGHT_SENSOR, "Illuminance"),
+        (extras::HEAT_BAND, "Heating band"),
+        (extras::COOL_BAND, "Cooling band"),
     ];
     names.extend(extras::BOILER_TEMPERATURES.iter().map(|&(id, _, name)| (id, name)));
     names.extend(switches.iter().map(|s| (s.endpoint, s.name)));
@@ -1419,8 +1435,14 @@ fn data_model<'a>(
             )
             .chain(
                 |e, c| {
-                    matches!(e, extras::SCREEN_TIMEOUT | extras::SCREEN_BRIGHTNESS | extras::THEME)
-                        && c == Screen::CLUSTER.id
+                    matches!(
+                        e,
+                        extras::SCREEN_TIMEOUT
+                            | extras::SCREEN_BRIGHTNESS
+                            | extras::THEME
+                            | extras::HEAT_BAND
+                            | extras::COOL_BAND
+                    ) && c == Screen::CLUSTER.id
                 },
                 Async(mode_select::HandlerAdaptor(Screen {
                     dataver: Dataver::new_rand(&mut rand),
@@ -2069,6 +2091,22 @@ mod tests {
         // Ordinary readings leave it.
         unit.bridge.store.merge(&device, &crate::fields! {"current_humidity" => 41}, 0, 0, true);
         assert_eq!(after, Shape::of(&unit));
+    }
+
+    #[test]
+    fn the_maintenance_band_offered_later_adds_its_endpoints_and_moves_none() {
+        let unit = nest(crate::fields! {}, crate::fields! {"can_heat" => true, "can_cool" => true});
+        let before = Shape::of(&unit);
+        unit.bridge.band.set_shown(Some(crate::nlclient::band::Shown::default()));
+        let after = Shape::of(&unit);
+        let (served, next) = (before.endpoints(false, false), after.endpoints(false, false));
+        let added: Vec<_> = next.iter().filter(|e| !served.contains(e)).copied().collect();
+        assert_eq!(added, [extras::HEAT_BAND, extras::COOL_BAND]);
+        assert_eq!(next.len(), served.len() + 2);
+        // Served at once; the band gone again waits for a restart.
+        assert!(before.grows_into(&after, false, false));
+        unit.bridge.band.set_shown(None);
+        assert!(!after.grows_into(&Shape::of(&unit), false, false));
     }
 
     #[test]

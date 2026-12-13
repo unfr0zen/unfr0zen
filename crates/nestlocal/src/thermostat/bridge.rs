@@ -55,6 +55,8 @@ pub struct Bridge {
     pub motion: OnceLock<Arc<crate::thermostat::motion::Motion>>,
     /// The screen brightness the unit shows (nlclient/brightness.rs).
     pub brightness: Arc<crate::nlclient::brightness::Watch>,
+    /// The maintenance band the unit reports (nlclient/band.rs).
+    pub band: Arc<crate::nlclient::band::Watch>,
     /// Whether the unit has outside power (system/power.rs).
     pub power: Arc<crate::system::power::Watch>,
     pub(crate) mqtt: mqtt::State,
@@ -105,6 +107,7 @@ impl Bridge {
             opentherm: Arc::new(crate::thermostat::opentherm::Watch::default()),
             motion: OnceLock::new(),
             brightness: Arc::new(crate::nlclient::brightness::Watch::default()),
+            band: Arc::new(crate::nlclient::band::Watch::default()),
             power: Arc::new(crate::system::power::Watch::default()),
             mqtt: mqtt::State::new(prefix, discovery, serial, live),
             applying: Mutex::new(()),

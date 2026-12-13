@@ -671,6 +671,9 @@ pub struct PreparedScreen {
     patch: Option<crate::nlclient::Patch>,
     /// Customizable home screen themes are on: bound to this nlclient.
     themes: bool,
+    /// The screen takes nestlocal's maintenance band: this nlclient learns
+    /// the band, or has fixed bands (nlclient::band).
+    band: bool,
 }
 
 /// Whether the setup installs nestlocal: for an integration, or again where
@@ -763,6 +766,7 @@ pub fn prepare_screen(
     let original_at =
         if originals.get(original_to).is_some_and(Option::is_some) { original_to } else { crate::nlclient::ORIGINAL };
     let mut screen_patch = None;
+    let mut band = false;
     if let Some((owner, mode, sha)) = &screen {
         if !owner.starts_with("0:") || mode & 0o111 == 0 {
             return device("nlclient must be a root-owned executable");
@@ -831,6 +835,7 @@ pub fn prepare_screen(
                 Some(journal) => journal,
                 None => build_screen(&source)?,
             };
+            band = crate::nlclient::band::takes(&source);
             // The theme preload's bindings, for this stock nlclient; none
             // without themes, or for firmware it does not bind (5.6-7).
             fetch(volume, &mut tree, &mut originals, &[crate::nlclient::theme::BINDINGS], false, false)?;
@@ -884,7 +889,7 @@ pub fn prepare_screen(
         themes = false;
         log::warn!("Settings screens skipped: nlclient is absent");
     }
-    Ok(PreparedScreen { tree, originals, screen, patch: screen_patch, themes })
+    Ok(PreparedScreen { tree, originals, screen, patch: screen_patch, themes, band })
 }
 
 /// Sets up host copies of the device's files in patch_root0.py's order, with
@@ -1039,7 +1044,7 @@ pub fn set_up_with_screen<V: Volume>(
     if volume.shell_binary()? != "0 755" {
         return device("the mounted volume has no root-owned mode-755 bin/busybox or bin/toybox");
     }
-    let PreparedScreen { tree: screen_files, originals: inspected, screen, patch: screen_patch, themes } =
+    let PreparedScreen { tree: screen_files, originals: inspected, screen, patch: screen_patch, themes, band } =
         prepare(volume, &options)?;
     log::info!("Reading the root volume's files");
     if !themes {
@@ -1163,6 +1168,12 @@ pub fn set_up_with_screen<V: Volume>(
                     overlay.files.iter_mut().find(|(name, _, _)| name == "etc/nestlabs/product.config").unwrap();
                 *product = nestlocal::stock_ble_on(&String::from_utf8_lossy(product)).into_bytes();
             }
+        }
+        if band {
+            let overlay = overlay.as_mut().unwrap();
+            let (_, _, line) = overlay.files.iter_mut().find(|(name, _, _)| name == nestlocal::OPTIONS).unwrap();
+            line.pop();
+            line.extend_from_slice(b" -maintenance-band\n");
         }
     }
     if target == Device::Onyx && options.matter.is_some() && !options.external_temperature {
@@ -2314,6 +2325,7 @@ esac
                         screen: None,
                         patch: None,
                         themes: options.theme.is_some(),
+                        band: false,
                     })
                 },
             )
@@ -2417,6 +2429,7 @@ esac
                         screen: None,
                         patch: None,
                         themes: options.theme.is_some(),
+                        band: false,
                     })
                 },
             )
@@ -2484,6 +2497,36 @@ esac
         assert_eq!(std::fs::read(path.join("common/existing.lua")).unwrap(), b"custom");
     }
 
+    /// nestlocal offers the maintenance band where the setup made nlclient
+    /// take it: the stock nlclient learns the band, or has fixed bands.
+    #[test]
+    fn nestlocal_offers_the_maintenance_band_of_an_nlclient_that_learns_it() {
+        let pki = nestlocal::generate_pki().unwrap();
+        for band in [true, false] {
+            let mut unit = nestlocal_unit(Some(&pki));
+            set_up_with_screen(
+                &mut unit,
+                Device::Diamond3,
+                Options { mqtt: Some(Mqtt { url: "broker".into(), ..Mqtt::default() }), ..options() },
+                b"ARMV7".to_vec(),
+                &mut no_pki,
+                false,
+                |_, _| {
+                    Ok(PreparedScreen {
+                        tree: Tree::new(),
+                        originals: Originals::new(),
+                        screen: None,
+                        patch: None,
+                        themes: false,
+                        band,
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(unit.text(nestlocal::OPTIONS).trim_end().ends_with(" -maintenance-band"), band);
+        }
+    }
+
     #[test]
     fn themes_preload_into_nlclient_bound_to_its_build_and_are_withdrawn_when_off() {
         let firmware = std::env::var_os("NLCLIENT_FIRMWARE_DIR")
@@ -2506,7 +2549,9 @@ esac
         let on =
             Options { theme: Some(theme), mqtt: Some(Mqtt { url: "broker".into(), ..Mqtt::default() }), ..options() };
         set_up(&mut volume, &on, false).unwrap();
-        assert!(volume.text(nestlocal::OPTIONS).trim_end().ends_with(" -themes"));
+        let flags: Vec<_> = volume.text(nestlocal::OPTIONS).split_whitespace().map(String::from).collect();
+        assert!(flags.iter().any(|f| f == "-themes"));
+        assert!(flags.iter().any(|f| f == "-maintenance-band"), "6.5-14 learns the band");
         assert!(volume.text(NESTLABS).contains(NLCLIENT_START.2));
         assert_eq!(volume.files[THEME_PRELOAD].2, b"\x7fELF preload");
         assert_eq!(volume.files[scratch::name(THEME_LIBRARY)].2, b"\x7fELF library");
