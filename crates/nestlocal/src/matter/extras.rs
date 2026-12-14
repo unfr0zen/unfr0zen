@@ -648,10 +648,12 @@ impl HoldDuration {
     fn set(&self, mode: u8) -> Result<(), Error> {
         let minutes = match HOLD_MINUTES.get(usize::from(mode)) {
             Some(minutes) => *minutes,
+            // Custom duration keeps the duration in force: a preset is left
+            // alone, a custom one renews an active hold.
             None if usize::from(mode) == HOLD_MINUTES.len() => {
                 let current = self.nest.bridge.schedule_status().hold_minutes;
                 if HOLD_MINUTES.contains(&current) {
-                    return Err(ErrorCode::InvalidInState.into());
+                    return Ok(());
                 }
                 current
             }
@@ -793,9 +795,10 @@ impl mode_select::ClusterHandler for HotWaterBoost {
         _ctx: impl InvokeContext,
         request: mode_select::ChangeToModeRequest<'_>,
     ) -> Result<(), Error> {
+        // Custom duration keeps the boost, or none, in force.
         let mode = request.new_mode()?;
         if mode == Self::CUSTOM {
-            return if self.mode() == Self::CUSTOM { Ok(()) } else { Err(ErrorCode::InvalidInState.into()) };
+            return Ok(());
         }
         let arg = match mode as usize {
             0 => "0".to_string(),
@@ -1246,9 +1249,8 @@ impl Screen {
         let mode = usize::from(mode);
         match setting.choices.get(mode) {
             Some((_, Some((command, arg)))) => self.nest.apply(command, arg).map_err(failed),
-            // Custom is set from MQTT or the unit; picking it keeps a custom value.
-            Some((_, None)) if mode == setting.current => Ok(()),
-            Some((_, None)) => Err(ErrorCode::InvalidInState.into()),
+            // Custom is set from MQTT, Zigbee or the unit: picking it keeps the value in force.
+            Some((_, None)) => Ok(()),
             None => Err(ErrorCode::ConstraintError.into()),
         }
     }
@@ -1743,7 +1745,8 @@ mod tests {
         screen.set(SCREEN_TIMEOUT, 6).unwrap();
         assert_eq!(field(&unit, "device", crate::nlclient::screen::TIMEOUT), Value::from(300));
         assert_eq!(screen.setting(SCREEN_TIMEOUT).unwrap().current, 6);
-        assert_eq!(code(screen.set(SCREEN_TIMEOUT, 8)), ErrorCode::InvalidInState);
+        screen.set(SCREEN_TIMEOUT, 8).unwrap();
+        assert_eq!(screen.setting(SCREEN_TIMEOUT).unwrap().current, 6, "Custom keeps the timeout in force");
         unit.apply("screen_timeout", "95").unwrap();
         assert_eq!(screen.setting(SCREEN_TIMEOUT).unwrap().current, 8);
         screen.set(SCREEN_TIMEOUT, 8).unwrap();
@@ -1775,7 +1778,8 @@ mod tests {
         assert_eq!(field(&unit, "device", Side::Heat.field()), Value::from(0.5));
         assert_eq!(field(&unit, "device", Side::Heat.auto_field()), Value::Bool(false));
         assert_eq!(screen.setting(HEAT_BAND).unwrap().current, 4);
-        assert_eq!(code(screen.set(HEAT_BAND, 7)), ErrorCode::InvalidInState);
+        screen.set(HEAT_BAND, 7).unwrap();
+        assert_eq!(screen.setting(HEAT_BAND).unwrap().current, 4, "Custom keeps the band in force");
         unit.apply("heat_band", "0.33").unwrap();
         assert_eq!(screen.setting(HEAT_BAND).unwrap().current, 7);
         screen.set(HEAT_BAND, 7).unwrap();
@@ -2069,7 +2073,7 @@ mod tests {
         assert_eq!(read_modes(), modes);
         let before = changes.load(Ordering::SeqCst);
         let expiry = unit.bridge.schedule_status().hold_until;
-        assert_eq!(code(duration.set(15)), ErrorCode::InvalidInState);
+        duration.set(15).unwrap();
         assert_eq!(unit.bridge.schedule_status().hold_minutes, 1);
         assert_eq!(unit.bridge.schedule_status().hold_until, expiry);
         assert_eq!(changes.load(Ordering::SeqCst), before);
@@ -2352,7 +2356,9 @@ mod tests {
         change(0).unwrap();
         assert_eq!(field(&boost.nest, "device", "hot_water_boost_time_to_end").as_f64(), Some(0.0));
         assert_eq!(boost.current_mode(ctx(HOT_WATER_BOOST)).unwrap(), 0);
-        assert_eq!(code(change(4)), ErrorCode::InvalidInState);
+        let before = field(&boost.nest, "device", "hot_water_boost_time_to_end");
+        change(4).unwrap();
+        assert_eq!(field(&boost.nest, "device", "hot_water_boost_time_to_end"), before, "Custom keeps the boost");
         assert_eq!(code(change(5)), ErrorCode::ConstraintError);
         boost.nest.apply("hot_water_boost", "37").unwrap();
         let end = field(&boost.nest, "device", "hot_water_boost_time_to_end");
