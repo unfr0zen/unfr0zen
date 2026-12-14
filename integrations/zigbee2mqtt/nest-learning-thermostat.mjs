@@ -989,6 +989,13 @@ async function setWeeklySchedule(entity, payload, options) {
   }
 }
 
+// Zigbee2MQTT calls a converter once a message, for the first of its keys
+// there: the keys of `keys` the message sets, with their values.
+const given = (keys, key, value, meta) =>
+  keys
+    .filter((name) => name === key || meta.message?.[name] !== undefined)
+    .map((name) => [name, name === key ? value : meta.message[name]]);
+
 const set = {
   paired_sensor: {
     key: ["paired_sensor"],
@@ -1066,8 +1073,12 @@ const set = {
   outputs: {
     key: Object.keys(OUTPUTS),
     convertSet: async (entity, key, value, meta) => {
-      await meta.device.getEndpoint(OUTPUTS[key]).write("genAnalogOutput", { presentValue: Number(value) });
-      return { state: { [key]: Number(value) } };
+      const state = {};
+      for (const [name, number] of given(Object.keys(OUTPUTS), key, value, meta)) {
+        await meta.device.getEndpoint(OUTPUTS[name]).write("genAnalogOutput", { presentValue: Number(number) });
+        state[name] = Number(number);
+      }
+      return { state };
     },
     convertGet: async (entity, key, meta) => {
       await meta.device.getEndpoint(OUTPUTS[key]).read("genAnalogOutput", ["presentValue"]);
@@ -1076,15 +1087,19 @@ const set = {
   heat_pump: {
     key: [...Object.keys(LOCKOUTS), "heat_pump_balance"],
     convertSet: async (entity, key, value, meta) => {
-      const balance = key === "heat_pump_balance";
-      const presentValue = balance ? BALANCE_LEVELS.indexOf(value) : Number(value);
-      if (balance ? presentValue < 0 : !Number.isFinite(presentValue)) {
-        throw new Error(`${key}: expected ${balance ? BALANCE_LEVELS.join(", ") : "a temperature, °C"}`);
+      const state = {};
+      for (const [name, wanted] of given([...Object.keys(LOCKOUTS), "heat_pump_balance"], key, value, meta)) {
+        const balance = name === "heat_pump_balance";
+        const presentValue = balance ? BALANCE_LEVELS.indexOf(wanted) : Number(wanted);
+        if (balance ? presentValue < 0 : !Number.isFinite(presentValue)) {
+          throw new Error(`${name}: expected ${balance ? BALANCE_LEVELS.join(", ") : "a temperature, °C"}`);
+        }
+        await meta.device
+          .getEndpoint(balance ? HEAT_PUMP_BALANCE : LOCKOUTS[name])
+          .write("genAnalogOutput", { presentValue });
+        state[name] = balance ? wanted : presentValue;
       }
-      await meta.device
-        .getEndpoint(balance ? HEAT_PUMP_BALANCE : LOCKOUTS[key])
-        .write("genAnalogOutput", { presentValue });
-      return { state: { [key]: balance ? value : presentValue } };
+      return { state };
     },
     convertGet: async (entity, key, meta) => {
       const id = key === "heat_pump_balance" ? HEAT_PUMP_BALANCE : LOCKOUTS[key];
@@ -1139,19 +1154,17 @@ const set = {
   },
   bands: {
     key: Object.keys(BANDS),
-    // Zigbee2MQTT calls a converter once a message: this one writes every
-    // band the message sets, in hundredths, as the unit keeps them.
+    // Every band the message sets, in hundredths, as the unit keeps them.
     convertSet: async (entity, key, value, meta) => {
-      const given = Object.keys(BANDS).filter((name) => name === key || meta.message?.[name] !== undefined);
       const state = {};
-      for (const name of given) {
-        const band = Math.round(Number(name === key ? value : meta.message[name]) * 100) / 100;
+      for (const [name, wanted] of given(Object.keys(BANDS), key, value, meta)) {
+        const band = Math.round(Number(wanted) * 100) / 100;
         if (!Number.isFinite(band)) {
           throw new Error(`${name}: expected a band, °C`);
         }
         state[name] = band;
       }
-      for (const name of given) {
+      for (const name of Object.keys(state)) {
         await meta.device.getEndpoint(BANDS[name]).write("genAnalogOutput", { presentValue: state[name] });
       }
       return { state };
@@ -1449,13 +1462,17 @@ const set = {
   switches: {
     key: Object.keys(SWITCHES),
     convertSet: async (entity, key, value, meta) => {
-      const requested = String(value).toUpperCase();
-      if (!["ON", "OFF", "TOGGLE"].includes(requested)) {
-        throw new Error(`${key}: expected ON, OFF or TOGGLE, got '${value}'`);
+      const state = {};
+      for (const [name, wanted] of given(Object.keys(SWITCHES), key, value, meta)) {
+        const requested = String(wanted).toUpperCase();
+        if (!["ON", "OFF", "TOGGLE"].includes(requested)) {
+          throw new Error(`${name}: expected ON, OFF or TOGGLE, got '${wanted}'`);
+        }
+        const on = requested === "TOGGLE" ? meta.state[name] !== "ON" : requested === "ON";
+        await meta.device.getEndpoint(SWITCHES[name]).write("genBinaryOutput", { presentValue: on });
+        state[name] = on ? "ON" : "OFF";
       }
-      const on = requested === "TOGGLE" ? meta.state[key] !== "ON" : requested === "ON";
-      await meta.device.getEndpoint(SWITCHES[key]).write("genBinaryOutput", { presentValue: on });
-      return { state: { [key]: on ? "ON" : "OFF" } };
+      return { state };
     },
     convertGet: async (entity, key, meta) => {
       await meta.device.getEndpoint(SWITCHES[key]).read("genBinaryOutput", ["presentValue"]);

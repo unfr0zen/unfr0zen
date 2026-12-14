@@ -659,3 +659,31 @@ test("each paired sensor reports on its own endpoint and the thermostat's batter
   assert.deepEqual(results("msTemperatureMeasurement", 2, { measuredValue: 2080 }), [{ backplate_temperature: 20.8 }]);
   assert.deepEqual(results("genPowerCfg", 101, { batteryPercentageRemaining: 174 }), [{ sensor_1_battery: 87 }]);
 });
+
+test("a message setting several values of one converter writes each", async () => {
+  const written = [];
+  const device = {
+    getEndpoint: (id) => ({ write: async (cluster, values) => written.push([id, cluster, { ...values }]) }),
+  };
+  const state = async (key, message) =>
+    JSON.parse(
+      JSON.stringify((await writer(key).convertSet(null, key, message[key], { device, message, state: {} })).state),
+    );
+  assert.deepEqual(await state("screen_timeout", { screen_timeout: 60, target_humidity: 40 }), {
+    target_humidity: 40,
+    screen_timeout: 60,
+  });
+  assert.deepEqual(await state("sunblock", { sunblock: "ON", early_on: "OFF" }), { sunblock: "ON", early_on: "OFF" });
+  assert.deepEqual(
+    await state("heat_pump_balance", { heat_pump_balance: "balanced", compressor_lockout_temperature: -10 }),
+    { compressor_lockout_temperature: -10, heat_pump_balance: "balanced" },
+  );
+  assert.deepEqual(written, [
+    [4, "genAnalogOutput", { presentValue: 40 }],
+    [40, "genAnalogOutput", { presentValue: 60 }],
+    [12, "genBinaryOutput", { presentValue: true }],
+    [13, "genBinaryOutput", { presentValue: false }],
+    [49, "genAnalogOutput", { presentValue: -10 }],
+    [50, "genAnalogOutput", { presentValue: 2 }],
+  ]);
+});
