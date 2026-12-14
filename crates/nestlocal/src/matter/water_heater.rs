@@ -4,10 +4,10 @@
 //!
 //! - Thermostat (heating, MSCH): SystemMode Heat while hot water follows
 //!   its schedule, Off while it is off (MQTT's hot_water_schedule). The
-//!   schedule is Schedules' one built-in schedule, handle "hotwater": each
-//!   on period of thermostat/hotwater.rs is a transition to Heat at its start and one
-//!   to Off at its end (on the next day for a period past midnight), with
-//!   no setpoints. The hot water temperature and its setpoint read what the
+//!   schedule is Schedules' one built-in schedule, handle "hotwater", in
+//!   Heat: each on period of thermostat/hotwater.rs is a transition to the
+//!   hot water setpoint at its start and one to Off at its end (on the next
+//!   day for a period past midnight). The hot water temperature and its setpoint read what the
 //!   unit reports. A compatible tankless OpenTherm boiler accepts a target
 //!   within its domestic hot water limits, using 40–65 °C for missing bounds.
 //! - Water Heater Management: the boiler heats it (HeaterTypes); HeatDemand
@@ -85,16 +85,31 @@ impl<'a> HotWater<'a> {
         let Some(bucket) = self.nest.hot_water() else {
             return Vec::new();
         };
-        Self::from_bucket(&bucket)
+        Self::from_bucket(&bucket, self.setpoint())
     }
 
-    fn from_bucket(bucket: &crate::cloud::json::Fields) -> Vec<Pending> {
-        let transition = |day: usize, minutes: u16, mode| Transition {
+    /// The hot water setpoint, OccupiedHeatingSetpoint.
+    fn setpoint(&self) -> i16 {
+        let view = self.nest.view();
+        if self.nest.bridge.opentherm.snapshot().hot_water_limits(&view.dev).is_some() {
+            if let Some(target) = view.device_centi("hot_water_temperature") {
+                return target;
+            }
+        }
+        let reported = view.device_flag("has_hot_water_temperature").then(|| view.device_centi("dhw_setpoint"));
+        reported.flatten().map_or(SETPOINT, |s| s.clamp(MIN, MAX))
+    }
+
+    /// The bucket's schedule: a transition in a Heat schedule carries a
+    /// setpoint (the Thermostat cluster holds one without it invalid) and
+    /// the schedule's mode is left out of it; an Off transition carries Off.
+    fn from_bucket(bucket: &crate::cloud::json::Fields, setpoint: i16) -> Vec<Pending> {
+        let transition = |day: usize, minutes: u16, heat: bool| Transition {
             days: day_bit(day),
             minutes,
-            heat: None,
+            heat: heat.then_some(setpoint),
             cool: None,
-            mode: Some(mode),
+            mode: (!heat).then_some(SystemModeEnum::Off),
             preset: false,
         };
         let periods = (0..7).flat_map(|d| {
@@ -108,7 +123,7 @@ impl<'a> HotWater<'a> {
             .flat_map(|(start, end)| {
                 let at = |m: u32| ((m / DAY % 7) as usize, (m % DAY) as u16);
                 let ((on_day, on), (off_day, off)) = (at(start), at(end));
-                [transition(on_day, on, SystemModeEnum::Heat), transition(off_day, off, SystemModeEnum::Off)]
+                [transition(on_day, on, true), transition(off_day, off, false)]
             })
             .collect::<Vec<_>>();
         // No periods is no schedule: a schedule of no transitions makes Home
@@ -159,12 +174,15 @@ impl<'a> HotWater<'a> {
         }
         // Each transition on each of its days, as minutes into the week from
         // Monday, Heat or not.
+        let setpoint = self.setpoint();
         let mut marks = Vec::new();
         for t in &one.transitions {
-            // On: Heat, given or as the schedule's, with or without a
-            // setpoint (the unit heats to its own); off: Off, without one.
+            // On: Heat, given or as the schedule's, without a setpoint or
+            // with the hot water's own (the unit has one for every period);
+            // off: Off, without one.
             let heat = match (t.mode, t.heat) {
-                (Some(SystemModeEnum::Heat) | None, _) => true,
+                (Some(SystemModeEnum::Heat) | None, None) => true,
+                (Some(SystemModeEnum::Heat) | None, Some(s)) if s == setpoint => true,
                 (Some(SystemModeEnum::Off), None) => false,
                 _ => return Err(ErrorCode::ConstraintError),
             };
@@ -192,7 +210,17 @@ impl<'a> HotWater<'a> {
         // MQTT and Zigbee read and replace this same bucket under the command lock.
         let _applying = self.nest.bridge.applying.lock().unwrap();
         let original = self.nest.bridge.hot_water_schedule().ok_or(ErrorCode::InvalidInState)?;
-        if Self::from_bucket(original.shown()) != initial {
+        // The periods alone: the setpoint may have moved since the write began.
+        let bare = |schedules: Vec<Pending>| {
+            schedules
+                .into_iter()
+                .map(|s| Pending {
+                    transitions: s.transitions.into_iter().map(|t| Transition { heat: None, ..t }).collect(),
+                    ..s
+                })
+                .collect::<Vec<_>>()
+        };
+        if bare(Self::from_bucket(original.shown(), SETPOINT)) != bare(initial.to_vec()) {
             return Err(ErrorCode::InvalidInState);
         }
         let fields = hotwater::write(&original.value, &hotwater::command(&named), chrono::Utc::now().timestamp())
@@ -300,14 +328,7 @@ impl thermostat::ClusterHandler for HotWater<'_> {
     }
 
     fn occupied_heating_setpoint(&self, _ctx: impl ReadContext) -> Result<i16, Error> {
-        let view = self.nest.view();
-        if self.nest.bridge.opentherm.snapshot().hot_water_limits(&view.dev).is_some() {
-            if let Some(target) = view.device_centi("hot_water_temperature") {
-                return Ok(target);
-            }
-        }
-        let reported = view.device_flag("has_hot_water_temperature").then(|| view.device_centi("dhw_setpoint"));
-        Ok(reported.flatten().map_or(SETPOINT, |s| s.clamp(MIN, MAX)))
+        Ok(self.setpoint())
     }
 
     fn abs_min_heat_setpoint_limit(&self, ctx: impl ReadContext) -> Result<i16, Error> {
@@ -377,12 +398,14 @@ impl thermostat::ClusterHandler for HotWater<'_> {
         _ctx: impl ReadContext,
         builder: ArrayAttributeRead<ScheduleTypeStructArrayBuilder<P>, ScheduleTypeStructBuilder<P>>,
     ) -> Result<P, Error> {
-        // One schedule, of transitions to Heat and to Off.
+        // One schedule, of transitions to a setpoint and to Off.
         macro_rules! one {
             ($b:expr) => {
                 $b.system_mode(SystemModeEnum::Heat)?
                     .number_of_schedules(1)?
-                    .schedule_type_features(ScheduleTypeFeaturesBitmap::SUPPORTS_OFF)?
+                    .schedule_type_features(
+                        ScheduleTypeFeaturesBitmap::SUPPORTS_SETPOINTS | ScheduleTypeFeaturesBitmap::SUPPORTS_OFF,
+                    )?
                     .end()
             };
         }
@@ -740,15 +763,41 @@ mod tests {
     }
 
     #[test]
-    fn schedules_shows_each_period_as_heat_then_off() {
+    fn schedules_shows_each_period_as_its_setpoint_then_off() {
         let h = HotWater::new(Dataver::new(0), test_matter(), unit(fields! {"has_hot_water_control" => true}));
+        let heat = |days, minutes| Transition { heat: Some(SETPOINT), mode: None, ..on(days, minutes) };
         assert_eq!(
             h.current()[0].transitions,
-            [on(MONDAY, 360), off(MONDAY, 480), on(SUNDAY, 1380), off(MONDAY, 60)],
+            [heat(MONDAY, 360), off(MONDAY, 480), heat(SUNDAY, 1380), off(MONDAY, 60)],
             "past midnight, the off is the next day's"
         );
+        let reported =
+            fields! {"has_hot_water_control" => true, "has_hot_water_temperature" => true, "dhw_setpoint" => 55};
+        let h = HotWater::new(Dataver::new(0), test_matter(), unit(reported));
+        assert_eq!(h.current()[0].transitions[0].heat, Some(5500), "the unit's own setpoint");
+        h.commit(&h.current()).expect("the schedule as read writes back");
         let none = HotWater::new(Dataver::new(0), test_matter(), nest(fields! {}, fields! {}));
         assert_eq!(none.current(), []);
+    }
+
+    #[test]
+    fn the_schedule_type_takes_setpoints_and_off() {
+        let h = HotWater::new(Dataver::new(0), test_matter(), unit(fields! {"has_hot_water_control" => true}));
+        let mut buf = [0u8; 64];
+        let mut wb = WriteBuf::new(&mut buf);
+        let array =
+            ScheduleTypeStructArrayBuilder::new(TLVWriteParent::new("test", &mut wb), &TLVTag::Anonymous).unwrap();
+        h.schedule_types(ctx(WATER_HEATER), ArrayAttributeRead::ReadAll(array)).unwrap();
+        let len = wb.get_tail();
+        let list: TLVArray<'_, thermostat::ScheduleTypeStruct<'_>> =
+            TLVArray::new(TLVElement::new(&buf[..len])).unwrap();
+        let types: Vec<_> = list
+            .iter()
+            .map(|s| s.unwrap())
+            .map(|s| (s.system_mode().unwrap(), s.schedule_type_features().unwrap()))
+            .collect();
+        let features = ScheduleTypeFeaturesBitmap::SUPPORTS_SETPOINTS | ScheduleTypeFeaturesBitmap::SUPPORTS_OFF;
+        assert_eq!(types, [(SystemModeEnum::Heat, features)]);
     }
 
     #[test]
@@ -780,6 +829,7 @@ mod tests {
             (vec![on(MONDAY, 360)], ErrorCode::ConstraintError),
             (vec![on(MONDAY, 360), off(TUESDAY, 400)], ErrorCode::ConstraintError), // a day or more
             (vec![on(MONDAY, 360), Transition { heat: Some(5000), ..off(MONDAY, 400) }], ErrorCode::ConstraintError),
+            (vec![Transition { heat: Some(5000), ..on(MONDAY, 360) }, off(MONDAY, 400)], ErrorCode::ConstraintError),
             (
                 vec![on(MONDAY, 360), Transition { mode: Some(SystemModeEnum::Cool), ..off(MONDAY, 400) }],
                 ErrorCode::ConstraintError,
@@ -803,13 +853,20 @@ mod tests {
     }
 
     #[test]
-    fn on_transitions_may_leave_out_heat_or_carry_a_setpoint() {
+    fn on_transitions_may_leave_out_heat_or_carry_the_setpoint() {
         let n = unit(fields! {"has_hot_water_control" => true});
         let h = HotWater::new(Dataver::new(0), test_matter(), n.clone());
         let by_default = Transition { mode: None, ..on(TUESDAY, 360) };
         let with_setpoint = Transition { heat: Some(6000), ..on(TUESDAY, 600) };
         h.commit(&schedule(vec![by_default, off(TUESDAY, 420), with_setpoint, off(TUESDAY, 660)])).unwrap();
         assert_eq!(days(&n)[1], [(360, 420), (600, 660)]);
+        let reported =
+            fields! {"has_hot_water_control" => true, "has_hot_water_temperature" => true, "dhw_setpoint" => 55};
+        let h = HotWater::new(Dataver::new(0), test_matter(), unit(reported));
+        let other = Transition { heat: Some(6000), ..on(TUESDAY, 360) };
+        assert_eq!(h.commit(&schedule(vec![other, off(TUESDAY, 420)])), Err(ErrorCode::ConstraintError), "not 55 °C");
+        let own = Transition { heat: Some(5500), ..on(TUESDAY, 360) };
+        h.commit(&schedule(vec![own, off(TUESDAY, 420)])).unwrap();
     }
 
     #[test]
