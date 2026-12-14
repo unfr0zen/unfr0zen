@@ -212,8 +212,9 @@ impl Bridge {
             logf!("{from}: {name}: no {key} bucket yet");
             return Err(format!("no {key} bucket yet"));
         }
-        // nlclient takes the screen timeout and brightness from their files
-        // when the change makes it commit: the files come first.
+        // nlclient takes the screen timeout, brightness and maintenance band
+        // from their files when the change makes it commit: the files come
+        // first.
         let screen = &changes[0].1;
         if bucket == "device"
             && (screen.contains_key(crate::nlclient::screen::TIMEOUT)
@@ -223,6 +224,9 @@ impl Bridge {
         }
         if bucket == "device" && crate::nlclient::brightness::changes(screen) {
             crate::nlclient::brightness::publish_with(&self.store, &self.serial, screen);
+        }
+        if bucket == "device" && crate::nlclient::band::changes(screen) {
+            crate::nlclient::band::publish_with(&self.store, &self.serial, screen);
         }
         if changes.iter().any(|(key, fields)| self.display_change(key, fields)) {
             // Publish before notifying held subscribes: nlclient consumes the
@@ -649,6 +653,21 @@ impl Bridge {
             "screen_brightness_auto" => {
                 let dev = self.store.get(&format!("device.{}", self.serial)).map(|o| o.value).unwrap_or_default();
                 device(crate::nlclient::brightness::auto_change(on_off(arg)?, &dev, self.brightness.shown()))
+            }
+
+            // The maintenance band of either side: a band of the owner's, or
+            // the unit's own (nlclient/band.rs).
+            "heat_band" | "cool_band" | "heat_band_auto" | "cool_band_auto" => {
+                use crate::nlclient::band;
+                if !self.band.offered() {
+                    return Err("this unit's nlclient takes no maintenance band (-maintenance-band)".into());
+                }
+                let (side, auto) = band::Side::of_command(name).ok_or("unknown band")?;
+                if !auto {
+                    return device(band::band_change(side, band::parse_band(arg)?));
+                }
+                let dev = self.store.get(&format!("device.{}", self.serial)).map(|o| o.value).unwrap_or_default();
+                device(band::auto_change(side, on_off(arg)?, &dev, self.band.shown()))
             }
 
             "temperature_scale" => match arg {

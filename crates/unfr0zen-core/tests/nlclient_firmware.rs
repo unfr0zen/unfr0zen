@@ -552,3 +552,77 @@ fn every_build_offers_to_lock_without_nests_service() {
         }
     }
 }
+
+/// A build that learns the maintenance band has each branch to its selector
+/// go to the screen code's, which takes the selector's own arguments, with
+/// the branch's kind and condition kept, and loads saved bands up to the
+/// widest the screen code sets; one with fixed bands has the screen
+/// code bound to the six instructions making them. Every build has one or
+/// the other.
+#[test]
+fn every_build_binds_the_maintenance_band() {
+    for path in samples() {
+        let stock = std::fs::read(&path).unwrap();
+        let (object, sections) = if nlclient::legacy_abi(&stock) {
+            (payload("NLCLIENT_LEGACY_OBJECT", "custom-screen-legacy.o"), Section::LEGACY.as_slice())
+        } else {
+            (object(), Section::ALL.as_slice())
+        };
+        let Some(object) = object else { continue };
+        let built = nlclient::builder::build(&stock, &object, sections).unwrap();
+        let discovery = &built.manifest["discovery"];
+        let layout = |key: &str| discovery["layout"][key].as_u64().unwrap() as u32;
+        let band = discovery.get("band").filter(|b| !b.is_null());
+        let fixed = discovery.get("band_fixed").filter(|b| !b.is_null());
+        assert!(band.is_some() != fixed.is_some(), "{}", path.display());
+        if let Some(fixed) = fixed {
+            assert_eq!((layout("BAND_SELECT"), layout("BAND_FIXED")), (0, 1), "{}", path.display());
+            assert_eq!((layout("BAND_FIXED_HEAT"), layout("BAND_FIXED_COOL")), (0x63d7, 0x8f5c));
+            for (name, value) in [("heat_high", 0x63d7), ("cool_high", 0x8f5c)] {
+                let address = fixed[name].as_u64().unwrap() as u32;
+                assert_eq!(
+                    built.manifest["native_api"][format!("native_band_{name}")].as_u64().unwrap() as u32,
+                    address
+                );
+                let w = w(&stock, file_offset(&stock, address));
+                assert_eq!(w & 0xfff0_0000, 0xe300_0000, "{}", path.display());
+                assert_eq!((w >> 4) & 0xf000 | w & 0xfff, value, "{}", path.display());
+            }
+            for (name, imm12) in
+                [("heat_low", 0xc63), ("heat_low_add", 0x0d7), ("cool_low", 0xc8f), ("cool_low_add", 0x05c)]
+            {
+                let address = fixed[name].as_u64().unwrap() as u32;
+                assert_eq!(
+                    built.manifest["native_api"][format!("native_band_{name}")].as_u64().unwrap() as u32,
+                    address
+                );
+                assert_eq!(w(&stock, file_offset(&stock, address)) & 0xfff, imm12, "{}", path.display());
+            }
+            continue;
+        }
+        let band = band.unwrap();
+        assert_eq!(layout("BAND_FIXED"), 0, "{}", path.display());
+        let stores = band["stores"].as_bool().unwrap();
+        assert_eq!(layout("BAND_SELECT"), if stores { 2 } else { 1 }, "{}", path.display());
+        let wrapper = if stores { "custom_band_select_into" } else { "custom_band_select" };
+        let target = built.manifest["symbols"][wrapper].as_u64().unwrap() as u32;
+        let select = band["select"].as_u64().unwrap() as u32;
+        let sites = band["sites"].as_array().unwrap();
+        assert_eq!(sites.len(), 3, "{}", path.display());
+        let destination =
+            |at: u32, word: u32| at.wrapping_add(8).wrapping_add((((word & 0xff_ffff) << 8) as i32 >> 6) as u32);
+        for site in sites {
+            let address = site.as_u64().unwrap() as u32;
+            let at = file_offset(&stock, address);
+            let (old, new) = (w(&stock, at), w(&built.output, at));
+            assert_eq!(destination(address, old), select, "{}", path.display());
+            assert_eq!(destination(address, new), target, "{}", path.display());
+            assert_eq!(new >> 24, old >> 24, "{}", path.display());
+        }
+        // The load takes saved bands up to 0.84 °C, past the widest the screen code sets.
+        let limit = file_offset(&stock, band["limit"].as_u64().unwrap() as u32);
+        assert_eq!((w(&stock, limit), w(&built.output, limit)), (0x3f02_8f5c, 0x3f57_0a3d), "{}", path.display());
+        let patch = nlclient::Patch::parse(&built.journal).unwrap();
+        assert_eq!(patch.apply(&built.output, true).unwrap(), stock, "{}", path.display());
+    }
+}

@@ -12,7 +12,6 @@
 //! file, while there is one, else the fields.
 
 use std::ops::RangeInclusive;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -182,13 +181,9 @@ impl Watch {
     }
 }
 
-/// Reads the state file every POLL, on a thread of its own.
+/// Reads the state file whenever nlclient writes it, and every POLL.
 pub fn watch(watch: Arc<Watch>) {
-    let path: PathBuf = Path::new(crate::nlclient::settings_ui::DIR).join(STATE_FILE);
-    std::thread::spawn(move || loop {
-        watch.update(std::fs::read_to_string(&path).ok().as_deref());
-        std::thread::sleep(POLL);
-    });
+    crate::nlclient::settings_ui::follow(STATE_FILE, POLL, move |text| watch.update(text));
 }
 
 #[cfg(test)]

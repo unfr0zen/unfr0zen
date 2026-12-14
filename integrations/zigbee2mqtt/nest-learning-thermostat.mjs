@@ -69,6 +69,13 @@
 //   58  light                   Illuminance Measurement (gen 3): 0 is under 1 lx
 //   59  approach                Binary Input (gen 1, the one with a proximity sensor): someone close to the
 //                               unit in the last 15 minutes
+//   60  heating band            Analog Output, °C, 0.17-0.83 (where the unit takes it, with heating): how far the
+//                               room may drift below the setpoint before heating runs again; writing it turns 61
+//                               off
+//   61  heating band auto       Binary Output (as 60): the unit picks the band itself
+//   62  cooling band            Analog Output, °C (as 60, with cooling): above the setpoint, before cooling runs
+//                               again; writing it turns 63 off
+//   63  cooling band auto       Binary Output (as 62)
 //   101-240  paired sensors     each paired Nest Temperature Sensor, on 100 + its slot in the sensor
 //                               selection: Basic (its name as LocationDescription, its serial number),
 //                               Power Configuration's battery percentage and Temperature Measurement
@@ -180,6 +187,8 @@ const SWITCHES = {
   aux_heat_lockout: 51,
   compressor_lockout: 52,
   emergency_heat_mode: 53,
+  heat_band_auto: 61,
+  cool_band_auto: 63,
 };
 // A heat pump's outdoor lockouts, °C, and Heat Pump Balance.
 const LOCKOUTS = { aux_heat_lockout_temperature: 48, compressor_lockout_temperature: 49 };
@@ -187,6 +196,9 @@ const HEAT_PUMP_BALANCE = 50;
 // The temperature lock's range, °C.
 const LOCK_RANGE = { temperature_lock_low: 54, temperature_lock_high: 55 };
 const LOCK_LIMITS = [4.5, 35];
+// The maintenance band of each side, °C.
+const BANDS = { heat_band: 60, cool_band: 62 };
+const BAND_LIMITS = [0.17, 0.83];
 const BALANCE_LEVELS = ["off", "max_comfort", "balanced", "max_savings"];
 // Label, icon, description.
 const SWITCH_LABELS = {
@@ -224,6 +236,16 @@ const SWITCH_LABELS = {
     "Emergency heat mode",
     "mdi:fire-alert",
     "Heats with the emergency heat alone; any other system mode ends it",
+  ],
+  heat_band_auto: [
+    "Heating band auto",
+    "mdi:auto-mode",
+    "The unit picks the band itself, learned on firmware 6.2 and later; off keeps heat_band",
+  ],
+  cool_band_auto: [
+    "Cooling band auto",
+    "mdi:auto-mode",
+    "The unit picks the band itself, learned on firmware 6.2 and later; off keeps cool_band",
   ],
 };
 const STATES = {
@@ -832,6 +854,16 @@ const nest = {
       }
     },
   },
+  bands: {
+    cluster: "genAnalogOutput",
+    type: ["attributeReport", "readResponse"],
+    convert: (model, msg) => {
+      const name = byEndpoint(BANDS, msg.endpoint.ID);
+      if (name && msg.data.presentValue !== undefined) {
+        return { [name]: Math.round(msg.data.presentValue * 100) / 100 };
+      }
+    },
+  },
   temperature_lock: {
     cluster: "hvacUserInterfaceCfg",
     type: ["attributeReport", "readResponse"],
@@ -957,6 +989,13 @@ async function setWeeklySchedule(entity, payload, options) {
   }
 }
 
+// Zigbee2MQTT calls a converter once a message, for the first of its keys
+// there: the keys of `keys` the message sets, with their values.
+const given = (keys, key, value, meta) =>
+  keys
+    .filter((name) => name === key || meta.message?.[name] !== undefined)
+    .map((name) => [name, name === key ? value : meta.message[name]]);
+
 const set = {
   paired_sensor: {
     key: ["paired_sensor"],
@@ -1034,8 +1073,12 @@ const set = {
   outputs: {
     key: Object.keys(OUTPUTS),
     convertSet: async (entity, key, value, meta) => {
-      await meta.device.getEndpoint(OUTPUTS[key]).write("genAnalogOutput", { presentValue: Number(value) });
-      return { state: { [key]: Number(value) } };
+      const state = {};
+      for (const [name, number] of given(Object.keys(OUTPUTS), key, value, meta)) {
+        await meta.device.getEndpoint(OUTPUTS[name]).write("genAnalogOutput", { presentValue: Number(number) });
+        state[name] = Number(number);
+      }
+      return { state };
     },
     convertGet: async (entity, key, meta) => {
       await meta.device.getEndpoint(OUTPUTS[key]).read("genAnalogOutput", ["presentValue"]);
@@ -1044,15 +1087,19 @@ const set = {
   heat_pump: {
     key: [...Object.keys(LOCKOUTS), "heat_pump_balance"],
     convertSet: async (entity, key, value, meta) => {
-      const balance = key === "heat_pump_balance";
-      const presentValue = balance ? BALANCE_LEVELS.indexOf(value) : Number(value);
-      if (balance ? presentValue < 0 : !Number.isFinite(presentValue)) {
-        throw new Error(`${key}: expected ${balance ? BALANCE_LEVELS.join(", ") : "a temperature, °C"}`);
+      const state = {};
+      for (const [name, wanted] of given([...Object.keys(LOCKOUTS), "heat_pump_balance"], key, value, meta)) {
+        const balance = name === "heat_pump_balance";
+        const presentValue = balance ? BALANCE_LEVELS.indexOf(wanted) : Number(wanted);
+        if (balance ? presentValue < 0 : !Number.isFinite(presentValue)) {
+          throw new Error(`${name}: expected ${balance ? BALANCE_LEVELS.join(", ") : "a temperature, °C"}`);
+        }
+        await meta.device
+          .getEndpoint(balance ? HEAT_PUMP_BALANCE : LOCKOUTS[name])
+          .write("genAnalogOutput", { presentValue });
+        state[name] = balance ? wanted : presentValue;
       }
-      await meta.device
-        .getEndpoint(balance ? HEAT_PUMP_BALANCE : LOCKOUTS[key])
-        .write("genAnalogOutput", { presentValue });
-      return { state: { [key]: balance ? value : presentValue } };
+      return { state };
     },
     convertGet: async (entity, key, meta) => {
       const id = key === "heat_pump_balance" ? HEAT_PUMP_BALANCE : LOCKOUTS[key];
@@ -1103,6 +1150,27 @@ const set = {
     },
     convertGet: async (entity, key, meta) => {
       await meta.device.getEndpoint(LOCK_RANGE[key]).read("genAnalogOutput", ["presentValue"]);
+    },
+  },
+  bands: {
+    key: Object.keys(BANDS),
+    // Every band the message sets, in hundredths, as the unit keeps them.
+    convertSet: async (entity, key, value, meta) => {
+      const state = {};
+      for (const [name, wanted] of given(Object.keys(BANDS), key, value, meta)) {
+        const band = Math.round(Number(wanted) * 100) / 100;
+        if (!Number.isFinite(band)) {
+          throw new Error(`${name}: expected a band, °C`);
+        }
+        state[name] = band;
+      }
+      for (const name of Object.keys(state)) {
+        await meta.device.getEndpoint(BANDS[name]).write("genAnalogOutput", { presentValue: state[name] });
+      }
+      return { state };
+    },
+    convertGet: async (entity, key, meta) => {
+      await meta.device.getEndpoint(BANDS[key]).read("genAnalogOutput", ["presentValue"]);
     },
   },
   temperature_lock_pin: {
@@ -1394,13 +1462,17 @@ const set = {
   switches: {
     key: Object.keys(SWITCHES),
     convertSet: async (entity, key, value, meta) => {
-      const requested = String(value).toUpperCase();
-      if (!["ON", "OFF", "TOGGLE"].includes(requested)) {
-        throw new Error(`${key}: expected ON, OFF or TOGGLE, got '${value}'`);
+      const state = {};
+      for (const [name, wanted] of given(Object.keys(SWITCHES), key, value, meta)) {
+        const requested = String(wanted).toUpperCase();
+        if (!["ON", "OFF", "TOGGLE"].includes(requested)) {
+          throw new Error(`${name}: expected ON, OFF or TOGGLE, got '${wanted}'`);
+        }
+        const on = requested === "TOGGLE" ? meta.state[name] !== "ON" : requested === "ON";
+        await meta.device.getEndpoint(SWITCHES[name]).write("genBinaryOutput", { presentValue: on });
+        state[name] = on ? "ON" : "OFF";
       }
-      const on = requested === "TOGGLE" ? meta.state[key] !== "ON" : requested === "ON";
-      await meta.device.getEndpoint(SWITCHES[key]).write("genBinaryOutput", { presentValue: on });
-      return { state: { [key]: on ? "ON" : "OFF" } };
+      return { state };
     },
     convertGet: async (entity, key, meta) => {
       await meta.device.getEndpoint(SWITCHES[key]).read("genBinaryOutput", ["presentValue"]);
@@ -1483,6 +1555,7 @@ const definition = {
     nest.outputs,
     nest.heat_pump,
     nest.lock_range,
+    nest.bands,
     nest.temperature_lock,
     nest.inputs,
     nest.states,
@@ -1510,6 +1583,7 @@ const definition = {
     set.heat_pump,
     set.temperature_lock,
     set.temperature_lock_range,
+    set.bands,
     set.temperature_lock_pin,
     set.clear_schedule,
     set.heating_times,
@@ -1899,6 +1973,26 @@ const definition = {
         );
       }
     }
+    for (const [name, id] of Object.entries(BANDS)) {
+      if (has(device, id)) {
+        const [label, side, runs] =
+          name === "heat_band" ? ["Heating band", "below", "heating"] : ["Cooling band", "above", "cooling"];
+        result.push(
+          e
+            .numeric(name, ea.ALL)
+            .withLabel(label)
+            .withUnit("°C")
+            .withValueMin(BAND_LIMITS[0])
+            .withValueMax(BAND_LIMITS[1])
+            .withValueStep(0.01)
+            .withCategory("config")
+            .withHomeAssistant({ icon: "mdi:arrow-expand-vertical" })
+            .withDescription(
+              `How far the room may drift ${side} the setpoint before ${runs} runs again; setting it turns ${name}_auto off`,
+            ),
+        );
+      }
+    }
     for (const [name, id] of Object.entries(SWITCHES)) {
       if (has(device, id)) {
         const [label, icon, description] = SWITCH_LABELS[name];
@@ -2102,9 +2196,15 @@ const definition = {
       if (
         name.startsWith("hot_water") ||
         name.startsWith("screen_") ||
-        ["filter_reminder", "fan_schedule", "aux_heat_lockout", "compressor_lockout", "emergency_heat_mode"].includes(
-          name,
-        )
+        [
+          "filter_reminder",
+          "fan_schedule",
+          "aux_heat_lockout",
+          "compressor_lockout",
+          "emergency_heat_mode",
+          "heat_band_auto",
+          "cool_band_auto",
+        ].includes(name)
       ) {
         await read(id, "genBinaryOutput");
       } else {
@@ -2112,7 +2212,12 @@ const definition = {
       }
     }
     await read(HOT_WATER_BOOST, "genAnalogOutput");
-    for (const id of [...Object.values(LOCKOUTS), HEAT_PUMP_BALANCE, ...Object.values(LOCK_RANGE)]) {
+    for (const id of [
+      ...Object.values(LOCKOUTS),
+      HEAT_PUMP_BALANCE,
+      ...Object.values(LOCK_RANGE),
+      ...Object.values(BANDS),
+    ]) {
       await read(id, "genAnalogOutput");
     }
     for (const id of Object.values(INPUTS)) {

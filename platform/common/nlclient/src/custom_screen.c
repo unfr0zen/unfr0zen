@@ -794,6 +794,47 @@ static int private_entry(const char *path, unsigned int type) {
 }
 #include "opentherm_worker.h"
 #endif
+/* The maintenance band's selector (BAND_SELECT 0: none) and its object's
+ * layout: each side's band, the means it is selected from, and the window
+ * telling the sides' selections apart (float bits); or older firmware's
+ * fixed bands (BAND_FIXED), 16.16 fixed point, and the instructions making
+ * them. */
+DECLARE_LAYOUT(BAND_SELECT);
+DECLARE_LAYOUT(BAND_HEAT_OFFSET);
+DECLARE_LAYOUT(BAND_HEAT_CHANGE_OFFSET);
+DECLARE_LAYOUT(BAND_HEAT_DURATION_OFFSET);
+DECLARE_LAYOUT(BAND_HEAT_WINDOW);
+DECLARE_LAYOUT(BAND_COOL_OFFSET);
+DECLARE_LAYOUT(BAND_COOL_CHANGE_OFFSET);
+DECLARE_LAYOUT(BAND_COOL_DURATION_OFFSET);
+DECLARE_LAYOUT(BAND_COOL_WINDOW);
+DECLARE_LAYOUT(BAND_FIXED);
+DECLARE_LAYOUT(BAND_FIXED_HEAT);
+DECLARE_LAYOUT(BAND_FIXED_COOL);
+#define BAND_SELECT               LAYOUT(BAND_SELECT)
+#define BAND_HEAT_OFFSET          LAYOUT(BAND_HEAT_OFFSET)
+#define BAND_HEAT_CHANGE_OFFSET   LAYOUT(BAND_HEAT_CHANGE_OFFSET)
+#define BAND_HEAT_DURATION_OFFSET LAYOUT(BAND_HEAT_DURATION_OFFSET)
+#define BAND_HEAT_WINDOW          LAYOUT(BAND_HEAT_WINDOW)
+#define BAND_COOL_OFFSET          LAYOUT(BAND_COOL_OFFSET)
+#define BAND_COOL_CHANGE_OFFSET   LAYOUT(BAND_COOL_CHANGE_OFFSET)
+#define BAND_COOL_DURATION_OFFSET LAYOUT(BAND_COOL_DURATION_OFFSET)
+#define BAND_COOL_WINDOW          LAYOUT(BAND_COOL_WINDOW)
+#define BAND_FIXED                LAYOUT(BAND_FIXED)
+#define BAND_FIXED_HEAT           LAYOUT(BAND_FIXED_HEAT)
+#define BAND_FIXED_COOL           LAYOUT(BAND_FIXED_COOL)
+/* The selector, bound under both names: returning the band, or storing it. */
+extern float native_band_select(void *, float, float, float);
+extern void native_band_select_into(void *, float *, float, float, float);
+/* The fixed bands' instructions in nlclient's text. */
+#define DECLARE_BAND_SITE(name) extern u32 native_band_##name[] __attribute__((visibility("hidden")))
+DECLARE_BAND_SITE(heat_high);
+DECLARE_BAND_SITE(heat_low);
+DECLARE_BAND_SITE(heat_low_add);
+DECLARE_BAND_SITE(cool_high);
+DECLARE_BAND_SITE(cool_low);
+DECLARE_BAND_SITE(cool_low_add);
+#include "band.h"
 
 /* While the owner has the display, nlclient sees none of the ring and button
  * (the owner grabs them), so it would let the display go dark. A thread of
@@ -953,13 +994,14 @@ static void apply_brightness(void *globals) {
     native_fclose(file);
 }
 /* Replace the buckets' commits: each starts the keeper, takes wake requests
- * and applies the screen timeout and brightness, as every bucket change
- * reaches one of them. */
+ * and applies the screen timeout, brightness and maintenance band, as every
+ * bucket change reaches one of them. */
 static int after_commit(void *bucket, int result) {
     void *globals = PTR(bucket, BUCKET_GLOBALS_OFFSET);
     keeper_start(globals);
     apply_screen_timeout(globals);
     apply_brightness(globals);
+    apply_band();
     downlink_activity(bucket);
     return result;
 }

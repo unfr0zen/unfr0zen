@@ -121,6 +121,12 @@ pub struct Discovery {
     /// The thermostat's dial, which the theme preload draws themes in place of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dial: Option<Dial>,
+    /// The maintenance band's selector, where the build learns the band.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub band: Option<super::band::Band>,
+    /// The fixed bands' instructions, where the build has them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub band_fixed: Option<super::band::Fixed>,
 }
 /// The thermostat's dial, nlTempSliderLayer: the layer of the home screen
 /// that shows the temperature, whose draw (the vtable's fifth method, as for
@@ -1115,6 +1121,23 @@ fn survey_with(data: &[u8], find_brightness: fn(&Elf) -> Option<Brightness>) -> 
     let unused = api["native_screen_init"];
     api.insert("native_set_brightness".into(), bright.as_ref().map_or(unused, |b| b.set));
     api.insert("native_apply_brightness".into(), bright.as_ref().map_or(unused, |b| b.apply));
+    // The maintenance band: the selector, bound under both of the screen
+    // code's names for it, where the build learns the band, or the fixed
+    // bands' instructions, where it has those; without them the screen code
+    // leaves the band alone (BAND_SELECT and BAND_FIXED 0) and the names are
+    // bound to the screen initializer so the payload still links. Neither
+    // has a fingerprint: discovery checks their own shape.
+    let band = super::band::discover(&elf, &arm).ok().flatten();
+    let band_fixed = super::band::discover_fixed(&elf, &arm).ok().flatten();
+    for (key, value) in super::band::layout(band.as_ref(), band_fixed.as_ref()) {
+        layout.insert(key.into(), value);
+    }
+    for name in ["native_band_select", "native_band_select_into"] {
+        api.insert(name.into(), band.as_ref().map_or(unused, |b| b.select));
+    }
+    for (name, address) in super::band::natives(band_fixed.as_ref(), unused) {
+        api.insert(name.into(), address);
+    }
     downlink(&elf, &arm, &imports, &mut api, &mut layout, &mut anchors)?;
     let framebuffer = if EGL_IMPORTS.iter().all(|(key, _)| api.contains_key(*key)) {
         anchors.insert("swap_call_slot".into(), swap_call(&elf, api["native_egl_swap"])?);
@@ -1136,6 +1159,7 @@ fn survey_with(data: &[u8], find_brightness: fn(&Elf) -> Option<Brightness>) -> 
         if by_address.contains_key(&address)
             || name == "native_screen_vtable"
             || name.ends_with("_slot")
+            || name.starts_with("native_band_")
             || aliases.contains(&name.as_str())
         {
             continue;
@@ -1156,6 +1180,8 @@ fn survey_with(data: &[u8], find_brightness: fn(&Elf) -> Option<Brightness>) -> 
         stock_sha256: sha256_hex(data),
         framebuffer,
         dial,
+        band,
+        band_fixed,
     };
     Ok((found, objection))
 }

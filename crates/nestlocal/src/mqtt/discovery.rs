@@ -623,6 +623,32 @@ impl Bridge {
             },
         );
         sw(&mut add, "screen_brightness_auto", "Screen brightness auto", "mdi:brightness-auto");
+        // The maintenance band, where the setup set nlclient up to take it:
+        // each side's band, and whether it is the unit's own.
+        if self.band.offered() {
+            use crate::nlclient::band::{Side, HIGHEST, LOWEST};
+            for (side, can, name) in [(Side::Heat, can_heat, "Heating band"), (Side::Cool, can_cool, "Cooling band")] {
+                if !can {
+                    continue;
+                }
+                add(
+                    "number",
+                    side.command(),
+                    name,
+                    fields! {
+                        "value_template" => tmpl(side.command()),
+                        "command_topic" => format!("{set}{}", side.command()),
+                        "min" => num(LOWEST),
+                        "max" => num(HIGHEST),
+                        "step" => num(0.01),
+                        "unit_of_measurement" => "°C",
+                        "entity_category" => "config",
+                        "icon" => "mdi:arrow-expand-vertical",
+                    },
+                );
+                sw(&mut add, side.auto_command(), &format!("{name} auto"), "mdi:auto-mode");
+            }
+        }
         add(
             "button",
             "wake_screen",

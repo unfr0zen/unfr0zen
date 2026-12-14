@@ -58,6 +58,12 @@
 //!       (thermostat/light.rs)
 //!   59  someone close to the unit in the last 15 minutes, from its
 //!       proximity sensor (the gen 1's): Binary Input
+//!   60  the heating maintenance band, how far the room may drift below the
+//!       setpoint before heating runs again, °C (where nlclient takes it,
+//!       with heating): Analog Output (nlclient/band.rs); 61, in SWITCHES,
+//!       makes it the unit's own
+//!   62  the cooling band, above the setpoint, °C (with cooling): Analog
+//!       Output; 63, in SWITCHES, makes it the unit's own
 //!
 //! The Thermostat cluster's weekly schedule is the unit's (thermostat/schedule.rs): Set
 //! Weekly Schedule replaces the days it names, Get Weekly Schedule answers
@@ -74,6 +80,7 @@ use serde_json::Value as Json;
 
 use crate::cloud::json::{number, sprint, truthy, Fields};
 use crate::cloud::weather::{HAForecast, HAWeather};
+use crate::nlclient::band;
 use crate::thermostat::bridge::{self, Bridge};
 
 use super::zcl::{status, Answer, Clusters, Value, HOLD_EXPIRY};
@@ -193,6 +200,8 @@ const LOCK_HIGH_ENDPOINT: u8 = 55;
 const MOTION_ENDPOINT: u8 = 57;
 const LIGHT_ENDPOINT: u8 = 58;
 const APPROACH_ENDPOINT: u8 = 59;
+const HEAT_BAND_ENDPOINT: u8 = 60;
+const COOL_BAND_ENDPOINT: u8 = 62;
 /// The paired sensor in slot N of the sensor selection is on endpoint
 /// SENSOR_ENDPOINTS + N, for slots 1 to 140: Basic (its name as
 /// LocationDescription, cut to 16 bytes, and its serial number), Power
@@ -221,6 +230,8 @@ const SWITCHES: &[(u8, &str, &str)] = &[
     (51, "heat_pump_aux_threshold_enabled", "Aux heat lockout"),
     (52, "heat_pump_comp_threshold_enabled", "Compressor lockout"),
     (53, "emer_heat_enable", "Emergency heat mode"),
+    (61, "heat_band_auto", "Heating band auto"), // to heat
+    (63, "cool_band_auto", "Cooling band auto"), // to cool
 ];
 
 /// The states, by endpoint: their bucket field, description and, past the
@@ -440,6 +451,14 @@ impl Nest {
         for id in [LOCK_LOW_ENDPOINT, LOCK_HIGH_ENDPOINT] {
             endpoints.push(Endpoint { id, device: LEVEL_CONTROLLABLE_OUTPUT, clusters: vec![ANALOG_OUTPUT] });
         }
+        // The maintenance band, where nlclient takes it, for each side the unit can do.
+        let heat_band = bridge.band.offered() && has("can_heat");
+        let cool_band = bridge.band.offered() && has("can_cool");
+        for (id, present) in [(HEAT_BAND_ENDPOINT, heat_band), (COOL_BAND_ENDPOINT, cool_band)] {
+            if present {
+                endpoints.push(Endpoint { id, device: LEVEL_CONTROLLABLE_OUTPUT, clusters: vec![ANALOG_OUTPUT] });
+            }
+        }
         for &(id, key, _) in SWITCHES {
             let present = match key {
                 "heat_pump_aux_threshold_enabled" => aux,
@@ -447,6 +466,8 @@ impl Nest {
                 "emer_heat_enable" => has("has_emer_heat"),
                 "away_temperature_low_enabled" => has("can_heat"),
                 "away_temperature_high_enabled" => has("can_cool"),
+                "heat_band_auto" => heat_band,
+                "cool_band_auto" => cool_band,
                 "target_humidity_enabled" => humidity_control,
                 "hot_water_boost" | "hot_water_schedule" => has("has_hot_water_control"),
                 "filter_reminder_enabled" => has("has_air_filter"),
@@ -928,7 +949,8 @@ impl Nest {
     /// An Analog Output: the fan timer's minutes, the fan schedule's, its
     /// start and end hours, the screen timeout's seconds, the screen's
     /// brightness (with it automatic, the percentage stored for manual, else
-    /// full), the hot water boost's length, or the target humidity.
+    /// full), a side's maintenance band (auto and not yet known,
+    /// band::DEFAULT), the hot water boost's length, or the target humidity.
     fn analog_output(&self, endpoint: u8, attribute: u16) -> Option<Value> {
         let dev = self.view().dev;
         let hour = |field: &str| number(dev.get(field)).map_or(0.0, |s| (s / 3600.0).floor());
@@ -962,6 +984,15 @@ impl Nest {
                     *crate::nlclient::brightness::PERCENTS.end() as f32,
                     percent.unwrap_or(crate::nlclient::brightness::DEFAULT_PERCENT) as f64,
                 )
+            }
+            HEAT_BAND_ENDPOINT | COOL_BAND_ENDPOINT => {
+                let (description, side) = if endpoint == HEAT_BAND_ENDPOINT {
+                    ("Heating band", band::Side::Heat)
+                } else {
+                    ("Cooling band", band::Side::Cool)
+                };
+                let (celsius, _) = band::reported(&dev, side, self.bridge.band.shown());
+                (description, CELSIUS, band::LOWEST as f32, band::HIGHEST as f32, celsius.unwrap_or(band::DEFAULT))
             }
             HOT_WATER_BOOST_ENDPOINT => {
                 let minutes = bridge::hot_water_boost(&dev).unwrap_or(0);
@@ -1023,6 +1054,7 @@ impl Nest {
             {
                 Value::F32(0.5)
             }
+            0x006A if matches!(endpoint, HEAT_BAND_ENDPOINT | COOL_BAND_ENDPOINT) => Value::F32(0.01),
             0x0055 => Value::F32(value as f32),
             0x006F => Value::Bitmap8(0), // status flags: all well
             0x0075 => Value::Enum16(units),
@@ -1057,6 +1089,11 @@ impl Nest {
             }
             (0x0055, Value::F32(v)) if endpoint == SCREEN_BRIGHTNESS_ENDPOINT => {
                 self.apply("screen_brightness", &(v.round() as i64).to_string())
+            }
+            // To the hundredth, as the unit keeps it.
+            (0x0055, Value::F32(v)) if endpoint == HEAT_BAND_ENDPOINT || endpoint == COOL_BAND_ENDPOINT => {
+                let side = if endpoint == HEAT_BAND_ENDPOINT { band::Side::Heat } else { band::Side::Cool };
+                self.apply(side.command(), &format!("{v:.2}"))
             }
             // Whole minutes only: 0 ends the boost, as MQTT's "off".
             (0x0055, Value::F32(v)) if endpoint == HOT_WATER_BOOST_ENDPOINT => match v {
@@ -1275,6 +1312,8 @@ impl Clusters for Nest {
                         | HEAT_PUMP_BALANCE_ENDPOINT
                         | LOCK_LOW_ENDPOINT
                         | LOCK_HIGH_ENDPOINT
+                        | HEAT_BAND_ENDPOINT
+                        | COOL_BAND_ENDPOINT
                 ) =>
             {
                 HOLD_DURATION_ATTRIBUTES
@@ -1386,6 +1425,10 @@ impl Clusters for Nest {
                 Value::Bool(match key {
                     "screen_brightness_auto" => {
                         crate::nlclient::brightness::reported(&self.view().dev, self.bridge.brightness.shown()).1
+                    }
+                    "heat_band_auto" | "cool_band_auto" => {
+                        let side = if key == "heat_band_auto" { band::Side::Heat } else { band::Side::Cool };
+                        band::reported(&self.view().dev, side, self.bridge.band.shown()).1
                     }
                     "schedule_enabled" | "hold" => truthy(self.view().state.get(key)),
                     _ => bridge::switch_on(&self.view().dev, key),
@@ -2132,6 +2175,66 @@ mod tests {
         assert_eq!(n.read(42, ANALOG_OUTPUT, 0x0055), Some(Value::F32(70.0)));
         assert!(n.reported().contains(&(42, ANALOG_OUTPUT, &[0x0055][..])));
         assert!(n.reported().contains(&(43, BINARY_OUTPUT, &[0x0055][..])));
+    }
+
+    #[test]
+    fn the_maintenance_band_is_an_analog_output_per_side_and_auto_a_switch() {
+        let band_ids =
+            |n: &Nest| n.endpoints.iter().map(|e| e.id).filter(|id| (60..=63).contains(id)).collect::<Vec<_>>();
+        let mut n = nest(fields! {}, fields! {"can_heat" => true, "can_cool" => true});
+        assert!(band_ids(&n).is_empty(), "none until the unit's firmware reports a band");
+        assert_eq!(n.grown(), None);
+        n.bridge.band.set_shown(Some(band::Shown { heat: Some(0.28), cool: None }));
+        n.endpoints = n.grown().expect("the band adds its endpoints");
+        assert_eq!(band_ids(&n), [60, 62, 61, 63]);
+        assert_eq!(n.read(60, ANALOG_OUTPUT, 0x001C), Some(Value::Str("Heating band".into())));
+        assert_eq!(n.read(62, ANALOG_OUTPUT, 0x001C), Some(Value::Str("Cooling band".into())));
+        assert_eq!(
+            (n.read(60, ANALOG_OUTPUT, 0x0045), n.read(60, ANALOG_OUTPUT, 0x0041), n.read(60, ANALOG_OUTPUT, 0x006A)),
+            (Some(Value::F32(0.17)), Some(Value::F32(0.83)), Some(Value::F32(0.01)))
+        );
+        assert_eq!(n.read(62, ANALOG_OUTPUT, 0x0075), Some(Value::Enum16(CELSIUS)));
+        assert_eq!(n.read(61, BINARY_OUTPUT, 0x001C), Some(Value::Str("Heating band auto".into())));
+        assert_eq!(n.read(63, BINARY_OUTPUT, 0x001C), Some(Value::Str("Cooling band auto".into())));
+        // Auto: the band in force, else the default.
+        assert_eq!(n.read(61, BINARY_OUTPUT, 0x0055), Some(Value::Bool(true)));
+        assert_eq!(n.read(60, ANALOG_OUTPUT, 0x0055), Some(Value::F32(0.28)));
+        assert_eq!(n.read(62, ANALOG_OUTPUT, 0x0055), Some(Value::F32(band::DEFAULT as f32)));
+        // Setting a band ends auto.
+        assert_eq!(n.write(60, ANALOG_OUTPUT, 0x0055, Value::F32(0.17)), status::SUCCESS);
+        assert_eq!(n.view().dev[band::Side::Heat.field()], 0.17);
+        assert_eq!(n.read(60, ANALOG_OUTPUT, 0x0055), Some(Value::F32(0.17)));
+        assert_eq!(n.read(61, BINARY_OUTPUT, 0x0055), Some(Value::Bool(false)));
+        assert_eq!(band::request(&n.view().dev), "17 0\n");
+        for bad in [0.16, 0.84, f32::NAN] {
+            assert_eq!(n.write(62, ANALOG_OUTPUT, 0x0055, Value::F32(bad)), status::INVALID_VALUE, "{bad}");
+        }
+        // Off, a side with no band set or in force takes the default; on, the unit's own again.
+        assert_eq!(n.write(63, BINARY_OUTPUT, 0x0055, Value::Bool(false)), status::SUCCESS);
+        assert_eq!(n.read(63, BINARY_OUTPUT, 0x0055), Some(Value::Bool(false)));
+        assert_eq!(band::request(&n.view().dev), "17 39\n");
+        assert_eq!(n.write(61, BINARY_OUTPUT, 0x0055, Value::Bool(true)), status::SUCCESS);
+        assert_eq!(n.read(61, BINARY_OUTPUT, 0x0055), Some(Value::Bool(true)));
+        assert_eq!(band::request(&n.view().dev), "0 39\n");
+        assert!(n.reported().contains(&(60, ANALOG_OUTPUT, &[0x0055][..])));
+        assert!(n.reported().contains(&(63, BINARY_OUTPUT, &[0x0055][..])));
+    }
+
+    #[test]
+    fn the_maintenance_band_comes_for_the_sides_the_unit_can_do() {
+        let band_ids = |sh: Fields| {
+            let n = nest(fields! {}, sh);
+            n.bridge.band.set_shown(Some(band::Shown::default()));
+            Nest::new(n.bridge.clone())
+                .endpoints
+                .iter()
+                .map(|e| e.id)
+                .filter(|id| (60..=63).contains(id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(band_ids(fields! {"can_heat" => true}), [60, 61]);
+        assert_eq!(band_ids(fields! {"can_cool" => true}), [62, 63]);
+        assert!(band_ids(fields! {}).is_empty());
     }
 
     #[test]

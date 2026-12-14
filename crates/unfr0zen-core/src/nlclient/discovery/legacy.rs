@@ -279,6 +279,19 @@ pub(super) fn survey(data: &[u8]) -> Result<Discovery> {
     layout.insert("BRIGHTNESS_HIGH_OFFSET".into(), bright.as_ref().map_or(0, |b| b.high));
     api.insert("native_set_brightness".into(), bright.as_ref().map_or(api["native_screen_init"], |b| b.set));
     api.insert("native_apply_brightness".into(), bright.as_ref().map_or(api["native_screen_init"], |b| b.apply));
+    // The fixed bands, as the modern discovery binds them; this ABI predates
+    // the learned band.
+    let unused = api["native_screen_init"];
+    let band_fixed = super::super::band::discover_fixed(&elf, &arm).ok().flatten();
+    for (key, value) in super::super::band::layout(None, band_fixed.as_ref()) {
+        layout.insert(key.into(), value);
+    }
+    for name in ["native_band_select", "native_band_select_into"] {
+        api.insert(name.into(), unused);
+    }
+    for (name, address) in super::super::band::natives(band_fixed.as_ref(), unused) {
+        api.insert(name.into(), address);
+    }
     for (bucket, name) in [
         ("device", "16nlCZDeviceBucket"),
         ("shared", "16nlCZSharedBucket"),
@@ -306,7 +319,11 @@ pub(super) fn survey(data: &[u8]) -> Result<Discovery> {
     let mut fingerprints = BTreeMap::new();
     let mut evidence = BTreeMap::new();
     for (name, &address) in api.iter().chain(&anchors) {
-        if imports.values().any(|&v| v == address) || name == "native_screen_vtable" || name.ends_with("_slot") {
+        if imports.values().any(|&v| v == address)
+            || name == "native_screen_vtable"
+            || name.ends_with("_slot")
+            || name.starts_with("native_band_")
+        {
             continue;
         }
         fingerprints.insert(name.clone(), arm.fingerprint(address)?);
@@ -323,5 +340,7 @@ pub(super) fn survey(data: &[u8]) -> Result<Discovery> {
         stock_sha256: sha,
         framebuffer: None,
         dial: None,
+        band: None,
+        band_fixed,
     })
 }

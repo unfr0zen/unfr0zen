@@ -247,6 +247,45 @@ request applies once per nlclient (`screen.brightness.applied`), so a
 choice on the unit's Brightness screen stays until the next one. What the
 unit shows is in `screen.brightness.state`, which nestlocal reports.
 
+## The maintenance band
+
+How far the room may drift past the setpoint before heating or cooling runs
+again is a band per side, which nestlocal can set
+(`crates/unfr0zen-core/src/nlclient/band.rs`, `src/band.h`). It asks for
+`heat cool` in hundredths of a °C, 0 for the unit's own, 17 to 83 otherwise
+(0.3 to 1.5 °F, the range of Google's own app), in `/var/run/unfr0zen/band`,
+and each bucket commit applies it; what is in force goes to `band.state`
+(`pid heat-set cool-set heat cool`), which nestlocal reports. The setup gives
+nestlocal `-maintenance-band` wherever it bound either kind.
+
+From firmware 6.2 on (the gen 3's 6.2-27 to 6.5-14, the gen E's 6.3-5 and
+6.5-14), nlclient learns each side's band: a selector picks 0.17, 0.28, 0.39
+or 0.50 °C from the side's means of how far and how long its cycles move the
+room, as nlclient loads them and as a cycle ends, and the band object
+(nlElasticBand's parameters) keeps the result, which the controller reads as
+it runs. Discovery finds the selector as the one function loading its first
+threshold (0.0113333), every branch to it (three, unconditional, and no
+stored address), and the band object's layout from the function making two
+of them: each side's means, its window in s2 (3 heating, 5 cooling) and
+where the band goes, returned in s0 or (6.2-27) stored through r1. Every
+branch goes to the screen code's instead, which returns nestlocal's band for
+a side that has one, else the learned one, and names the band object in
+`/var/run/unfr0zen/band.object`, with the pid and start time of the nlclient
+whose it is. A commit writes the request into the band object; a side going back to auto takes the selector's band for its means
+then, as nlclient's own load would. nlclient saves the bands in force and
+loads them only under 0.51 °C, else dropping its means: the setup raises that
+limit, the one literal of the check the load calls first, to 0.84 °C.
+
+Older firmware keeps fixed bands, 0.39 °C heating and 0.56 °C cooling, which
+each rethink of its control makes with immediates, in 16.16 fixed point:
+each side's far end a `movw`, and its near end, less an adjustment, an `rsb`
+of the value's high byte then an `add` of its low byte, all stored to the
+rethink's frame (another function makes the same through r0, for a caller).
+Discovery finds those six instructions; a commit rewrites their immediates
+in nlclient's own text, which mprotect makes writable for it, to nestlocal's
+bands or back to the firmware's own. The safety band and the
+other users of the same values are left alone.
+
 ## The dial's theme
 
 With customizable themes installed, nestlocal's options carry

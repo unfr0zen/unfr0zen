@@ -293,6 +293,48 @@ test("heat pump lockouts and balance write their endpoints and read back", async
   assert.equal(converter.convert(null, message(3, 15)), undefined);
 });
 
+test("the maintenance band writes each side's endpoint in hundredths and its auto switch", async () => {
+  const written = [];
+  const meta = {
+    device: { getEndpoint: (id) => ({ write: async (cluster, values) => written.push([id, cluster, { ...values }]) }) },
+  };
+  const set = writer("heat_band");
+  assert.equal((await set.convertSet(null, "heat_band", "0.17", meta)).state.heat_band, 0.17);
+  assert.equal((await set.convertSet(null, "cool_band", 0.333, meta)).state.cool_band, 0.33);
+  await assert.rejects(set.convertSet(null, "heat_band", "wide", meta));
+  await writer("cool_band_auto").convertSet(null, "cool_band_auto", "OFF", meta);
+  // Both bands in one message: the converter is called once, for the first.
+  const both = { message: { heat_band: 0.28, cool_band: "0.2" } };
+  assert.deepEqual(
+    JSON.parse(JSON.stringify((await set.convertSet(null, "heat_band", 0.28, { ...meta, ...both })).state)),
+    { heat_band: 0.28, cool_band: 0.2 },
+  );
+  assert.deepEqual(written, [
+    [60, "genAnalogOutput", { presentValue: 0.17 }],
+    [62, "genAnalogOutput", { presentValue: 0.33 }],
+    [63, "genBinaryOutput", { presentValue: false }],
+    [60, "genAnalogOutput", { presentValue: 0.28 }],
+    [62, "genAnalogOutput", { presentValue: 0.2 }],
+  ]);
+
+  // The band as the unit's float reports it, to the hundredth, by its converter alone.
+  const message = (id, value) => ({ endpoint: { ID: id }, data: { presentValue: value } });
+  const reported = (id, value) =>
+    JSON.parse(
+      JSON.stringify(
+        definition.fromZigbee
+          .filter((c) => c?.cluster === "genAnalogOutput")
+          .map((c) => c.convert(null, message(id, value)))
+          .filter(Boolean),
+      ),
+    );
+  assert.deepEqual(reported(60, 0.17000000178813934), [{ heat_band: 0.17 }]);
+  assert.deepEqual(reported(62, 0.5), [{ cool_band: 0.5 }]);
+  const switches = definition.fromZigbee.find((c) => c?.cluster === "genBinaryOutput");
+  assert.equal(switches.convert(null, message(61, 1)).heat_band_auto, "ON");
+  assert.equal(switches.convert(null, message(63, 0)).cool_band_auto, "OFF");
+});
+
 test("Home Assistant's climate shows emergency heating as heat and never offers it", () => {
   const payload = {
     mode_command_topic: "zigbee2mqtt/nest/set/system_mode",
@@ -616,4 +658,32 @@ test("each paired sensor reports on its own endpoint and the thermostat's batter
   ]);
   assert.deepEqual(results("msTemperatureMeasurement", 2, { measuredValue: 2080 }), [{ backplate_temperature: 20.8 }]);
   assert.deepEqual(results("genPowerCfg", 101, { batteryPercentageRemaining: 174 }), [{ sensor_1_battery: 87 }]);
+});
+
+test("a message setting several values of one converter writes each", async () => {
+  const written = [];
+  const device = {
+    getEndpoint: (id) => ({ write: async (cluster, values) => written.push([id, cluster, { ...values }]) }),
+  };
+  const state = async (key, message) =>
+    JSON.parse(
+      JSON.stringify((await writer(key).convertSet(null, key, message[key], { device, message, state: {} })).state),
+    );
+  assert.deepEqual(await state("screen_timeout", { screen_timeout: 60, target_humidity: 40 }), {
+    target_humidity: 40,
+    screen_timeout: 60,
+  });
+  assert.deepEqual(await state("sunblock", { sunblock: "ON", early_on: "OFF" }), { sunblock: "ON", early_on: "OFF" });
+  assert.deepEqual(
+    await state("heat_pump_balance", { heat_pump_balance: "balanced", compressor_lockout_temperature: -10 }),
+    { compressor_lockout_temperature: -10, heat_pump_balance: "balanced" },
+  );
+  assert.deepEqual(written, [
+    [4, "genAnalogOutput", { presentValue: 40 }],
+    [40, "genAnalogOutput", { presentValue: 60 }],
+    [12, "genBinaryOutput", { presentValue: true }],
+    [13, "genBinaryOutput", { presentValue: false }],
+    [49, "genAnalogOutput", { presentValue: -10 }],
+    [50, "genAnalogOutput", { presentValue: 2 }],
+  ]);
 });

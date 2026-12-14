@@ -128,6 +128,21 @@ pub fn build(source: &[u8], object: &[u8], sections: &[super::menu::Section]) ->
         let call = 0xeb000000 | ((delta >> 2) as u32 & 0xffffff);
         output[swap_offset..swap_offset + 4].copy_from_slice(&call.to_le_bytes());
     }
+    // Each branch to the maintenance band's selector goes to the screen
+    // code's, which returns nestlocal's band or the learned one.
+    if let Some(band) = &discovery.band {
+        let name = if band.stores { "custom_band_select_into" } else { "custom_band_select" };
+        let target =
+            *linked.symbols.get(name).ok_or_else(|| crate::Error::Device(format!("no {name} in the payload")))?;
+        for &site in &band.sites {
+            let at = elf.offset(site)?;
+            let branch = super::band::redirect(site, word(source, at)?, target)?;
+            output[at..at + 4].copy_from_slice(&branch.to_le_bytes());
+        }
+        // nlclient loads the bands it saved up to the widest the screen code sets.
+        let at = elf.offset(band.limit)?;
+        output[at..at + 4].copy_from_slice(&super::band::LOAD_LIMIT.to_le_bytes());
+    }
     output.resize(offset, 0);
     output.extend(&linked.bytes);
     headers.remove(notes[0]);

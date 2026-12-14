@@ -83,6 +83,10 @@ pub const LOCK_HIGH: u16 = 57;
 pub const MOTION_SENSOR: u16 = 58;
 pub const APPROACH_SENSOR: u16 = 59;
 pub const LIGHT_SENSOR: u16 = 60;
+/// The maintenance band of each side the unit can do, as choices, where the
+/// setup set nlclient up to take it: heating's, then cooling's.
+pub const HEAT_BAND: u16 = 61;
+pub const COOL_BAND: u16 = 62;
 
 /// The screen timeout's choices, seconds: presets of MQTT's number.
 const SCREEN_SECONDS: [i64; 8] = [10, 15, 30, 45, 60, 120, 300, 600];
@@ -644,10 +648,12 @@ impl HoldDuration {
     fn set(&self, mode: u8) -> Result<(), Error> {
         let minutes = match HOLD_MINUTES.get(usize::from(mode)) {
             Some(minutes) => *minutes,
+            // Custom duration keeps the duration in force: a preset is left
+            // alone, a custom one renews an active hold.
             None if usize::from(mode) == HOLD_MINUTES.len() => {
                 let current = self.nest.bridge.schedule_status().hold_minutes;
                 if HOLD_MINUTES.contains(&current) {
-                    return Err(ErrorCode::InvalidInState.into());
+                    return Ok(());
                 }
                 current
             }
@@ -789,9 +795,10 @@ impl mode_select::ClusterHandler for HotWaterBoost {
         _ctx: impl InvokeContext,
         request: mode_select::ChangeToModeRequest<'_>,
     ) -> Result<(), Error> {
+        // Custom duration keeps the boost, or none, in force.
         let mode = request.new_mode()?;
         if mode == Self::CUSTOM {
-            return if self.mode() == Self::CUSTOM { Ok(()) } else { Err(ErrorCode::InvalidInState.into()) };
+            return Ok(());
         }
         let arg = match mode as usize {
             0 => "0".to_string(),
@@ -1155,30 +1162,50 @@ impl mode_select::ClusterHandler for FanSchedule {
     }
 }
 
+/// The maintenance band's endpoints: a side's while the unit takes a band of
+/// its owner's (nlclient/band.rs) and can do that side.
+pub fn bands(nest: &Nest) -> Vec<u16> {
+    if !nest.bridge.band.offered() {
+        return Vec::new();
+    }
+    let view = nest.view();
+    [(HEAT_BAND, "can_heat"), (COOL_BAND, "can_cool")]
+        .into_iter()
+        .filter(|(_, can)| view.shared_flag(can))
+        .map(|(endpoint, _)| endpoint)
+        .collect()
+}
+
 /// The screen's timeout and brightness, as presets of MQTT's numbers (any
-/// other value reads Custom), and the home screen theme.
+/// other value reads Custom), the home screen theme, and each side's
+/// maintenance band: Auto (the unit's own), band::PRESETS, or Custom.
 pub struct Screen {
     pub dataver: Dataver,
     pub nest: Arc<Nest>,
 }
 
-/// One of the screen's settings: its name, the command that sets it, its
-/// choices (a label and the argument the command takes; Custom takes none),
-/// and the one current.
+/// One of these settings: its name, its choices (a label, and the command
+/// and argument that pick it; Custom has none), and the one current.
 struct ScreenSetting {
     name: &'static str,
-    command: &'static str,
-    choices: Vec<(String, Option<String>)>,
+    choices: Vec<(String, Option<(&'static str, String)>)>,
     current: usize,
 }
 
 impl ScreenSetting {
-    /// Presets as (label, value), then Custom, current while `value` is no preset.
-    fn presets(name: &'static str, command: &'static str, presets: Vec<(String, i64)>, value: Option<i64>) -> Self {
-        let current = presets.iter().position(|(_, v)| Some(*v) == value).unwrap_or(presets.len());
-        let mut choices: Vec<_> = presets.into_iter().map(|(label, v)| (label, Some(v.to_string()))).collect();
+    /// Presets of `command` as (label, value), then Custom, current while
+    /// `value` is no preset.
+    fn presets<T: PartialEq + ToString>(
+        name: &'static str,
+        command: &'static str,
+        presets: Vec<(String, T)>,
+        value: Option<T>,
+    ) -> Self {
+        let current = presets.iter().position(|(_, v)| value.as_ref() == Some(v)).unwrap_or(presets.len());
+        let mut choices: Vec<_> =
+            presets.into_iter().map(|(label, v)| (label, Some((command, v.to_string())))).collect();
         choices.push(("Custom".to_string(), None));
-        ScreenSetting { name, command, choices, current }
+        ScreenSetting { name, choices, current }
     }
 }
 
@@ -1199,8 +1226,19 @@ impl Screen {
                 let themes = self.nest.bridge.themes().ok_or(ErrorCode::NotFound)?;
                 let (offered, shown) = (themes.offered(), themes.shown());
                 let current = offered.iter().position(|(_, label)| *label == shown).unwrap_or(0);
-                let choices = offered.into_iter().map(|(id, label)| (label, Some(id))).collect();
-                Ok(ScreenSetting { name: "Home screen theme", command: "theme", choices, current })
+                let choices = offered.into_iter().map(|(id, label)| (label, Some(("theme", id)))).collect();
+                Ok(ScreenSetting { name: "Home screen theme", choices, current })
+            }
+            HEAT_BAND | COOL_BAND => {
+                use crate::nlclient::band::{self, Side};
+                let (side, name) =
+                    if endpoint == HEAT_BAND { (Side::Heat, "Heating band") } else { (Side::Cool, "Cooling band") };
+                let (set, auto) = band::reported(&self.nest.view().dev, side, self.nest.bridge.band.shown());
+                let presets = band::PRESETS.iter().map(|b| (format!("{b:.2} °C"), *b)).collect();
+                let mut setting = ScreenSetting::presets(name, side.command(), presets, set);
+                setting.choices.insert(0, ("Auto".to_string(), Some((side.auto_command(), "ON".to_string()))));
+                setting.current = if auto { 0 } else { setting.current + 1 };
+                Ok(setting)
             }
             _ => Err(ErrorCode::NotFound.into()),
         }
@@ -1210,10 +1248,9 @@ impl Screen {
         let setting = self.setting(endpoint)?;
         let mode = usize::from(mode);
         match setting.choices.get(mode) {
-            Some((_, Some(arg))) => self.nest.apply(setting.command, arg).map_err(failed),
-            // Custom is set from MQTT or the unit; picking it keeps a custom value.
-            Some((_, None)) if mode == setting.current => Ok(()),
-            Some((_, None)) => Err(ErrorCode::InvalidInState.into()),
+            Some((_, Some((command, arg)))) => self.nest.apply(command, arg).map_err(failed),
+            // Custom is set from MQTT, Zigbee or the unit: picking it keeps the value in force.
+            Some((_, None)) => Ok(()),
             None => Err(ErrorCode::ConstraintError.into()),
         }
     }
@@ -1708,7 +1745,8 @@ mod tests {
         screen.set(SCREEN_TIMEOUT, 6).unwrap();
         assert_eq!(field(&unit, "device", crate::nlclient::screen::TIMEOUT), Value::from(300));
         assert_eq!(screen.setting(SCREEN_TIMEOUT).unwrap().current, 6);
-        assert_eq!(code(screen.set(SCREEN_TIMEOUT, 8)), ErrorCode::InvalidInState);
+        screen.set(SCREEN_TIMEOUT, 8).unwrap();
+        assert_eq!(screen.setting(SCREEN_TIMEOUT).unwrap().current, 6, "Custom keeps the timeout in force");
         unit.apply("screen_timeout", "95").unwrap();
         assert_eq!(screen.setting(SCREEN_TIMEOUT).unwrap().current, 8);
         screen.set(SCREEN_TIMEOUT, 8).unwrap();
@@ -1721,6 +1759,45 @@ mod tests {
         assert_eq!(field(&unit, "device", crate::nlclient::brightness::PERCENT), Value::from(30));
         assert_eq!(screen.setting(SCREEN_BRIGHTNESS).unwrap().current, 3);
         assert_eq!(code(screen.set(THEME, 0)), ErrorCode::NotFound, "no themes without -themes");
+    }
+
+    #[test]
+    fn each_sides_band_is_auto_a_band_the_unit_learns_or_custom() {
+        use crate::nlclient::band::{Shown, Side};
+        let unit = nest(fields! {}, fields! {"can_heat" => true});
+        assert_eq!(bands(&unit), Vec::<u16>::new(), "none until nlclient takes a band");
+        unit.bridge.band.set_shown(Some(Shown { heat: Some(0.28), cool: None }));
+        assert_eq!(bands(&unit), [HEAT_BAND], "none for a side the unit cannot do");
+        let screen = Screen { dataver: Dataver::new(0), nest: unit.clone() };
+        let heat = screen.setting(HEAT_BAND).unwrap();
+        let labels: Vec<_> = heat.choices.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(labels, ["Auto", "0.17 °C", "0.28 °C", "0.39 °C", "0.50 °C", "0.56 °C", "0.83 °C", "Custom"]);
+        assert_eq!((heat.name, heat.current), ("Heating band", 0), "auto, whatever band is in force");
+
+        screen.set(HEAT_BAND, 4).unwrap();
+        assert_eq!(field(&unit, "device", Side::Heat.field()), Value::from(0.5));
+        assert_eq!(field(&unit, "device", Side::Heat.auto_field()), Value::Bool(false));
+        assert_eq!(screen.setting(HEAT_BAND).unwrap().current, 4);
+        screen.set(HEAT_BAND, 7).unwrap();
+        assert_eq!(screen.setting(HEAT_BAND).unwrap().current, 4, "Custom keeps the band in force");
+        unit.apply("heat_band", "0.33").unwrap();
+        assert_eq!(screen.setting(HEAT_BAND).unwrap().current, 7);
+        screen.set(HEAT_BAND, 7).unwrap();
+        assert_eq!(field(&unit, "device", Side::Heat.field()), Value::from(0.33), "Custom keeps it");
+        screen.set(HEAT_BAND, 0).unwrap();
+        assert_eq!(field(&unit, "device", Side::Heat.auto_field()), Value::Bool(true));
+        assert_eq!(screen.setting(HEAT_BAND).unwrap().current, 0);
+        assert_eq!(code(screen.set(HEAT_BAND, 8)), ErrorCode::ConstraintError);
+
+        let unit = nest(fields! {}, fields! {"can_heat" => true, "can_cool" => true});
+        unit.bridge.band.set_shown(Some(Shown::default()));
+        assert_eq!(bands(&unit), [HEAT_BAND, COOL_BAND]);
+        let screen = Screen { dataver: Dataver::new(0), nest: unit.clone() };
+        screen.set(COOL_BAND, 1).unwrap();
+        assert_eq!(field(&unit, "device", Side::Cool.field()), Value::from(0.17));
+        let cool = screen.setting(COOL_BAND).unwrap();
+        assert_eq!((cool.name, cool.current), ("Cooling band", 1));
+        assert_eq!(screen.setting(HEAT_BAND).unwrap().current, 0, "each side its own");
     }
 
     #[test]
@@ -1775,7 +1852,10 @@ mod tests {
         let theme = screen.setting(THEME).unwrap();
         assert_eq!(
             theme.choices,
-            [("Nest".to_string(), Some("stock".to_string())), ("LCD".to_string(), Some("lcd".to_string()))]
+            [
+                ("Nest".to_string(), Some(("theme", "stock".to_string()))),
+                ("LCD".to_string(), Some(("theme", "lcd".to_string())))
+            ]
         );
         assert_eq!(theme.current, 1);
         assert_eq!(code(screen.set(THEME, 2)), ErrorCode::ConstraintError);
@@ -1993,7 +2073,7 @@ mod tests {
         assert_eq!(read_modes(), modes);
         let before = changes.load(Ordering::SeqCst);
         let expiry = unit.bridge.schedule_status().hold_until;
-        assert_eq!(code(duration.set(15)), ErrorCode::InvalidInState);
+        duration.set(15).unwrap();
         assert_eq!(unit.bridge.schedule_status().hold_minutes, 1);
         assert_eq!(unit.bridge.schedule_status().hold_until, expiry);
         assert_eq!(changes.load(Ordering::SeqCst), before);
@@ -2276,7 +2356,9 @@ mod tests {
         change(0).unwrap();
         assert_eq!(field(&boost.nest, "device", "hot_water_boost_time_to_end").as_f64(), Some(0.0));
         assert_eq!(boost.current_mode(ctx(HOT_WATER_BOOST)).unwrap(), 0);
-        assert_eq!(code(change(4)), ErrorCode::InvalidInState);
+        let before = field(&boost.nest, "device", "hot_water_boost_time_to_end");
+        change(4).unwrap();
+        assert_eq!(field(&boost.nest, "device", "hot_water_boost_time_to_end"), before, "Custom keeps the boost");
         assert_eq!(code(change(5)), ErrorCode::ConstraintError);
         boost.nest.apply("hot_water_boost", "37").unwrap();
         let end = field(&boost.nest, "device", "hot_water_boost_time_to_end");
