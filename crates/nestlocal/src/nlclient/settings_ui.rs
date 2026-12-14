@@ -212,6 +212,93 @@ fn encode_matter_codes(
     Ok((png_bytes, comm.compute_pretty_pairing_code().to_string()))
 }
 
+/// Calls `f` with the text of the file `name` nlclient writes in DIR (none
+/// while there is none): at once, whenever a file there is written or
+/// renamed into place, and at least every `poll`, on a thread of its own.
+pub fn follow(name: &str, poll: std::time::Duration, f: impl Fn(Option<&str>) + Send + 'static) {
+    follow_in(Path::new(DIR), name, poll, f);
+}
+
+fn follow_in(dir: &Path, name: &str, poll: std::time::Duration, f: impl Fn(Option<&str>) + Send + 'static) {
+    let (dir, path) = (dir.to_path_buf(), dir.join(name));
+    std::thread::spawn(move || {
+        let mut writes = Writes::new();
+        loop {
+            // Watched before it is read: a write in between ends the wait.
+            writes.watch(&dir);
+            f(std::fs::read_to_string(&path).ok().as_deref());
+            writes.wait(poll);
+        }
+    });
+}
+
+/// The files written in a directory, through inotify: a wait ends at the
+/// next one. Without inotify, or while the directory is missing, a wait is
+/// the whole poll.
+#[cfg(target_os = "linux")]
+struct Writes {
+    inotify: Option<std::os::fd::OwnedFd>,
+    watching: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Writes {
+    fn new() -> Self {
+        use std::os::fd::FromRawFd;
+        // SAFETY: inotify_init1 takes only flags.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        // SAFETY: a descriptor inotify_init1 made, owned from here on.
+        Writes { inotify: (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }), watching: false }
+    }
+
+    /// Watches `dir`, unless it does already or cannot.
+    fn watch(&mut self, dir: &Path) {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let (Some(inotify), false) = (&self.inotify, self.watching) else {
+            return;
+        };
+        let Ok(dir) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+            return;
+        };
+        // SAFETY: inotify's descriptor, and dir a valid C string.
+        self.watching = unsafe {
+            libc::inotify_add_watch(inotify.as_raw_fd(), dir.as_ptr(), libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO)
+        } >= 0;
+    }
+
+    /// Until the next write while watching; at most `poll`.
+    fn wait(&self, poll: std::time::Duration) {
+        use std::os::fd::AsRawFd;
+        let fd = match &self.inotify {
+            Some(inotify) if self.watching => inotify.as_raw_fd(),
+            _ => return std::thread::sleep(poll),
+        };
+        let mut ready = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: ready is one pollfd, valid for the call.
+        unsafe { libc::poll(&mut ready, 1, poll.as_millis().min(i32::MAX as u128) as i32) };
+        let mut events = [0u8; 4096];
+        // SAFETY: events is writable for its length; fd does not block.
+        while unsafe { libc::read(fd, events.as_mut_ptr().cast(), events.len()) } > 0 {}
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct Writes;
+
+#[cfg(not(target_os = "linux"))]
+impl Writes {
+    fn new() -> Self {
+        Writes
+    }
+
+    fn watch(&mut self, _dir: &Path) {}
+
+    fn wait(&self, poll: std::time::Duration) {
+        std::thread::sleep(poll);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,5 +459,24 @@ mod tests {
         }
         assert!(catalog.contains("\"Pairing... %us remaining\""));
         assert!(include_str!("../zigbee/mod.rs").contains("\"Pairing... {seconds}s remaining\""));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_followed_file_is_read_as_soon_as_it_is_written_or_renamed_into_place() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        follow_in(dir.path(), "screen.state", Duration::from_secs(60), move |text| {
+            let _ = tx.send(text.map(str::to_owned));
+        });
+        let next = || rx.recv_timeout(Duration::from_secs(2)).expect("read within 2 s, not at the 60 s poll");
+        assert_eq!(next(), None, "no file yet");
+        std::fs::write(dir.path().join("screen.state"), "auto").unwrap();
+        assert_eq!(next().as_deref(), Some("auto"), "written in place");
+        std::fs::write(dir.path().join("screen.state.new"), "38").unwrap();
+        assert_eq!(next().as_deref(), Some("auto"), "another file written there");
+        std::fs::rename(dir.path().join("screen.state.new"), dir.path().join("screen.state")).unwrap();
+        assert_eq!(next().as_deref(), Some("38"), "renamed into place");
     }
 }
