@@ -53,10 +53,41 @@ fn float(arg: &str) -> Option<f64> {
     arg.parse::<f64>().ok().filter(|f| f.is_finite())
 }
 
-/// A temperature in °C within (low, high), to the unit's half degrees.
-pub(crate) fn temperature(arg: &str, (low, high): (f64, f64)) -> Result<f64, String> {
+fn round_temperature_step(c: f64, limits: Option<(f64, f64)>, fahrenheit: bool) -> f64 {
+    if fahrenheit {
+        let f = |c: f64| c * 1.8 + 32.0;
+        let degrees = f(c).round();
+        let degrees = match limits {
+            Some((low, high)) => degrees.clamp(f(low).ceil(), f(high).floor()),
+            None => degrees,
+        };
+        (((degrees - 32.0) / 1.8) * 100_000.0).round() / 100_000.0
+    } else {
+        let halves = (c * 2.0).round();
+        let halves = match limits {
+            Some((low, high)) => halves.clamp((low * 2.0).ceil(), (high * 2.0).floor()),
+            None => halves,
+        };
+        halves / 2.0
+    }
+}
+
+/// A temperature in °C rounded to the unit's steps: half degrees in °C,
+/// whole degrees in °F (given in °C, as nlclient stores them).
+pub(crate) fn round_temperature(c: f64, fahrenheit: bool) -> f64 {
+    round_temperature_step(c, None, fahrenheit)
+}
+
+/// A temperature in °C rounded to the unit's steps inside `(low, high)`.
+pub(crate) fn round_temperature_in(c: f64, limits: (f64, f64), fahrenheit: bool) -> f64 {
+    round_temperature_step(c, Some(limits), fahrenheit)
+}
+
+/// A temperature in °C within (low, high), to the unit's steps.
+pub(crate) fn temperature(arg: &str, limits: (f64, f64), fahrenheit: bool) -> Result<f64, String> {
+    let (low, high) = limits;
     match float(arg) {
-        Some(t) if (low..=high).contains(&t) => Ok((t * 2.0).round() / 2.0),
+        Some(t) if (low..=high).contains(&t) => Ok(round_temperature_in(t, limits, fahrenheit)),
         _ => Err(format!("expected a temperature, {low}-{high} °C")),
     }
 }
@@ -114,6 +145,13 @@ fn device(fields: Fields) -> Result<Change, String> {
 }
 
 impl Bridge {
+    /// Whether the unit displays temperatures in Fahrenheit.
+    pub(crate) fn fahrenheit(&self) -> bool {
+        self.store
+            .get(&format!("device.{}", self.serial))
+            .is_some_and(|o| o.value.get("temperature_scale").and_then(Value::as_str) == Some("F"))
+    }
+
     /// Applies one command, from MQTT, Matter or Zigbee (`from`, for the log).
     pub fn apply(&self, from: &str, name: &str, arg: &str) -> Result<(), String> {
         self.apply_in_mode(from, name, arg, None)
@@ -455,7 +493,7 @@ impl Bridge {
             }
 
             "target" | "target_low" | "target_high" => {
-                let t = temperature(arg, SETPOINT)?;
+                let t = temperature(arg, SETPOINT, self.fahrenheit())?;
                 let field = match name {
                     "target" => "target_temperature",
                     "target_low" => "target_temperature_low",
@@ -582,7 +620,7 @@ impl Bridge {
             "temperature_lock_pin" => device(fields! {LOCK_PIN_HASH => lock_pin_hash(arg, &self.serial)?}),
             // The lock's range; low and high the same lock one temperature.
             "temperature_lock_low" | "temperature_lock_high" => {
-                let t = temperature(arg, LOCK)?;
+                let t = temperature(arg, LOCK, self.fahrenheit())?;
                 let dev = self.equipped(&[])?;
                 let (field, other, low) = if name == "temperature_lock_low" {
                     (LOCK_LOW, LOCK_HIGH, true)
@@ -599,8 +637,8 @@ impl Bridge {
                 }
                 device(fields! {field => num(t)})
             }
-            "away_temperature_low" => device(fields! {name => num(temperature(arg, ECO_LOW)?)}),
-            "away_temperature_high" => device(fields! {name => num(temperature(arg, ECO_HIGH)?)}),
+            "away_temperature_low" => device(fields! {name => num(temperature(arg, ECO_LOW, self.fahrenheit())?)}),
+            "away_temperature_high" => device(fields! {name => num(temperature(arg, ECO_HIGH, self.fahrenheit())?)}),
 
             // While Heat Pump Balance is on the unit sets the aux heat
             // lockout itself and puts back any other: a lockout of one's
@@ -608,7 +646,7 @@ impl Bridge {
             "heat_pump_aux_threshold" | "heat_pump_aux_threshold_enabled" => {
                 let dev = self.equipped(&["has_heat_pump", "has_aux_heat"])?;
                 let mut f = if name == "heat_pump_aux_threshold" {
-                    fields! {name => num(temperature(arg, AUX_LOCKOUT)?)}
+                    fields! {name => num(temperature(arg, AUX_LOCKOUT, self.fahrenheit())?)}
                 } else {
                     fields! {name => on_off(arg)?}
                 };
@@ -619,7 +657,7 @@ impl Bridge {
             }
             "heat_pump_comp_threshold" => {
                 self.equipped(&["has_heat_pump"])?;
-                device(fields! {name => num(temperature(arg, COMPRESSOR_LOCKOUT)?)})
+                device(fields! {name => num(temperature(arg, COMPRESSOR_LOCKOUT, self.fahrenheit())?)})
             }
             "heat_pump_comp_threshold_enabled" => {
                 self.equipped(&["has_heat_pump"])?;
@@ -761,10 +799,9 @@ impl Bridge {
                 // The days the command names replace theirs (schedule.rs).
                 let empty = Fields::new();
                 let bucket = schedule.unwrap_or(&empty);
-                let dev = self.store.get(&format!("device.{}", self.serial)).map(|o| o.value).unwrap_or_default();
                 let shared = self.store.get(&format!("shared.{}", self.serial)).map(|o| o.value).unwrap_or_default();
                 let mode = Self::schedule_mode(bucket, &shared)?;
-                let fahrenheit = dev.get("temperature_scale").and_then(Value::as_str) == Some("F");
+                let fahrenheit = self.fahrenheit();
                 let limits = if matches!(from, "zigbee" | "matter") { (9., 32.) } else { (4.5, 35.) };
                 let translated;
                 let arg = if name == "schedule" {
@@ -990,6 +1027,51 @@ mod tests {
         ] {
             assert!(b.fields(name, arg).is_err(), "{name} {arg} accepted");
         }
+    }
+
+    #[test]
+    fn fahrenheit_setpoints_round_to_whole_degrees_fahrenheit() {
+        let b = test_bridge();
+        b.store.merge("device.S", &fields! {"temperature_scale" => "F"}, 0, 0, true);
+        // 71.0 °F (21.667 °C) and 71.2 °F (21.778 °C) both round to 71 °F,
+        // and 70.2 °F (21.222 °C) rounds to 70 °F.
+        for (name, arg, bucket, field, want) in [
+            ("target", "21.6667", "shared", "target_temperature", 21.66667),
+            ("target", "21.7778", "shared", "target_temperature", 21.66667),
+            ("target_low", "21.2222", "shared", "target_temperature_low", 21.11111),
+            ("target_high", "22.7778", "shared", "target_temperature_high", 22.77778),
+            ("away_temperature_low", "18.89", "device", "away_temperature_low", 18.88889),
+            ("away_temperature_high", "24.44", "device", "away_temperature_high", 24.44444),
+        ] {
+            let (got_bucket, got) = b.fields(name, arg).unwrap().unwrap();
+            assert_eq!(got_bucket, bucket, "{name} {arg}");
+            assert_eq!(got[field], num(want), "{name} {arg}");
+        }
+        // Limit values clamp to whole °F inside their bounds instead of rounding past them.
+        b.store.merge("device.S", &fields! {"has_heat_pump" => true, "has_aux_heat" => true}, 0, 0, true);
+        for (name, arg, bucket, field, want) in [
+            ("target", "4.5", "shared", "target_temperature", 5.0),
+            ("target", "35.0", "shared", "target_temperature", 35.0),
+            ("temperature_lock_low", "4.5", "device", LOCK_LOW, 5.0),
+            ("away_temperature_low", "4.5", "device", "away_temperature_low", 5.0),
+            ("away_temperature_low", "21.0", "device", "away_temperature_low", 20.55556),
+            ("away_temperature_high", "24.0", "device", "away_temperature_high", 24.44444),
+            ("away_temperature_high", "32.0", "device", "away_temperature_high", 31.66667),
+            ("heat_pump_aux_threshold", "-17.5", "device", "heat_pump_aux_threshold", -17.22222),
+            ("heat_pump_aux_threshold", "32.0", "device", "heat_pump_aux_threshold", 31.66667),
+            ("heat_pump_comp_threshold", "-31.5", "device", "heat_pump_comp_threshold", -31.11111),
+            ("heat_pump_comp_threshold", "0", "device", "heat_pump_comp_threshold", 0.0),
+        ] {
+            let (got_bucket, got) = b.fields(name, arg).unwrap().unwrap();
+            assert_eq!(got_bucket, bucket, "{name} {arg}");
+            assert_eq!(got[field], num(want), "{name} {arg}");
+        }
+        // Switching back to Celsius restores 0.5 °C rounding.
+        b.store.merge("device.S", &fields! {"temperature_scale" => "C"}, 1, 0, true);
+        let (_, got) = b.fields("target", "21.7778").unwrap().unwrap();
+        assert_eq!(got["target_temperature"], num(22.0));
+        let (_, got) = b.fields("target", "4.5").unwrap().unwrap();
+        assert_eq!(got["target_temperature"], num(4.5));
     }
 
     #[test]

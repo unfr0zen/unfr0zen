@@ -168,7 +168,11 @@ impl Bridge {
                     ("high", "target_temperature_high"),
                 ] {
                     if let Some(value) = fields.get(input) {
-                        let t = crate::thermostat::commands::temperature(&value.to_string(), (4.5, 35.0))?;
+                        let t = crate::thermostat::commands::temperature(
+                            &value.to_string(),
+                            (4.5, 35.0),
+                            self.fahrenheit(),
+                        )?;
                         target.insert(output.into(), crate::cloud::json::num(t));
                     }
                 }
@@ -1080,5 +1084,14 @@ mod tests {
         assert_eq!(b.schedule_status().hold_until, None);
         assert_eq!(b.schedule_status().hold_minutes, 1440);
         assert_eq!(b.store.get("schedule.S").unwrap().value, week("HEAT", 19.0));
+    }
+
+    #[test]
+    fn fahrenheit_hold_rounds_temperature_to_whole_degrees_fahrenheit() {
+        let b = crate::thermostat::bridge::tests::test_bridge();
+        setup(&b);
+        b.store.merge("device.S", &fields! {"temperature_scale" => "F"}, 1, 0, true);
+        b.control_schedule("hold", r#"{"minutes":15,"temperature":21.7778}"#, NOW).unwrap();
+        assert_eq!(b.store.get("shared.S").unwrap().value["target_temperature"], json!(21.66667));
     }
 }
