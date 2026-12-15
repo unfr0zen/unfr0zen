@@ -42,8 +42,12 @@ fn holds_da14580(config: &flags::Config) -> bool {
 /// rustls deprecates its ring provider for lacking post-quantum key
 /// exchange, which it offers with aws-lc-rs alone.
 #[allow(deprecated)]
+pub fn crypto() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 pub fn install_crypto() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = Arc::unwrap_or_clone(crypto()).install_default();
 }
 
 /// The hostname, which the unit sets to its serial.
@@ -77,7 +81,9 @@ fn server_tls(cert: &str, key: &str) -> Result<Arc<rustls::ServerConfig>, String
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("{cert}: {e}"))?;
     let key = PrivateKeyDer::from_pem_file(key).map_err(|e| format!("{key}: {e}"))?;
-    let config = rustls::ServerConfig::builder()
+    let config = rustls::ServerConfig::builder_with_provider(crate::crypto())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("{cert}: {e}"))?;

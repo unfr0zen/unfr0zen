@@ -55,7 +55,10 @@ pub fn mqtt_tls_config(ca_file: &str) -> Result<Arc<ClientConfig>, String> {
             return Err(format!("{ca_file}: no usable certificate"));
         }
     }
-    Ok(Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()))
+    let builder = ClientConfig::builder_with_provider(crate::crypto())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?;
+    Ok(Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
 }
 
 #[cfg(test)]

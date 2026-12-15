@@ -23,7 +23,10 @@ fn tls() -> Arc<rustls::ClientConfig> {
     CONFIG
         .get_or_init(|| {
             let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-            Arc::new(rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth())
+            let builder = rustls::ClientConfig::builder_with_provider(crate::crypto())
+                .with_safe_default_protocol_versions()
+                .expect("ring supports TLS 1.2 and 1.3");
+            Arc::new(builder.with_root_certificates(roots).with_no_client_auth())
         })
         .clone()
 }
