@@ -481,10 +481,11 @@ impl power_source::ClusterHandler for Battery {
     }
 
     fn bat_charge_level(&self, _ctx: impl ReadContext) -> Result<power_source::BatChargeLevelEnum, Error> {
-        Ok(match self.nest.view().device_number("battery_level") {
-            Some(v) if v < crate::system::power::EMPTY => power_source::BatChargeLevelEnum::Critical,
-            Some(v) if v < crate::system::power::LOW => power_source::BatChargeLevelEnum::Warning,
-            _ => power_source::BatChargeLevelEnum::OK,
+        use crate::system::power::{charge, Charge};
+        Ok(match self.nest.view().device_number("battery_level").map(charge) {
+            Some(Charge::Critical) => power_source::BatChargeLevelEnum::Critical,
+            Some(Charge::Low) => power_source::BatChargeLevelEnum::Warning,
+            Some(Charge::Ok) | None => power_source::BatChargeLevelEnum::OK,
         })
     }
 
