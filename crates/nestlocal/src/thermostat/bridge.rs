@@ -523,12 +523,7 @@ pub(crate) fn backplate_temperature(dev: &Fields) -> Option<f64> {
 /// A temperature as the unit's screen shows it: to the half degree in °C,
 /// the whole degree in °F, given in °C to the hundredth.
 fn on_screen(dev: &Fields, v: Option<&Value>) -> Option<f64> {
-    let celsius = number(v)?;
-    let shown = if sprint(dev.get("temperature_scale")) == "F" {
-        ((celsius * 1.8 + 32.0).round() - 32.0) / 1.8
-    } else {
-        (celsius * 2.0).round() / 2.0
-    };
+    let shown = crate::thermostat::commands::round_temperature(number(v)?, sprint(dev.get("temperature_scale")) == "F");
     Some((shown * 100.0).round() / 100.0)
 }
 

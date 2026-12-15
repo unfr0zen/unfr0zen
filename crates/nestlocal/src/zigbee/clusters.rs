@@ -2064,6 +2064,23 @@ mod tests {
     }
 
     #[test]
+    fn fahrenheit_setpoint_writes_round_to_whole_degrees_fahrenheit() {
+        let n = nest(
+            fields! {"temperature_scale" => "F"},
+            fields! {"target_temperature_type" => "heat", "target_temperature" => 21.11111, "can_heat" => true},
+        );
+        for centi in [2167, 2178] {
+            assert_eq!(n.write(1, THERMOSTAT, 0x0012, Value::I16(centi)), status::SUCCESS);
+            assert_eq!(n.read(1, THERMOSTAT, 0x0012), Some(Value::I16(2167)));
+            assert_eq!(n.bridge.store.get("shared.S").unwrap().value["target_temperature"], Json::from(21.66667));
+        }
+        // setpointRaiseLower up 0.6 °C (~1 °F) from 71 °F reaches 72 °F.
+        assert_eq!(n.command(1, THERMOSTAT, 0x00, &[0x00, 6]), status::SUCCESS.into());
+        assert_eq!(n.read(1, THERMOSTAT, 0x0012), Some(Value::I16(2222)));
+        assert_eq!(n.bridge.store.get("shared.S").unwrap().value["target_temperature"], Json::from(22.22222));
+    }
+
+    #[test]
     fn the_fan_and_the_analog_outputs_take_what_mqtt_takes() {
         let n = nest(fields! {"has_fan" => true, "has_humidifier" => true}, fields! {"can_heat" => true});
         assert_eq!(n.read(1, FAN, 0x0000), Some(Value::Enum8(0x05)));

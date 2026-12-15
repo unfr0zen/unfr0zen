@@ -173,10 +173,6 @@ fn hundredth(c: f64) -> f64 {
     (c * 100.0).round() / 100.0
 }
 
-fn half(c: f64) -> f64 {
-    (c * 2.0).round() / 2.0
-}
-
 /// The schedule as <base>/heating_times has it: {"mode": "heat", "days":
 /// {"mon": [{"time": "06:00", "temp": 20.5}, ...], ...}}, every day named,
 /// °C to the hundredth; a range schedule's setpoints are {"time", "low",
@@ -419,15 +415,7 @@ pub fn write(bucket: &Fields, arg: &str, now: i64, fahrenheit: bool, limits: (f6
             }
         }
     }
-    let stored = |c: f64| {
-        if fahrenheit {
-            let f = |c: f64| c * 1.8 + 32.0;
-            let degrees = f(c).round().clamp(f(limits.0).ceil(), f(limits.1).floor());
-            (((degrees - 32.0) / 1.8) * 100_000.0).round() / 100_000.0
-        } else {
-            half(c)
-        }
-    };
+    let stored = |c: f64| crate::thermostat::commands::round_temperature_in(c, limits, fahrenheit);
     let offset = chrono::Local.timestamp_opt(now, 0).single().map_or(0, |t| t.offset().local_minus_utc());
     let typ = match kind {
         Kind::Heat => "HEAT",

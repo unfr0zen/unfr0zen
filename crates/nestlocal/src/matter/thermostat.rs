@@ -616,15 +616,17 @@ impl<'a> Thermostat<'a> {
         self.apart(eco_heat.map_or(heat, centi), eco_cool.map_or(cool, centi), eco_heat.is_none() && eco_cool.is_some())
     }
 
-    /// Sets the occupied setpoints given, to the unit's half degrees. One
+    /// Sets the occupied setpoints given, to the unit's steps. One
     /// that comes within the dead band of the other moves the other.
     /// Outside range mode, the side that is not the target moves only when
     /// written: the target otherwise keeps it clear as it reads.
     fn change(&self, heat: Option<i16>, cool: Option<i16>) -> Result<(), Error> {
         let view = self.nest.view();
         let mode = view.mode();
+        let fahrenheit = view.device_str("temperature_scale") == "F";
+        let step = |centi: i16| step_centi(centi, fahrenheit);
         let (old_heat, old_cool) = self.regular_targets(&view);
-        let (new_heat, new_cool) = self.apart(heat.map_or(old_heat, half), cool.map_or(old_cool, half), heat.is_none());
+        let (new_heat, new_cool) = self.apart(heat.map_or(old_heat, step), cool.map_or(old_cool, step), heat.is_none());
         // Off eco: the setpoints written are now the ones in force.
         if view.state_str("preset") == "eco" {
             self.set("preset", "none")?;
@@ -1202,9 +1204,9 @@ impl ClusterHandler for Thermostat<'_> {
     }
 }
 
-/// A Matter temperature to the unit's half degrees, as the commands round it.
-fn half(centi: i16) -> i16 {
-    ((f64::from(centi) / 50.0).round() * 50.0) as i16
+/// A Matter temperature to the unit's steps, as the commands round it.
+fn step_centi(centi: i16, fahrenheit: bool) -> i16 {
+    (crate::thermostat::commands::round_temperature(f64::from(centi) / 100.0, fahrenheit) * 100.0).round() as i16
 }
 
 /// A Matter temperature as the °C argument the commands take.
@@ -1541,14 +1543,17 @@ mod tests {
         t.set_occupied_cooling_setpoint(ctx(1), 2040).unwrap();
         assert_eq!(low_high(&t), (Some(19.0), Some(20.5)));
 
-        // Rounded as the unit stores it: 22.3 °C is 22.5, too close to 23.8.
+        // In °F, rounded to whole °F: 22.3 °C is 72 °F (clear of 23.8 °C / 75 °F),
+        // while 22.6 °C is 73 °F, too close to 75 °F so cooling moves to 76 °F.
         let t = thermostat(
             fields! {"temperature_scale" => "F"},
             fields! {"target_temperature_type" => "range", "target_temperature_low" => 19.0,
             "target_temperature_high" => 23.8},
         );
         t.set_occupied_heating_setpoint(ctx(1), 2230).unwrap();
-        assert_eq!(low_high(&t), (Some(22.5), Some(24.0)));
+        assert_eq!(low_high(&t), (Some(22.22222), Some(23.8)));
+        t.set_occupied_heating_setpoint(ctx(1), 2260).unwrap();
+        assert_eq!(low_high(&t), (Some(22.77778), Some(24.44444)));
     }
 
     #[test]
@@ -1623,6 +1628,40 @@ mod tests {
         assert_eq!(raise_lower(&t, Cool, 10).unwrap_err().code(), ErrorCode::InvalidCommand);
         raise_lower(&t, Both, 10).unwrap();
         assert_eq!(shared(&t, "target_temperature"), Some(21.0));
+    }
+
+    #[test]
+    fn fahrenheit_setpoint_writes_round_to_whole_degrees_fahrenheit() {
+        let t = thermostat(
+            fields! {"temperature_scale" => "F"},
+            fields! {"target_temperature_type" => "heat", "target_temperature" => 21.11111, "can_heat" => true},
+        );
+        // 71.0 °F (2167) and 71.2 °F (2178) both store 71 °F and read back as 2167.
+        for centi in [2167, 2178] {
+            t.set_occupied_heating_setpoint(ctx(1), centi).unwrap();
+            assert_eq!(shared(&t, "target_temperature"), Some(21.66667), "centi {centi}");
+            assert_eq!(t.occupied_heating_setpoint(ctx(1)).unwrap(), 2167, "centi {centi}");
+        }
+        // In Auto, moving heating within the dead band pushes cooling a whole °F clear.
+        let t = thermostat(
+            fields! {"temperature_scale" => "F"},
+            fields! {"target_temperature_type" => "range", "target_temperature_low" => 20.0,
+            "target_temperature_high" => 22.22222, "can_heat" => true, "can_cool" => true},
+        );
+        t.set_occupied_heating_setpoint(ctx(1), 2167).unwrap();
+        assert_eq!(
+            (shared(&t, "target_temperature_low"), shared(&t, "target_temperature_high")),
+            (Some(21.66667), Some(23.33333))
+        );
+        assert_eq!(
+            (t.occupied_heating_setpoint(ctx(1)).unwrap(), t.occupied_cooling_setpoint(ctx(1)).unwrap()),
+            (2167, 2333)
+        );
+        // Unoccupied (eco) limits clamp inside their bounds in °F instead of rounding past them.
+        t.set_unoccupied_heating_setpoint(ctx(1), 2100).unwrap();
+        t.set_unoccupied_cooling_setpoint(ctx(1), 2400).unwrap();
+        assert_eq!(field(&t.nest, "device", "away_temperature_low").as_f64(), Some(20.55556));
+        assert_eq!(field(&t.nest, "device", "away_temperature_high").as_f64(), Some(24.44444));
     }
 
     #[test]
