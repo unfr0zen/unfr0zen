@@ -1179,7 +1179,8 @@ pub fn bands(nest: &Nest) -> Vec<u16> {
 
 /// The screen's timeout and brightness, as presets of MQTT's numbers (any
 /// other value reads Custom), the home screen theme, and each side's
-/// maintenance band: Auto (the unit's own), band::PRESETS, or Custom.
+/// maintenance band: Auto (the unit's own), the presets of the unit's scale
+/// (band::PRESETS_CELSIUS or band::PRESETS_FAHRENHEIT), or Custom.
 pub struct Screen {
     pub dataver: Dataver,
     pub nest: Arc<Nest>,
@@ -1234,8 +1235,11 @@ impl Screen {
                 use crate::nlclient::band::{self, Side};
                 let (side, name) =
                     if endpoint == HEAT_BAND { (Side::Heat, "Heating band") } else { (Side::Cool, "Cooling band") };
-                let (set, auto) = band::reported(&self.nest.view().dev, side, self.nest.bridge.band.shown());
-                let presets = band::PRESETS.iter().map(|b| (format!("{b:.2} °C"), *b)).collect();
+                let view = self.nest.view();
+                let (set, auto) = band::reported(&view.dev, side, self.nest.bridge.band.shown());
+                let fahrenheit = view.device_str("temperature_scale") == "F";
+                let presets = if fahrenheit { band::PRESETS_FAHRENHEIT } else { band::PRESETS_CELSIUS };
+                let presets = presets.iter().map(|b| (band::preset_label(*b, fahrenheit), *b)).collect();
                 let mut setting = ScreenSetting::presets(name, side.command(), presets, set);
                 setting.choices.insert(0, ("Auto".to_string(), Some((side.auto_command(), "ON".to_string()))));
                 setting.current = if auto { 0 } else { setting.current + 1 };
@@ -1763,7 +1767,7 @@ mod tests {
     }
 
     #[test]
-    fn each_sides_band_is_auto_a_band_the_unit_learns_or_custom() {
+    fn each_sides_band_is_auto_a_choice_in_the_units_scale_or_custom() {
         use crate::nlclient::band::{Shown, Side};
         let unit = nest(fields! {}, fields! {"can_heat" => true});
         assert_eq!(bands(&unit), Vec::<u16>::new(), "none until nlclient takes a band");
@@ -1772,33 +1776,66 @@ mod tests {
         let screen = Screen { dataver: Dataver::new(0), nest: unit.clone() };
         let heat = screen.setting(HEAT_BAND).unwrap();
         let labels: Vec<_> = heat.choices.iter().map(|(label, _)| label.as_str()).collect();
-        assert_eq!(labels, ["Auto", "0.17 °C", "0.28 °C", "0.39 °C", "0.50 °C", "0.56 °C", "0.83 °C", "Custom"]);
+        assert_eq!(labels, ["Auto", "0.2 °C", "0.3 °C", "0.4 °C", "0.5 °C", "0.8 °C", "Custom"]);
         assert_eq!((heat.name, heat.current), ("Heating band", 0), "auto, whatever band is in force");
 
         screen.set(HEAT_BAND, 4).unwrap();
         assert_eq!(field(&unit, "device", Side::Heat.field()), Value::from(0.5));
         assert_eq!(field(&unit, "device", Side::Heat.auto_field()), Value::Bool(false));
         assert_eq!(screen.setting(HEAT_BAND).unwrap().current, 4);
-        screen.set(HEAT_BAND, 7).unwrap();
+        screen.set(HEAT_BAND, 6).unwrap();
         assert_eq!(screen.setting(HEAT_BAND).unwrap().current, 4, "Custom keeps the band in force");
         unit.apply("heat_band", "0.33").unwrap();
-        assert_eq!(screen.setting(HEAT_BAND).unwrap().current, 7);
-        screen.set(HEAT_BAND, 7).unwrap();
+        assert_eq!(screen.setting(HEAT_BAND).unwrap().current, 6);
+        screen.set(HEAT_BAND, 6).unwrap();
         assert_eq!(field(&unit, "device", Side::Heat.field()), Value::from(0.33), "Custom keeps it");
         screen.set(HEAT_BAND, 0).unwrap();
         assert_eq!(field(&unit, "device", Side::Heat.auto_field()), Value::Bool(true));
         assert_eq!(screen.setting(HEAT_BAND).unwrap().current, 0);
-        assert_eq!(code(screen.set(HEAT_BAND, 8)), ErrorCode::ConstraintError);
+        assert_eq!(code(screen.set(HEAT_BAND, 7)), ErrorCode::ConstraintError);
+
+        // A unit showing °F offers °F's choices, each set in °C.
+        unit.apply("temperature_scale", "F").unwrap();
+        screen.set(HEAT_BAND, 4).unwrap();
+        assert_eq!(field(&unit, "device", Side::Heat.field()), Value::from(0.56));
+        let heat = screen.setting(HEAT_BAND).unwrap();
+        let labels: Vec<_> = heat.choices.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(labels, ["Auto", "0.3 °F", "0.5 °F", "0.7 °F", "1 °F", "1.5 °F", "Custom"]);
+        assert_eq!(heat.current, 4);
+        unit.apply("heat_band", "0.5").unwrap();
+        assert_eq!(screen.setting(HEAT_BAND).unwrap().current, 6, "a °C choice is Custom in °F");
 
         let unit = nest(fields! {}, fields! {"can_heat" => true, "can_cool" => true});
         unit.bridge.band.set_shown(Some(Shown::default()));
         assert_eq!(bands(&unit), [HEAT_BAND, COOL_BAND]);
         let screen = Screen { dataver: Dataver::new(0), nest: unit.clone() };
         screen.set(COOL_BAND, 1).unwrap();
-        assert_eq!(field(&unit, "device", Side::Cool.field()), Value::from(0.17));
+        assert_eq!(field(&unit, "device", Side::Cool.field()), Value::from(0.2));
         let cool = screen.setting(COOL_BAND).unwrap();
         assert_eq!((cool.name, cool.current), ("Cooling band", 1));
         assert_eq!(screen.setting(HEAT_BAND).unwrap().current, 0, "each side its own");
+    }
+
+    #[test]
+    fn every_band_choice_reaches_nlclient_and_reads_back_to_the_hundredth() {
+        use crate::nlclient::band::{self, Side};
+        for (scale, presets) in [("C", band::PRESETS_CELSIUS), ("F", band::PRESETS_FAHRENHEIT)] {
+            let unit = nest(fields! {"temperature_scale" => scale}, fields! {"can_heat" => true});
+            unit.bridge.band.set_shown(Some(band::Shown::default()));
+            let screen = Screen { dataver: Dataver::new(0), nest: unit.clone() };
+            for (i, preset) in presets.into_iter().enumerate() {
+                let mode = i + 1;
+                screen.set(HEAT_BAND, mode as u8).unwrap();
+                assert_eq!(field(&unit, "device", Side::Heat.field()), Value::from(preset), "{scale} {preset}");
+                let hundredths = (preset * 100.0).round() as u32;
+                assert_eq!(band::request(&unit.view().dev), format!("{hundredths} 0\n"), "{scale} {preset}");
+                // In force as nlclient reports it, in hundredths: still that choice.
+                let shown = band::parse_state(&format!("1 {hundredths} 0 {hundredths} 0"));
+                unit.bridge.band.set_shown(shown);
+                assert_eq!(shown.and_then(|s| s.heat), Some(preset), "{scale} {preset}");
+                assert_eq!(screen.setting(HEAT_BAND).unwrap().current, mode, "{scale} {preset}");
+            }
+        }
     }
 
     #[test]
