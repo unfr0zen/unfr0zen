@@ -136,6 +136,13 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// The timestamp for a change the store makes itself: now, but past `after`.
+/// nlclient takes a bucket only with a timestamp newer than its copy's, so one
+/// stamped from a clock behind the bucket's would never reach it.
+fn stamp_after(after: i64) -> i64 {
+    now_ms().max(after.saturating_add(1))
+}
+
 impl Store {
     /// The store at path, with the buckets the file there holds.
     pub fn new(path: impl Into<PathBuf>) -> Arc<Store> {
@@ -288,11 +295,11 @@ impl Store {
             if changed {
                 o.revision = if rev > o.revision { rev } else { o.revision + 1 };
                 o.timestamp = if corrected {
-                    now_ms().max(ts.saturating_add(1))
+                    stamp_after(ts.max(o.timestamp))
                 } else if ts > 0 {
                     ts
                 } else {
-                    now_ms()
+                    stamp_after(o.timestamp)
                 };
                 track_unconfirmed(old, &mut o, from_device && !corrected);
             }
@@ -345,7 +352,7 @@ impl Store {
                 if value_changed || local_changed {
                     if value_changed {
                         o.revision += 1;
-                        o.timestamp = now_ms();
+                        o.timestamp = stamp_after(o.timestamp);
                         track_unconfirmed(old, o, false);
                     }
                     local |= local_changed;
@@ -395,7 +402,7 @@ impl Store {
             let mut inner = self.inner.lock().unwrap();
             let o = inner.objects.get_mut(key)?;
             o.revision = o.revision.max(revision).saturating_add(1);
-            o.timestamp = now_ms().max(o.timestamp.max(timestamp).saturating_add(1));
+            o.timestamp = stamp_after(o.timestamp.max(timestamp));
             if let Some(u) = &mut o.unconfirmed {
                 u.revision = o.revision;
             }
@@ -553,6 +560,24 @@ pub mod tests {
         assert!(!changed && o.revision == 1);
         let (o, changed) = s.merge("device.S", &fields! {"t" => 21}, 7, 1234, true);
         assert!(changed && o.revision == 7 && o.timestamp == 1234 && o.value["t"] == json!(21));
+    }
+
+    #[test]
+    fn local_changes_stamp_past_a_bucket_from_a_clock_ahead() {
+        let s = temp_store();
+        let ahead = now_ms() + 86_400_000;
+        s.merge("shared.S", &fields! {"t" => 20}, 4, ahead, true);
+        let (o, _) = s.merge("shared.S", &fields! {"t" => 21}, 0, 0, false);
+        assert_eq!((o.revision, o.timestamp), (5, ahead + 1));
+        let (o, _) = s.merge("shared.S", &fields! {"h" => 40}, 0, 0, true);
+        assert_eq!((o.revision, o.timestamp), (6, ahead + 2));
+        s.transaction(|objects| {
+            objects.get_mut("shared.S").unwrap().value.insert("t".into(), json!(22));
+            Ok(())
+        })
+        .unwrap();
+        let o = s.get("shared.S").unwrap();
+        assert_eq!((o.revision, o.timestamp), (7, ahead + 3));
     }
 
     #[test]
