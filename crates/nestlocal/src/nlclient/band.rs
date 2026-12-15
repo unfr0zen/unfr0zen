@@ -26,9 +26,17 @@ use crate::cloud::store::Store;
 /// to 1.5 °F, the widest Google's own app offers. nlclient refuses others.
 pub const LOWEST: f64 = 0.17;
 pub const HIGHEST: f64 = 0.83;
-/// The bands offered as choices, °C: those the unit learns, and those
-/// Google's own app adds, 1 °F and 1.5 °F.
-pub const PRESETS: [f64; 6] = [0.17, 0.28, 0.39, 0.50, 0.56, 0.83];
+/// The bands offered as choices, °C to the hundredth, for a unit showing °C
+/// or °F: the 4th generation's own choices in that scale within LOWEST to
+/// HIGHEST, 0.2 to 0.8 °C and 0.3 to 1.5 °F (it adds 1 °C and 2 °F).
+pub const PRESETS_CELSIUS: [f64; 5] = [0.2, 0.3, 0.4, 0.5, 0.8];
+pub const PRESETS_FAHRENHEIT: [f64; 5] = [0.17, 0.28, 0.39, 0.56, 0.83];
+
+/// A preset's label in the unit's scale, to the tenth: 0.56 °C reads 1 °F.
+pub fn preset_label(celsius: f64, fahrenheit: bool) -> String {
+    let (value, unit) = if fahrenheit { (celsius * 1.8, "°F") } else { (celsius, "°C") };
+    format!("{} {unit}", (value * 10.0).round() / 10.0)
+}
 /// The band a side takes when it stops being auto with none set or known.
 pub const DEFAULT: f64 = 0.39;
 const FILE: &str = "band";
