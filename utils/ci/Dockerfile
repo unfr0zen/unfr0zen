@@ -53,12 +53,12 @@ RUN for arch in amd64 arm64 riscv64; do [ "$arch" = "$TARGETARCH" ] || dpkg --ad
     && case "$TARGETARCH" in \
          amd64) rust_arch=x86_64 \
                 rcodesign_sha=dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002 \
-                oras_sha=f27adb935022d94df8dc77719c322dda592c78a0d57a6f7dcdd8d900b248c454 \
-                nextest_sha=1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4 ;; \
+                oras_sha=d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1 \
+                nextest_sha=4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31 ;; \
          arm64) rust_arch=aarch64 \
                 rcodesign_sha=4af92c87ddf52f5f2d1258a3b4e56c7dcb8f1b2468df744976c5f139e031961f \
-                oras_sha=15702c6e3a4a56a8bd8ac5c17efdbcab56d9bada661ccbcf017f5b10c1d89399 \
-                nextest_sha=3e35e8f6913af92558ba09d7155f74e35dd1f0024ef3cd891637433ae4eacbdd ;; \
+                oras_sha=0791fc200831563e498638d30e8ee8aac20ad1da2610760120fe3f770e12a8a4 \
+                nextest_sha=991bd6d0abb41769429936b95e3ae3f925e61a6098cc205d73aca3b1bffabe80 ;; \
          *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
        esac \
     && rcodesign=apple-codesign-0.29.0-$rust_arch-unknown-linux-musl \
@@ -66,11 +66,11 @@ RUN for arch in amd64 arm64 riscv64; do [ "$arch" = "$TARGETARCH" ] || dpkg --ad
     && echo "$rcodesign_sha  /tmp/rcodesign.tar.gz" | sha256sum -c \
     && tar xzf /tmp/rcodesign.tar.gz -C /usr/local/bin --strip-components=1 "$rcodesign/rcodesign" \
     && rm /tmp/rcodesign.tar.gz \
-    && curl -fsSL -o /tmp/oras.tar.gz "https://github.com/oras-project/oras/releases/download/v1.3.4/oras_1.3.4_linux_$TARGETARCH.tar.gz" \
+    && curl -fsSL -o /tmp/oras.tar.gz "https://github.com/oras-project/oras/releases/download/v1.4.0/oras_1.4.0_linux_$TARGETARCH.tar.gz" \
     && echo "$oras_sha  /tmp/oras.tar.gz" | sha256sum -c \
     && tar xzf /tmp/oras.tar.gz -C /usr/local/bin oras \
     && rm /tmp/oras.tar.gz \
-    && curl -fsSL -o /tmp/nextest.tar.gz "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.151/cargo-nextest-0.9.151-$rust_arch-unknown-linux-gnu.tar.gz" \
+    && curl -fsSL -o /tmp/nextest.tar.gz "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-$rust_arch-unknown-linux-gnu.tar.gz" \
     && echo "$nextest_sha  /tmp/nextest.tar.gz" | sha256sum -c \
     && tar xzf /tmp/nextest.tar.gz -C /usr/local/bin cargo-nextest \
     && rm /tmp/nextest.tar.gz

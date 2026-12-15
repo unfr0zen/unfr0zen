@@ -16,8 +16,8 @@ root=$(dirname "$(dirname "$dir")")
 mkdir -p "$1"
 out=$(CDPATH= cd -- "$1" && pwd)
 
-version=1.37.0
-sha256=3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4
+version=1.38.0
+sha256=34f9ea6ff8636f2c9241153b9114eefa9e65674a45318ae1ef95bb5f31c53bb2
 tarball=$root/.work/j49/busybox-$version.tar.bz2
 mkdir -p "$root/.work/j49"
 # busybox.net, else Debian's copy of the same release tarball: the hash below
