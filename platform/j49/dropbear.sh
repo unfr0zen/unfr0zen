@@ -16,8 +16,8 @@ root=$(dirname "$(dirname "$dir")")
 mkdir -p "$1"
 out=$(CDPATH= cd -- "$1" && pwd)
 
-version=2025.88
-sha256=783f50ea27b17c16da89578fafdb6decfa44bb8f6590e5698a4e4d3672dc53d4
+version=2026.95
+sha256=931b8ed5e8f5493951af656bf0e52164e7cc49a073f8942fabb580472680ad36
 tarball=$root/.work/j49/dropbear-$version.tar.bz2
 mkdir -p "$root/.work/j49"
 if [ ! -f "$tarball" ]; then
