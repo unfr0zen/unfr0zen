@@ -131,6 +131,9 @@ fn state_field(field: &str) -> Option<Vec<Path>> {
 pub struct Seen {
     /// Every bucket, by key.
     objects: BTreeMap<String, Fields>,
+    /// Each bucket's state kept outside its values that Matter reads: the
+    /// schedules' names and handles, and the paired sensors' mode labels.
+    local: BTreeMap<String, Local>,
     /// The state the clusters read (Nest::view).
     state: Fields,
     external: Option<f64>,
@@ -143,10 +146,20 @@ pub struct Seen {
 /// A paired sensor's name, temperature and battery.
 type SensorSeen = (String, Option<f64>, Option<i64>);
 
+type Local = (Option<crate::thermostat::schedule::Catalog>, Vec<crate::sensor::paired::Slot>);
+
 impl Seen {
     pub fn of(nest: &Nest) -> Self {
         Seen {
             objects: nest.bridge.store.all().into_iter().map(|o| (o.key.clone(), o.shown().clone())).collect(),
+            local: nest
+                .bridge
+                .store
+                .all()
+                .into_iter()
+                .filter(|o| o.local_schedules.is_some() || !o.paired_modes.is_empty())
+                .map(|o| (o.key, (o.local_schedules, o.paired_modes)))
+                .collect(),
             state: nest.view().state,
             external: nest.external_reading(),
             source: nest.temperature_source(),
@@ -166,30 +179,32 @@ impl Seen {
 
     /// Takes `now` as what Matter reads, its readings that moved less than
     /// their step held at what was last reported, and says what changed.
-    pub fn advance(&mut self, mut now: Seen, serial: &str) -> Changed {
+    pub fn advance(&mut self, now: Seen, serial: &str) -> Changed {
+        let mut reported = now.clone();
         for key in [format!("device.{serial}"), format!("shared.{serial}")] {
-            if let (Some(before), Some(after)) = (self.objects.get(&key), now.objects.get(&key)) {
+            if let (Some(before), Some(after)) = (self.objects.get(&key), reported.objects.get(&key)) {
                 let after = held(before, after);
-                now.objects.insert(key, after);
+                reported.objects.insert(key, after);
             }
         }
-        now.state = held(&self.state, &now.state);
+        reported.state = held(&self.state, &reported.state);
         let as_number = |v: Option<f64>| v.map(serde_json::Value::from);
         if !moved("external_temperature", as_number(self.external).as_ref(), as_number(now.external).as_ref()) {
-            now.external = self.external;
+            reported.external = self.external;
         }
         if !light_moved(self.sensed.light, now.sensed.light) {
-            now.sensed.light = self.sensed.light;
+            reported.sensed.light = self.sensed.light;
         }
-        let changed = self.changes(&now, serial);
-        *self = now;
+        let changed = self.changes(&reported, serial);
+        // A full report sends every reading as it is now, held ones too.
+        *self = if changed == Changed::All { now } else { reported };
         changed
     }
 
     /// What changed from `self` to `now`, on the unit `serial`.
     fn changes(&self, now: &Seen, serial: &str) -> Changed {
         let mut paths = Vec::new();
-        if self.source != now.source {
+        if self.source != now.source || self.local != now.local {
             return Changed::All;
         }
         if self.external != now.external {
@@ -286,7 +301,15 @@ mod tests {
         let mut objects = BTreeMap::new();
         objects.insert("device.S".to_string(), dev);
         objects.insert("shared.S".to_string(), sh);
-        Seen { objects, state, external: None, source: Some("backplate"), sensed: Sensed::default(), sensors: vec![] }
+        Seen {
+            objects,
+            local: BTreeMap::new(),
+            state,
+            external: None,
+            source: Some("backplate"),
+            sensed: Sensed::default(),
+            sensors: vec![],
+        }
     }
 
     fn base() -> Seen {
@@ -499,6 +522,55 @@ mod tests {
         let mut now = base();
         now.state.insert("mode".into(), "cool".into());
         assert_eq!(base().changes(&now, "S"), Changed::All, "the state alone");
+    }
+
+    #[test]
+    fn a_full_report_moves_the_readings_baseline_to_what_it_sent() {
+        let mut seen = base();
+        let mut now = base();
+        now.objects.get_mut("shared.S").unwrap().insert("current_temperature".into(), 21.08.into());
+        now.state.insert("current_temperature".into(), 21.08.into());
+        assert_eq!(seen.advance(now.clone(), "S"), Changed::Paths(vec![]), "under its step: held");
+        now.state.insert("mode".into(), "cool".into());
+        assert_eq!(seen.advance(now.clone(), "S"), Changed::All, "sends 21.08");
+        now.objects.get_mut("shared.S").unwrap().insert("current_temperature".into(), 20.98.into());
+        now.state.insert("current_temperature".into(), 20.98.into());
+        assert_eq!(seen.advance(now, "S"), Changed::Paths(vec![local_temperature()]), "0.1 from what was sent");
+    }
+
+    #[test]
+    fn renaming_a_saved_schedule_reaches_everything() {
+        use crate::thermostat::schedule::{Catalog, SavedWeek};
+        let unit = crate::matter::tests::nest(fields! {}, fields! {"can_heat" => true});
+        let name = |name: &str| {
+            unit.bridge
+                .store
+                .update("schedule.S", 0, 0, false, |_, o| {
+                    let week = SavedWeek { name: Some(name.into()), bucket: Fields::new() };
+                    o.local_schedules = Some(Catalog { named: [("s1".into(), week)].into(), ..Default::default() });
+                    Ok(())
+                })
+                .unwrap();
+        };
+        name("Weekdays");
+        let mut seen = Seen::of(&unit);
+        name("Workdays");
+        let now = Seen::of(&unit);
+        assert_eq!((&seen.objects, &seen.state), (&now.objects, &now.state), "the buckets' values are unchanged");
+        assert_eq!(seen.advance(now, "S"), Changed::All);
+    }
+
+    #[test]
+    fn renaming_a_paired_sensor_reaches_everything() {
+        let unit = crate::matter::tests::nest(fields! {}, fields! {"can_heat" => true});
+        crate::sensor::paired::offer(&unit.bridge, &[("18B4300000000001", "Hall")]);
+        let label = || unit.bridge.paired_menu().choices[0].display();
+        assert_eq!(label(), "Hall [18B4300000000001]");
+        let mut seen = Seen::of(&unit);
+        crate::sensor::paired::offer(&unit.bridge, &[("18B4300000000001", "Landing")]);
+        assert_eq!(label(), "Landing [18B4300000000001]", "the paired sensor mode select's label");
+        let now = Seen::of(&unit);
+        assert_eq!(seen.advance(now, "S"), Changed::All);
     }
 
     /// The clusters' code, before its tests: each narrowed field is read
