@@ -85,6 +85,12 @@ async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &st
         CONNECTED.store(false, Ordering::SeqCst);
         btp.reset();
         lease::request(false);
+        // lent() reads true until the holder has taken the chip back: a
+        // pairing asking again before then would use the chip while the
+        // holder starts the sleep firmware on it.
+        while lease::lent() {
+            idle().await;
+        }
         if let Err(e) = result {
             crate::logf!("matter BLE: {e}; this pairing goes on over IP");
             while wanted() {

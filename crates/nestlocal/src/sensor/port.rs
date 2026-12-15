@@ -31,6 +31,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::chip::Chip;
+use super::loader::Loader;
 use super::paired::Keys;
 use super::Sensor;
 use crate::device::Da14580;
@@ -287,20 +288,18 @@ pub(super) fn fetch_master() -> io::Result<(OwnedFd, bool)> {
     Err(last)
 }
 
-/// Gives the real chip Nest's sleep firmware, as nlclient does when it has no
-/// use for BLE: left in its boot ROM the chip would draw more.
-fn sleep_real_chip(ble: &'static Da14580) {
+/// Starts giving the real chip Nest's sleep firmware, as nlclient does when it
+/// has no use for BLE: left in its boot ROM the chip would draw more.
+fn sleep_real_chip(ble: &'static Da14580) -> Option<Loader> {
     let reset = reset_dir(ble);
-    let status = std::process::Command::new("/nestlabs/sbin/da-loader")
+    std::process::Command::new("/nestlabs/sbin/da-loader")
         .args([ble.node, SLEEP_FIRMWARE, "57600", "no-rtscts", &reset])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
-    match status {
-        Ok(status) if status.success() => logf!("BLE stand-in: the BLE chip sleeps"),
-        Ok(status) => logf!("BLE stand-in: BLE chip's sleep firmware: {status}"),
-        Err(e) => logf!("BLE stand-in: BLE chip's sleep firmware: {e}"),
-    }
+        .spawn()
+        .inspect_err(|e| logf!("BLE stand-in: BLE chip's sleep firmware: {e}"))
+        .ok()
+        .map(Loader::new)
 }
 
 pub(super) fn write_all(fd: RawFd, mut bytes: &[u8]) {
@@ -418,17 +417,23 @@ fn run(
             stand_in = StandIn::new(Chip::running(scan));
         }
 
-        let mut sleeping: Option<std::thread::JoinHandle<()>> = None;
+        let mut sleeping: Option<Loader> = None;
+        // The chip gets the sleep firmware each time it comes back to the stand-in.
+        let mut sleep_due = true;
         while !relay_wanted() {
             if lease::requested() {
-                if let Some(loader) = sleeping.take() {
-                    let _ = loader.join();
-                }
-                lease::set_lent(lease::requested());
+                // Matter's firmware upload resets the chip: the sleep firmware
+                // is moot, and its loader must be off the UART first.
+                sleeping = None;
+                sleep_due = true;
+                lease::set_lent(true);
             } else {
                 lease::set_lent(false);
-                if sleeping.is_none() {
-                    sleeping = Some(std::thread::spawn(move || sleep_real_chip(ble)));
+                if std::mem::take(&mut sleep_due) {
+                    sleeping = sleep_real_chip(ble);
+                }
+                if sleeping.as_mut().is_some_and(Loader::done) {
+                    sleeping = None;
                 }
             }
             stand_in.turn(
@@ -440,9 +445,8 @@ fn run(
             );
         }
         lease::set_lent(false);
-        if let Some(loader) = sleeping {
-            let _ = loader.join();
-        }
+        // nlclient's restart resets the chip too.
+        drop(sleeping);
         // nlclient loads its firmware and configures its scan on the real chip.
         write_all(master.as_raw_fd(), &[RESTART_BLE]);
     }
