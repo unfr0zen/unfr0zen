@@ -2,7 +2,7 @@
 //! bridges it to home automation over MQTT, Matter and Zigbee.
 
 // matter/'s handler chain is a deeply nested type.
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 mod cloud;
 mod flags;
