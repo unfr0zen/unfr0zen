@@ -536,6 +536,9 @@ pub struct Options {
     /// An empty name means DEFAULT_NTP_SERVER.
     pub ntp_server: Option<String>,
     pub backplate_sim: bool,
+    /// nlclient stays the stock executable: no settings screen or other
+    /// patch, and a run with it takes back an earlier one's.
+    pub stock_nlclient: bool,
     /// Nest's and Google's names resolve to nowhere, and connmand and
     /// nlclient check for the internet at Cloudflare instead.
     pub block_cloud: bool,
@@ -707,7 +710,8 @@ pub fn prepare_screen(
     build_screen: &dyn ScreenBuilder,
 ) -> Result<PreparedScreen> {
     let (mut tree, mut originals) = (Tree::new(), Originals::new());
-    let mut themes = themes && volume.scratch() && installs_nestlocal(volume, settings)?;
+    // The theme preload binds into nlclient, so a stock nlclient goes without it.
+    let mut themes = themes && !settings.stock_nlclient && volume.scratch() && installs_nestlocal(volume, settings)?;
     // nlclient's journal carries its internet check URL too, so undo and
     // upgrades take it back with the screen.
     // The settings menu shows an entry for each feature on.
@@ -727,7 +731,11 @@ pub fn prepare_screen(
     let dark_theme = matches!(target, Device::Diamond | Device::J49) && settings.dark_theme;
     let heat_link = silences_heat_link(target, settings);
     let block_cloud = settings.block_cloud;
+    let stock = settings.stock_nlclient;
     let build_screen = &|source: &[u8]| -> Result<Vec<u8>> {
+        if stock {
+            return crate::nlclient::Patch::journal(source, source);
+        }
         let journal = build_screen(source, &sections(source))?;
         if !block_cloud && !external_temperature && !dark_theme && !heat_link {
             return Ok(journal);
@@ -2569,6 +2577,12 @@ esac
             volume.text(NESTLABS).contains(NLCLIENT_START.1) && !volume.text(NESTLABS).contains("libunfr0zen-theme")
         );
         assert!(!volume.files.contains_key(crate::nlclient::theme::BINDINGS));
+        // A stock nlclient takes no preload, and its patch goes too.
+        set_up(&mut volume, &on, false).unwrap();
+        set_up(&mut volume, &Options { stock_nlclient: true, ..on }, false).unwrap();
+        assert!(!volume.text(nestlocal::OPTIONS).contains("-themes"));
+        assert!(!volume.text(NESTLABS).contains("libunfr0zen-theme"));
+        assert_eq!(volume.files[crate::nlclient::BINARY].2, stock_nlclient);
     }
 
     /// A compact UI build has no dial the preload binds: the setup goes on
@@ -3531,6 +3545,25 @@ esac
             .unwrap();
         assert!(volume.text(init).contains(" -s -P \"$PIDFILE\""));
         assert!(volume.files[crate::nlclient::BINARY].2.ends_with(b"settings"));
+    }
+
+    #[test]
+    fn stock_nlclient_takes_back_the_patch_and_then_leaves_nlclient_alone() {
+        let build = FakeBuild::new();
+        let stock = build.stock();
+        build.makes(&[&stock[..], b"settings"].concat());
+        let mut volume = with_nlclient(stock.clone());
+        build.set_up(&mut volume, &options(), false).unwrap();
+        assert!(volume.files[crate::nlclient::BINARY].2.ends_with(b"settings"));
+        let options = Options { stock_nlclient: true, ..options() };
+        let changes = build.set_up(&mut volume, &options, false).unwrap();
+        assert!(names(&changes).contains(crate::nlclient::BINARY));
+        assert_eq!(volume.files[crate::nlclient::BINARY].2, stock);
+        volume.commands.clear();
+        let changes = build.set_up(&mut volume, &options, false).unwrap();
+        assert!(!names(&changes).contains(crate::nlclient::BINARY));
+        assert!(!volume.commands.iter().any(|c| c.starts_with(&format!("write {} ", crate::nlclient::BINARY))));
+        assert_eq!(volume.files[crate::nlclient::BINARY].2, stock);
     }
 
     /// The gen E's Wi-Fi init script around its power-on, as 6.3-5 ships it.
