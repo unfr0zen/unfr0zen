@@ -1,7 +1,8 @@
 //! How far the unit's own readings move before they are reported. They
 //! change by hundredths every few minutes, and each report costs radio
 //! time on a unit that may run on its battery: the battery goes out on a
-//! whole percent's change, a temperature on 0.1 °C and the humidity on 1 %,
+//! whole percent's change or on crossing into low or critical, which can
+//! fall inside one percent, a temperature on 0.1 °C and the humidity on 1 %,
 //! each counted from the value last reported, so a slow drift still goes
 //! out once it adds up. Every other field goes out on any change.
 
@@ -18,8 +19,9 @@ pub const READINGS: [&str; 5] =
 pub fn moved(field: &str, before: Option<&Value>, after: Option<&Value>) -> bool {
     let step = match field {
         "battery_level" => {
-            let percent = |v| number(v).map(crate::system::power::percent);
-            return match (percent(before), percent(after)) {
+            use crate::system::power::{charge, percent};
+            let level = |v| number(v).map(|volts| (percent(volts), charge(volts)));
+            return match (level(before), level(after)) {
                 (Some(b), Some(a)) => b != a,
                 _ => before != after,
             };
@@ -75,6 +77,10 @@ mod tests {
         assert!(!m("battery_level", json!(3.7), json!(3.701)));
         assert!(m("battery_level", json!(3.7), json!(3.705)));
         assert!(!m("battery_level", json!(3.92), json!(3.95)), "full either way");
+        // 25 % and 0 % either side of the low and critical thresholds.
+        assert!(m("battery_level", json!(3.6001), json!(3.5999)), "low");
+        assert!(m("battery_level", json!(3.5001), json!(3.4999)), "critical");
+        assert!(m("battery_level", json!(3.5999), json!(3.6001)), "no longer low");
         assert!(m("target_temperature", json!(20.0), json!(20.01)), "not a reading");
         assert!(m("current_temperature", Value::Null, json!(20.0)), "a first value");
         assert!(moved("current_humidity", None, Some(&json!(40))));

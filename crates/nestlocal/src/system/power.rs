@@ -10,14 +10,32 @@ const POLL: Duration = Duration::from_secs(5);
 
 /// The voltages read as an empty and a full battery: at 3.5 V the battery
 /// is critical, and a charged unit on its wiring holds 3.86-3.93 V.
-pub const EMPTY: f64 = 3.5;
+const EMPTY: f64 = 3.5;
 const FULL: f64 = 3.9;
 /// Below this the battery is low: the unit starts to shut things down.
-pub const LOW: f64 = 3.6;
+const LOW: f64 = 3.6;
 
 /// The battery's charge in whole percent, linear between EMPTY and FULL.
 pub fn percent(volts: f64) -> u8 {
     ((volts - EMPTY) / (FULL - EMPTY) * 100.0).clamp(0.0, 100.0).round() as u8
+}
+
+/// How low the battery is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Charge {
+    Ok,
+    Low,
+    Critical,
+}
+
+pub fn charge(volts: f64) -> Charge {
+    if volts < EMPTY {
+        Charge::Critical
+    } else if volts < LOW {
+        Charge::Low
+    } else {
+        Charge::Ok
+    }
 }
 
 /// A sysfs line: 1 or on, 0 or off.
