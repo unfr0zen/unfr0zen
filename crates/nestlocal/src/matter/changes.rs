@@ -11,14 +11,15 @@
 //!
 //! A cluster outside these tables reads none of the fields in them: Humidity
 //! reads device.current_humidity, Backplate the state's backplate_temperature
-//! (on its own endpoint), Battery device.battery_level, Thermostat's
-//! LocalTemperature the state's current_temperature, its occupied setpoints
-//! the state's target, target_low and target_high, its ThermostatRunningState
-//! the state's action, fan_running, heat_stage_2 and cool_stage_2, Fan's
-//! PercentCurrent fan_running, and ExternalTemperature the stand-in sensor's
-//! reading. The shared bucket's setpoints and relays reach the clusters
-//! through the state alone. The test `the_narrowed_fields_are_read_only_where_listed`
-//! holds the clusters to that. What the unit's front sensors show
+//! (on its own endpoint), Battery (on the root endpoint)
+//! device.battery_level, Thermostat's LocalTemperature the state's
+//! current_temperature, its occupied setpoints the state's target, target_low
+//! and target_high, its ThermostatRunningState the state's action,
+//! fan_running, heat_stage_2 and cool_stage_2, Fan's PercentCurrent
+//! fan_running, and ExternalTemperature the stand-in sensor's reading. The
+//! shared bucket's setpoints and relays reach the clusters through the state
+//! alone. The test `the_narrowed_fields_are_read_only_where_listed` holds the
+//! clusters to that. What the unit's front sensors show
 //! (thermostat/occupancy.rs) reaches the Thermostat's Occupancy and the
 //! sensor endpoints alone, the light once it moves past its step.
 
@@ -33,11 +34,12 @@ use rs_matter::dm::clusters::decl::power_source::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::relative_humidity_measurement::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::temperature_measurement::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::thermostat::{self as thermostat_cluster, ClusterHandler as _};
+use rs_matter::dm::endpoints::ROOT_ENDPOINT_ID;
 use rs_matter::dm::{AttrChangeNotifier, AttrId, ClusterId, EndptId};
 
 use super::extras::{
     Approach, Backplate, Battery, ExternalTemperature, Fan, Humidity, Light, Motion, APPROACH_SENSOR, BACKPLATE,
-    BATTERY, EXTERNAL_TEMPERATURE, FAN, LIGHT_SENSOR, MOTION_SENSOR,
+    EXTERNAL_TEMPERATURE, FAN, LIGHT_SENSOR, MOTION_SENSOR,
 };
 use super::thermostat::Thermostat;
 use super::{Nest, THERMOSTAT};
@@ -65,7 +67,7 @@ fn device_field(field: &str) -> Option<Vec<Path>> {
     Some(match field {
         "current_humidity" => vec![Path::Cluster(THERMOSTAT, Humidity::CLUSTER.id)],
         "backplate_temperature" => vec![],
-        "battery_level" => vec![Path::Cluster(BATTERY, Battery::CLUSTER.id)],
+        "battery_level" => vec![Path::Cluster(ROOT_ENDPOINT_ID, Battery::CLUSTER.id)],
         // Read by no cluster, nor are the state's copies.
         "leaf" | "time_to_target" | "fan_current_speed" => vec![],
         _ => return None,
@@ -347,7 +349,10 @@ mod tests {
         let mut now = base();
         now.objects.get_mut("device.S").unwrap().insert("battery_level".into(), 3.93.into());
         now.state.insert("battery".into(), 91.into());
-        assert_eq!(base().changes(&now, "S"), Changed::Paths(vec![Path::Cluster(BATTERY, Battery::CLUSTER.id)]));
+        assert_eq!(
+            base().changes(&now, "S"),
+            Changed::Paths(vec![Path::Cluster(ROOT_ENDPOINT_ID, Battery::CLUSTER.id)])
+        );
 
         let mut now = base();
         now.objects.get_mut("device.S").unwrap().insert("current_humidity".into(), 46.into());

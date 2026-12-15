@@ -1,9 +1,9 @@
 //! Everything beside the Thermostat cluster, each on the endpoint Home
 //! Assistant reads it from: humidity and the display's °C/°F on the
-//! thermostat's own; the backplate temperature, the battery, the fan, the fan
-//! timer, the fan schedule and the unit's switches on endpoints of their own,
-//! each named by a fixed label (ha_entitylabel, which Home Assistant names
-//! the test vendor's entities by).
+//! thermostat's own; the battery on the root endpoint; the backplate
+//! temperature, the fan, the fan timer, the fan schedule and the unit's
+//! switches on endpoints of their own, each named by a fixed label
+//! (ha_entitylabel, which Home Assistant names the test vendor's entities by).
 
 use std::sync::Arc;
 
@@ -17,7 +17,7 @@ use rs_matter::error::{Error, ErrorCode};
 use rs_matter::tlv::{Nullable, TLVBuilderParent, ToTLVArrayBuilder, ToTLVBuilder, Utf8StrBuilder};
 use rs_matter::with;
 
-use super::{failed, Nest, THERMOSTAT};
+use super::{failed, Nest};
 use crate::thermostat::bridge;
 
 pub const TRUE_RADIANT: u16 = 75;
@@ -39,7 +39,6 @@ pub const BOILER_TEMPERATURES: &[(u16, &str, &str)] = &[
     (73, "hot_water_min_setpoint", "Minimum hot water setpoint"),
     (74, "hot_water_max_setpoint", "Maximum hot water setpoint"),
 ];
-pub const BATTERY: u16 = 3;
 pub const FAN: u16 = 4;
 pub const FAN_TIMER: u16 = 5;
 pub const EXTERNAL_TEMPERATURE: u16 = 6;
@@ -455,17 +454,15 @@ impl power_source::ClusterHandler for Battery {
         Ok(builder.set("Battery")?)
     }
 
-    /// It powers the thermostat.
+    /// Empty: on the root endpoint, the battery powers the whole node.
     fn endpoint_list<P: TLVBuilderParent>(
         &self,
         _ctx: impl ReadContext,
         builder: ArrayAttributeRead<ToTLVArrayBuilder<P, u16>, ToTLVBuilder<P, u16>>,
     ) -> Result<P, Error> {
         match builder {
-            ArrayAttributeRead::ReadAll(array) => Ok(array.push(&THERMOSTAT)?.end()?),
-            ArrayAttributeRead::ReadOne(0, item) => Ok(item.set(&THERMOSTAT)?),
+            ArrayAttributeRead::ReadAll(array) | ArrayAttributeRead::ReadNone(array) => Ok(array.end()?),
             ArrayAttributeRead::ReadOne(..) => Err(ErrorCode::ConstraintError.into()),
-            ArrayAttributeRead::ReadNone(array) => Ok(array.end()?),
         }
     }
 
@@ -2149,7 +2146,7 @@ mod tests {
         let backplate = Backplate { dataver: Dataver::new(0), nest: unit.clone() };
         assert_eq!(backplate.measured_value(ctx(2)).unwrap(), Nullable::some(2200));
         let battery = Battery { dataver: Dataver::new(0), nest: unit };
-        assert_eq!(battery.bat_voltage(ctx(3)).unwrap(), Nullable::some(3922));
+        assert_eq!(battery.bat_voltage(ctx(0)).unwrap(), Nullable::some(3922));
 
         let unit = nest(fields! {}, fields! {});
         assert_eq!(
@@ -2160,7 +2157,7 @@ mod tests {
             Backplate { dataver: Dataver::new(0), nest: unit.clone() }.measured_value(ctx(2)).unwrap(),
             Nullable::none()
         );
-        assert_eq!(Battery { dataver: Dataver::new(0), nest: unit }.bat_voltage(ctx(3)).unwrap(), Nullable::none());
+        assert_eq!(Battery { dataver: Dataver::new(0), nest: unit }.bat_voltage(ctx(0)).unwrap(), Nullable::none());
     }
 
     #[test]
@@ -2202,12 +2199,12 @@ mod tests {
             let unit = nest(fields! {"battery_level" => volts}, fields! {});
             unit.bridge.power.set(external);
             let battery = Battery { dataver: Dataver::new(0), nest: unit };
-            assert_eq!(battery.status(ctx(3)).unwrap(), status, "{volts} {external:?}");
-            assert_eq!(battery.bat_charge_state(ctx(3)).unwrap(), charge, "{volts} {external:?}");
-            assert_eq!(battery.bat_percent_remaining(ctx(3)).unwrap(), Nullable::some(half_percent));
+            assert_eq!(battery.status(ctx(0)).unwrap(), status, "{volts} {external:?}");
+            assert_eq!(battery.bat_charge_state(ctx(0)).unwrap(), charge, "{volts} {external:?}");
+            assert_eq!(battery.bat_percent_remaining(ctx(0)).unwrap(), Nullable::some(half_percent));
         }
         let battery = Battery { dataver: Dataver::new(0), nest: nest(fields! {}, fields! {}) };
-        assert_eq!(battery.bat_percent_remaining(ctx(3)).unwrap(), Nullable::none());
+        assert_eq!(battery.bat_percent_remaining(ctx(0)).unwrap(), Nullable::none());
     }
 
     #[test]
@@ -2224,8 +2221,20 @@ mod tests {
         ] {
             let dev = volts.map_or_else(Fields::new, |v| fields! {"battery_level" => v});
             let battery = Battery { dataver: Dataver::new(0), nest: nest(dev, fields! {}) };
-            assert_eq!(battery.bat_charge_level(ctx(3)).unwrap(), want, "{volts:?}");
+            assert_eq!(battery.bat_charge_level(ctx(0)).unwrap(), want, "{volts:?}");
         }
+    }
+
+    #[test]
+    fn the_battery_powers_the_whole_node() {
+        let battery = Battery { dataver: Dataver::new(0), nest: nest(fields! {}, fields! {}) };
+        let mut buf = [0u8; 16];
+        let mut wb = WriteBuf::new(&mut buf);
+        let array = ToTLVArrayBuilder::new(TLVWriteParent::new("test", &mut wb), &TLVTag::Anonymous).unwrap();
+        battery.endpoint_list(ctx(0), ArrayAttributeRead::ReadAll(array)).unwrap();
+        let len = wb.get_tail();
+        let list: TLVArray<'_, u16> = TLVArray::new(TLVElement::new(&buf[..len])).unwrap();
+        assert_eq!(list.iter().count(), 0, "an empty EndpointList stands for the whole node");
     }
 
     #[test]
