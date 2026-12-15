@@ -11,6 +11,8 @@
 pub mod beacon;
 pub mod chip;
 pub mod hci;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod loader;
 pub mod paired;
 #[cfg(target_os = "linux")]
 pub mod port;
