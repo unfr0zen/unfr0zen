@@ -280,20 +280,21 @@ fn apply(store: &Store, serial: &str, roster: &Roster, ours: &str, slots: usize,
     let room = super::where_id(store, serial, None).unwrap_or_else(|| DEFAULT_WHERE.into());
     for s in &visible {
         let where_id = if s.room.is_empty() { room.as_str() } else { s.room.as_str() };
-        store.merge(
-            &bucket(s),
-            &fields! {
-                "model" => "KR1",
-                "serial_number" => s.id.as_str(),
-                "where_id" => where_id,
-                "description" => s.label.as_str(),
-                "structure_id" => structure.trim_start_matches("structure."),
-                "report_period_in_seconds" => 60,
-            },
-            0,
-            0,
-            false,
-        );
+        let mut fields = fields! {
+            "model" => "KR1",
+            "serial_number" => s.id.as_str(),
+            "where_id" => where_id,
+            "description" => s.label.as_str(),
+            "structure_id" => structure.trim_start_matches("structure."),
+            "report_period_in_seconds" => 60,
+        };
+        // nlclient's Sensors menu refuses a sensor whose last_updated_at is
+        // missing or over a day old, until it hears the sensor itself; the
+        // service would have kept the time of its last reading.
+        if store.get(&bucket(s)).is_none_or(|o| o.shown().get("last_updated_at").is_none_or(Value::is_null)) {
+            fields.insert("last_updated_at".into(), chrono::Utc::now().timestamp().into());
+        }
+        store.merge(&bucket(s), &fields, 0, 0, false);
     }
     for (key, field) in [(&structure, "swarm"), (&settings, "associated_rcs_sensors")] {
         store.update(key, 0, 0, false, |_, o| {
@@ -515,6 +516,30 @@ mod tests {
             apply(&store, "S", &roster, ours, slots, &keys).unwrap();
             assert_eq!(!keys.read().unwrap().is_empty(), wanted);
         }
+    }
+
+    fn paired(id: &str, label: &str, room: &str) -> Paired {
+        Paired {
+            id: id.into(),
+            key: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+            label: label.into(),
+            room: room.into(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn a_new_sensor_bucket_gets_a_reading_time_and_keeps_the_one_it_has() {
+        let store = temp_store();
+        store.merge("link.S", &fields! {"structure"=>"structure.home"}, 0, 0, false);
+        let roster = Roster { sensors: vec![paired("18B4300000000001", "", "")] };
+        let at = |store: &Store| store.get("kryptonite.18B4300000000001").unwrap().shown()["last_updated_at"].clone();
+        let before = chrono::Utc::now().timestamp();
+        apply(&store, "S", &roster, "stand-in", 6, &Keys::default()).unwrap();
+        assert!(at(&store).as_i64().unwrap() >= before);
+        store.merge("kryptonite.18B4300000000001", &fields! {"last_updated_at" => 5}, 0, 0, true);
+        apply(&store, "S", &roster, "stand-in", 6, &Keys::default()).unwrap();
+        assert_eq!(at(&store), 5);
     }
 
     #[test]
