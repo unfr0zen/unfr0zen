@@ -974,18 +974,20 @@ const DEV_TYPE_ON_OFF_PLUG_IN_UNIT: DeviceType = DeviceType { dtype: 0x010A, dre
 /// The OTA Software Update Provider cluster, which the requestor is a client of.
 const OTA_PROVIDER: u32 = 0x0029;
 
-/// The root endpoint, on the WiFi nlclient joined (wifi.rs); an OTA requestor.
+/// The root endpoint, on the WiFi nlclient joined (wifi.rs); an OTA requestor,
+/// and the node's power source: its battery.
 const ROOT: Endpoint<'static> = Endpoint::new_with_clients(
     endpoints::ROOT_ENDPOINT_ID,
-    devices!(DEV_TYPE_ROOT_NODE, DEV_TYPE_OTA_REQUESTOR),
-    clusters!(wifi; OtaRequestorHandler::CLUSTER),
+    devices!(DEV_TYPE_ROOT_NODE, DEV_TYPE_OTA_REQUESTOR, DEV_TYPE_POWER_SOURCE),
+    clusters!(wifi; OtaRequestorHandler::CLUSTER, Battery::CLUSTER),
     &[OTA_PROVIDER],
 );
 const THREAD_ROOT: Endpoint<'static> = Endpoint::new_with_clients(
     endpoints::ROOT_ENDPOINT_ID,
-    devices!(DEV_TYPE_ROOT_NODE, DEV_TYPE_OTA_REQUESTOR),
+    devices!(DEV_TYPE_ROOT_NODE, DEV_TYPE_OTA_REQUESTOR, DEV_TYPE_POWER_SOURCE),
     clusters!(sys;
         OtaRequestorHandler::CLUSTER,
+        Battery::CLUSTER,
         rs_matter::dm::clusters::net_comm::cluster(NetworkType::Thread),
         rs_matter::dm::clusters::thread_diag::FULL_CLUSTER
             .with_features(rs_matter::dm::clusters::thread_diag::Feature::MAC_COUNTS.bits())
@@ -1047,7 +1049,7 @@ fn endpoint_tag(id: u16) -> &'static [SemanticTag<'static>] {
 /// The node's endpoints, ascending.
 fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'static>> {
     let Shape { has_fan, equipment, hot_water, switches, themes, paired, heat_pump, bands, boiler, sensors } = shape;
-    use extras::{BACKPLATE, BATTERY, EXTERNAL_TEMPERATURE, FAN, FAN_SCHEDULE, FAN_TIMER, TEMPERATURE_SOURCE};
+    use extras::{BACKPLATE, EXTERNAL_TEMPERATURE, FAN, FAN_SCHEDULE, FAN_TIMER, TEMPERATURE_SOURCE};
     let mut endpoints = vec![
         if thread { THREAD_ROOT } else { ROOT },
         match equipment {
@@ -1061,11 +1063,6 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
             clusters!(desc::CLUSTER_TAG_LIST, identify::CLUSTER, Backplate::CLUSTER, Labels::CLUSTER),
         )
         .with_tags(endpoint_tag(BACKPLATE)),
-        Endpoint::new(
-            BATTERY,
-            devices!(DEV_TYPE_POWER_SOURCE),
-            clusters!(desc::DescHandler::CLUSTER, Battery::CLUSTER, Labels::CLUSTER),
-        ),
     ];
     if *has_fan {
         endpoints.push(Endpoint::new(
@@ -1330,10 +1327,9 @@ fn data_model<'a>(
     root: impl AsyncHandler + 'a,
     ota: &'a ota::Ota,
 ) -> impl DataModel + 'a {
-    use extras::{BACKPLATE, BATTERY, EXTERNAL_TEMPERATURE, FAN, FAN_SCHEDULE, FAN_TIMER, TEMPERATURE_SOURCE};
+    use extras::{BACKPLATE, EXTERNAL_TEMPERATURE, FAN, FAN_SCHEDULE, FAN_TIMER, TEMPERATURE_SOURCE};
     let mut names = vec![
         (BACKPLATE, "Backplate temperature"),
-        (BATTERY, "Battery"),
         (FAN, "Fan"),
         (FAN_TIMER, "Fan timer duration"),
         (EXTERNAL_TEMPERATURE, "External temperature"),
@@ -1460,7 +1456,7 @@ fn data_model<'a>(
                 Async(boiler::Boiler { dataver: Dataver::new_rand(&mut rand), watch: nest.bridge.opentherm.clone() }),
             )
             .chain(
-                |e, c| e == BATTERY && c == Battery::CLUSTER.id,
+                |e, c| e == endpoints::ROOT_ENDPOINT_ID && c == Battery::CLUSTER.id,
                 Async(power_source::HandlerAdaptor(Battery {
                     dataver: Dataver::new_rand(&mut rand),
                     nest: nest.clone(),
@@ -2048,6 +2044,22 @@ mod tests {
     }
 
     #[test]
+    fn the_root_endpoint_is_the_power_source() {
+        for root in [ROOT, THREAD_ROOT] {
+            assert!(root.device_types.iter().any(|t| t.dtype == DEV_TYPE_POWER_SOURCE.dtype));
+            assert!(root.clusters.iter().any(|cluster| cluster.id == Battery::CLUSTER.id));
+        }
+        let shape = Shape::of(&nest(crate::fields! {}, crate::fields! {"can_heat" => true}));
+        for endpoint in endpoints_for(&shape, false, false).iter().skip(1) {
+            assert!(
+                !endpoint.device_types.iter().any(|t| t.dtype == DEV_TYPE_POWER_SOURCE.dtype),
+                "endpoint {}",
+                endpoint.id
+            );
+        }
+    }
+
+    #[test]
     fn temperatures_to_hundredths() {
         for scale in ["C", "F"] {
             let dev = crate::fields! {"temperature_scale" => scale, "away_temperature_high" => 24.44443};
@@ -2070,7 +2082,7 @@ mod tests {
         };
         assert_eq!(
             ids(false, crate::fields! {}, crate::fields! {"can_heat" => true}),
-            [0, 1, 2, 3, 10, 11, 12, 13, 14, 43, 44, 45, 46, 47, 48, 49, 56, 57, 58, 60]
+            [0, 1, 2, 10, 11, 12, 13, 14, 43, 44, 45, 46, 47, 48, 49, 56, 57, 58, 60]
         );
         assert_eq!(
             ids(
@@ -2078,7 +2090,7 @@ mod tests {
                 crate::fields! {"has_humidifier" => true},
                 crate::fields! {"can_heat" => true, "can_cool" => true}
             ),
-            [0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 56, 57, 58, 60]
+            [0, 1, 2, 4, 5, 10, 11, 12, 13, 14, 15, 16, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 56, 57, 58, 60]
         );
     }
 
