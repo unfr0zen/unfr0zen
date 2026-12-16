@@ -8,6 +8,7 @@
 //! until its answer comes, and stays when the outcome is unknown, so no write
 //! follows one that may or may not have happened until someone looks.
 
+use std::cell::Cell;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -27,7 +28,9 @@ const WRITTEN: u32 = 2;
 const VALID_FOR: u32 = 30;
 /// How long an answer may take; past it, nobody knows what happened.
 const ANSWER_WITHIN: Duration = Duration::from_secs(35);
-/// How old the worker's last word may be for it to count as running.
+/// How old the worker's last word may be for it to count as running, in
+/// time awake: a heartbeat from before a suspend stays good until the
+/// worker, resumed, writes the next.
 const ALIVE_WITHIN: u32 = 6;
 const LIMITS: &str = "/etc/nestlocal/supply-limits";
 
@@ -148,6 +151,9 @@ pub struct Live {
     request: Option<Request>,
     /// The process that confirmed a write, when, and the value written.
     confirmed: Option<(Process, u32, u32)>,
+    /// The worker's last heartbeat seen (pid, time) and until when it counts,
+    /// on a clock that stops while the unit sleeps.
+    heard: Cell<Option<((u32, u32), Instant)>>,
     pub status: Status,
 }
 
@@ -157,7 +163,7 @@ impl Live {
     }
 
     fn at(dir: PathBuf, limits: PathBuf) -> Live {
-        Live { dir, limits, request: None, confirmed: None, status: Status::Idle }
+        Live { dir, limits, request: None, confirmed: None, heard: Cell::new(None), status: Status::Idle }
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -206,8 +212,27 @@ impl Live {
         }
         let [tag, pid, at] = decode(&fs::read(self.file("supply-alive")).ok()?)?;
         let process = Process::current()?;
-        let recent = at >= process.since && now.checked_sub(at)? <= ALIVE_WITHIN;
+        let recent = at >= process.since && self.recent((pid, at), now, Instant::now());
         (tag == TAG_ALIVE && pid == process.pid && recent).then_some(process)
+    }
+
+    /// Whether the heartbeat `beat` (pid, time) is at most ALIVE_WITHIN old
+    /// in time awake. One not fresh by the time follows, unseen, one from the
+    /// same worker before a suspend: the time between the two was awake.
+    fn recent(&self, beat: (u32, u32), now: u32, awake: Instant) -> bool {
+        let Some(age) = now.checked_sub(beat.1) else { return false };
+        let until = if age <= ALIVE_WITHIN {
+            awake + Duration::from_secs((ALIVE_WITHIN - age).into())
+        } else {
+            match self.heard.get() {
+                Some(((pid, at), until)) if pid == beat.0 && at <= beat.1 => {
+                    until + Duration::from_secs((beat.1 - at).into())
+                }
+                _ => return false,
+            }
+        };
+        self.heard.set(Some((beat, until)));
+        awake <= until
     }
 
     /// The setpoint now, with the range a write may set: the newest of the
@@ -373,6 +398,26 @@ mod tests {
         assert_eq!(request.outcome(None, 2080, Some(answer(30, 7, WRITTEN, 70, 62))), Some(Status::Unknown));
         let restarted = Process { ticks: 901, ..to };
         assert_eq!(request.outcome(Some(restarted), 2080, Some(answer(30, 7, WRITTEN, 70, 62))), Some(Status::Unknown));
+    }
+
+    #[test]
+    fn a_heartbeat_seen_fresh_ages_only_while_awake() {
+        let live = Live::at("/nonexistent".into(), "/nonexistent".into());
+        let start = Instant::now();
+        let awake = |s: u64| start + Duration::from_secs(s);
+        assert!(!live.recent((30, 1000), 1007, awake(0)), "never seen fresh");
+        assert!(live.recent((30, 1000), 1002, awake(0)));
+        // Ten minutes asleep, a second awake: the worker has yet to write.
+        assert!(live.recent((30, 1000), 1601, awake(1)));
+        assert!(live.recent((30, 1000), 1604, awake(4)));
+        assert!(!live.recent((30, 1000), 1605, awake(5)), "the worker stopped");
+        assert!(live.recent((30, 1606), 1607, awake(6)));
+        // Its next, written after the last look and before a sleep.
+        assert!(live.recent((30, 1608), 2208, awake(8)));
+        assert!(live.recent((30, 1608), 2213, awake(13)));
+        assert!(!live.recent((30, 1608), 2214, awake(14)));
+        assert!(!live.recent((31, 1610), 2215, awake(15)), "another process's");
+        assert!(!live.recent((30, 1610), 1609, awake(15)), "from the future");
     }
 
     #[test]
