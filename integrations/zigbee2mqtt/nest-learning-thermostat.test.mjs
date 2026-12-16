@@ -231,6 +231,23 @@ test("a start reads the serial again", async () => {
     data: { device: { getEndpoint: (id) => (id === 1 ? thermostat : undefined) } },
   });
   assert.ok(reads.includes("genBasic 13"));
+  assert.ok(reads.includes("64512 7"), "and the time zone");
+});
+
+test("a start survives firmware that refuses the time zone", async () => {
+  const reads = [];
+  const thermostat = {
+    supportsInputCluster: () => false,
+    read: async (cluster, attributes) => {
+      reads.push(`${cluster} ${attributes.join()}`);
+      if (cluster === 0xfc00) throw new Error("UNSUPPORTED_ATTRIBUTE");
+    },
+  };
+  await definition.onEvent({
+    type: "start",
+    data: { device: { getEndpoint: (id) => (id === 1 ? thermostat : undefined) } },
+  });
+  assert.ok(reads.includes("64512 7"));
 });
 
 test("configure reports the battery's charge and reads the power source again", async () => {
@@ -257,6 +274,25 @@ test("motion writes true to the weather cluster's motion attribute with Nest's c
   assert.equal(writes[0][1][6].type, 0x10);
   assert.equal(writes[0][1][6].value, 1);
   assert.equal(writes[0][2].manufacturerCode, 0x10d6);
+});
+
+test("time zone writes the weather cluster's zone name with Nest's code and reads it back", async () => {
+  const writes = [];
+  const reads = [];
+  const thermostat = { write: async (...args) => writes.push(args), read: async (...args) => reads.push(args) };
+  const meta = { device: { getEndpoint: () => thermostat } };
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  const result = await writer("time_zone").convertSet(null, "time_zone", " America/New_York ", meta);
+  assert.deepEqual(plain(result), { state: { time_zone: "America/New_York" } });
+  assert.equal(writes[0][0], 0xfc00);
+  assert.deepEqual(plain(writes[0][1]), { 7: { type: 0x42, value: "America/New_York" } });
+  assert.equal(writes[0][2].manufacturerCode, 0x10d6);
+  await writer("time_zone").convertGet(null, "time_zone", meta);
+  assert.deepEqual(plain(reads), [[0xfc00, [7], { manufacturerCode: 0x10d6 }]]);
+  const zone = definition.fromZigbee.find((c) => c?.cluster === String(0xfc00));
+  assert.deepEqual(plain(zone.convert(null, { data: { 7: "Europe/London" } })), { time_zone: "Europe/London" });
+  assert.deepEqual(plain(zone.convert(null, { data: { 7: "" } })), { time_zone: null }, "none yet");
+  assert.equal(zone.convert(null, { data: { 0: 1200 } }), undefined);
 });
 
 test("heat pump lockouts and balance write their endpoints and read back", async () => {

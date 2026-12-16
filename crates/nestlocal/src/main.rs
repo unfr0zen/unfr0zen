@@ -319,6 +319,14 @@ async fn run(config: flags::Config) {
         tokio::spawn(clock::keep_clock(config.ntp_server.clone()));
     }
     let outdoor = Arc::new(weather::Outdoor::default());
+    outdoor.keep_zone(std::path::Path::new(&config.time_zone_store));
+    // The zone nlclient runs, until one is named.
+    let settings = std::fs::read(&config.settings).unwrap_or_default();
+    if let Some(zone) =
+        nlclient::nlsettings::value(&settings, "time_zone_file").and_then(|z| std::str::from_utf8(z).ok())
+    {
+        outdoor.seed_zone(zone);
+    }
     let live = liveness::Liveness::new(config.stale);
     tokio::spawn(live.clone().run());
 
@@ -364,6 +372,10 @@ async fn run(config: flags::Config) {
         bridge.attach_updates(updates.clone());
         tokio::spawn(updates.keep_checking());
     }
+    let installing = integration.clone();
+    tokio::spawn(clock::apply_zones(outdoor.clone(), config.settings.clone().into(), move || {
+        installing.as_ref().and_then(|b| b.updates()).is_some_and(|u| u.installing())
+    }));
     if let Some(bridge) = &integration {
         let mut readers: Vec<Arc<dyn eventlog::Reader>> = vec![bridge.occupancy.clone()];
         if paired_keys.is_some() {

@@ -134,6 +134,12 @@
 //
 //   zigbee2mqtt/<thermostat>/set  {"motion": "detected"}
 //
+// The time zone, a tz database name, replaces the one the coordinator's
+// offset gives, whose daylight saving time it cannot follow; the unit takes
+// it at once and keeps it:
+//
+//   zigbee2mqtt/<thermostat>/set  {"time_zone": "America/New_York"}
+//
 // weather is what Home Assistant's weather blueprint for Zigbee
 // (integrations/home-assistant/weather-zigbee.yaml) sends: a weather entity's
 // condition, sun.sun's next_rising and next_setting, and the lists
@@ -323,6 +329,7 @@ const NEXT_RISING = 0x0003; // UTCTime
 const NEXT_SETTING = 0x0004; // UTCTime
 const EXTERNAL_TEMPERATURE = 0x0005; // int16, 0.01 °C
 const MOTION = 0x0006; // bool, write true
+const TIME_ZONE = 0x0007; // string, a tz database name
 const HOURLY = 0x1000;
 const DAILY = 0x2000;
 const HOURS = 24;
@@ -620,6 +627,14 @@ const nest = {
       if (msg.data[THEME_PROTOCOL] === 1) result.theme_install_protocol = 1;
       if (Number.isInteger(msg.data[THEME_REVISION])) result.theme_install_revision = msg.data[THEME_REVISION];
       return Object.keys(result).length ? result : undefined;
+    },
+  },
+  time_zone: {
+    cluster: String(WEATHER),
+    type: ["readResponse", "attributeReport"],
+    convert: (model, msg) => {
+      const zone = msg.data[TIME_ZONE];
+      if (typeof zone === "string") return { time_zone: zone || null };
     },
   },
   paired_sensor: {
@@ -1459,6 +1474,17 @@ const set = {
       await writeWeather(meta.device.getEndpoint(THERMOSTAT), { [MOTION]: { type: BOOLEAN, value: 1 } });
     },
   },
+  time_zone: {
+    key: ["time_zone"],
+    convertSet: async (entity, key, value, meta) => {
+      const zone = String(value).trim();
+      await writeWeather(meta.device.getEndpoint(THERMOSTAT), { [TIME_ZONE]: { type: STRING, value: zone } });
+      return { state: { time_zone: zone } };
+    },
+    convertGet: async (entity, key, meta) => {
+      await meta.device.getEndpoint(THERMOSTAT).read(WEATHER, [TIME_ZONE], { manufacturerCode: NEST_LABS });
+    },
+  },
   switches: {
     key: Object.keys(SWITCHES),
     convertSet: async (entity, key, value, meta) => {
@@ -1552,6 +1578,7 @@ const definition = {
     nest.sensor_temperature,
     nest.sensor_battery,
     nest.paired_sensor,
+    nest.time_zone,
     nest.outputs,
     nest.heat_pump,
     nest.lock_range,
@@ -1597,6 +1624,7 @@ const definition = {
     set.theme_install,
     set.external_temperature,
     set.motion,
+    set.time_zone,
   ],
   exposes: (device) => {
     // What the unit's wiring can do: cooling only (0), heating only (2), both.
@@ -1856,6 +1884,13 @@ const definition = {
     );
     result.push(
       e
+        .text("time_zone", ea.ALL)
+        .withLabel("Time zone")
+        .withHomeAssistant({ icon: "mdi:map-clock" })
+        .withDescription("The unit's time zone, a tz database name such as America/New_York"),
+    );
+    result.push(
+      e
         .enum("clear_schedule", ea.SET, ["clear"])
         .withLabel("Clear Nest schedule")
         .withCategory("config")
@@ -2099,6 +2134,10 @@ const definition = {
     }
     if ((start || interviewed) && thermostat) {
       await readSerial(thermostat);
+      // Firmware without a named time zone refuses the attribute.
+      await thermostat
+        .read(WEATHER, [TIME_ZONE], { manufacturerCode: NEST_LABS })
+        .catch((error) => logger.debug(`Time zone read: ${error}`, "zhc:nest"));
     }
     const selector = event.data.device?.getEndpoint?.(PAIRED_SENSOR_ENDPOINT);
     if ((start || interviewed) && selector) {

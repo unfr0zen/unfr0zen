@@ -9,9 +9,12 @@
 //! The time zone is nlclient's: it copies /usr/share/zoneinfo/<zone> to
 //! /nestlabs/etc/user/localtime (nlSetTimeZoneFile) and keeps the name as
 //! its time_zone_file setting, taking the zone from the weather answer's
-//! location.timezone_long (weather::Outdoor::set_zone).
+//! location.timezone_long (weather::Outdoor::set_zone). It asks for the
+//! weather at start and then every 65 minutes: apply_zones restarts it to
+//! take a new zone at once.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::net::UdpSocket;
@@ -133,6 +136,78 @@ pub fn answer(asked: SystemTime, t: SystemTime, from: &str) -> bool {
 /// The unit's zone files.
 pub const ZONEINFO: &str = "/usr/share/zoneinfo";
 
+/// How long the zone stays unchanged before nlclient is restarted to take
+/// it, so that zones set one after another restart it once.
+const ZONE_SETTLE: Duration = Duration::from_secs(5);
+
+/// How often a zone change waiting for an update to install looks again.
+const INSTALL_CHECK: Duration = Duration::from_secs(10);
+/// How many times monit is asked, a second apart: it refuses an action while
+/// it is still processing the previous one.
+const MONIT_TRIES: usize = 30;
+
+/// Has nlclient take each new zone at once: restarts it (monit starts it
+/// again, and it asks for the weather at start) when its time_zone_file
+/// setting is not the zone. Never during its setup screens, which a
+/// restart would start over, nor while `installing` an update, which keeps
+/// nlclient stopped (a gen 1 or gen 2 has no memory for both), and once per
+/// zone, so a zone it does not take does not restart it again and again.
+/// The unit stays awake for a change until it is done (Outdoor::zone_pending).
+pub async fn apply_zones(
+    outdoor: Arc<crate::cloud::weather::Outdoor>,
+    settings: PathBuf,
+    installing: impl Fn() -> bool,
+) {
+    let mut restarted_for: Option<String> = None;
+    loop {
+        outdoor.zone_changed().await;
+        tokio::time::sleep(ZONE_SETTLE).await;
+        while installing() {
+            tokio::time::sleep(INSTALL_CHECK).await;
+        }
+        // A change from here on wakes the loop again, and keeps the unit up.
+        outdoor.zone_applied();
+        let Some(zone) = outdoor.zone() else {
+            continue;
+        };
+        let Ok(b) = std::fs::read(&settings) else {
+            continue;
+        };
+        if restarted_for.as_deref() == Some(zone.as_str()) || !takes_restart(&b, &zone) {
+            continue;
+        }
+        logf!("time zone {zone}: restarting nlclient to take it");
+        if restart_nlclient().await {
+            restarted_for = Some(zone);
+        } else {
+            logf!("time zone {zone}: monit did not restart nlclient; it takes the zone at its next weather fetch");
+        }
+    }
+}
+
+/// Asks monit to restart nlclient until it takes the action.
+async fn restart_nlclient() -> bool {
+    for _ in 0..MONIT_TRIES {
+        match std::process::Command::new("monit").args(["restart", "nlclient"]).status() {
+            Ok(status) if status.success() => return true,
+            Ok(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+            Err(e) => {
+                logf!("monit: {e}");
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Whether nlclient, with settings, takes zone by a restart: set up, and
+/// in another zone.
+fn takes_restart(settings: &[u8], zone: &str) -> bool {
+    use crate::nlclient::nlsettings::value;
+    value(settings, "startup_sequence_completed") == Some(b"1")
+        && value(settings, "time_zone_file") != Some(zone.as_bytes())
+}
+
 /// Whether zone ("Europe/London") names a zone file in dir: a relative
 /// path of plain names, nothing nlclient's copy could take from elsewhere.
 pub fn zone_known(dir: &Path, zone: &str) -> bool {
@@ -169,6 +244,18 @@ pub fn offset_zone(dir: &Path, offset: i64) -> Option<String> {
 /// past its table (the POSIX TZ string ending a TZif file, RFC 8536) has
 /// no daylight saving time.
 fn fixed_offset(file: &[u8]) -> Option<i64> {
+    rule_offset(file).filter(|&(_, dst)| !dst).map(|(offset, _)| offset)
+}
+
+/// The standard time's offset from UTC, in seconds, of the zone file at
+/// path, from the rule for times past its table.
+pub fn standard_offset(path: &Path) -> Option<i64> {
+    rule_offset(&std::fs::read(path).ok()?).map(|(offset, _)| offset)
+}
+
+/// The standard time's offset from UTC in a zone file's rule for times past
+/// its table, and whether the rule has daylight saving time too.
+fn rule_offset(file: &[u8]) -> Option<(i64, bool)> {
     if !file.starts_with(b"TZif") {
         return None;
     }
@@ -182,20 +269,21 @@ fn fixed_offset(file: &[u8]) -> Option<i64> {
     if rest.len() == rule.len() {
         return None;
     }
-    // Hours west of UTC, [+-]hh[:mm[:ss]], and nothing after: no DST.
-    let (west, hms) = match rest.as_bytes().first()? {
+    // Hours west of UTC, [+-]hh[:mm[:ss]]; the DST rule, if any, follows.
+    let (west, rest) = match rest.as_bytes().first()? {
         b'-' => (false, &rest[1..]),
         b'+' => (true, &rest[1..]),
         _ => (true, rest),
     };
+    let end = rest.find(|c: char| !c.is_ascii_digit() && c != ':').unwrap_or(rest.len());
     let mut seconds = 0;
-    for (i, part) in hms.split(':').enumerate() {
-        if i > 2 || part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()) {
+    for (i, part) in rest[..end].split(':').enumerate() {
+        if i > 2 || part.is_empty() {
             return None;
         }
         seconds += part.parse::<i64>().ok()? * [3600, 60, 1][i];
     }
-    Some(if west { -seconds } else { seconds })
+    Some((if west { -seconds } else { seconds }, end < rest.len()))
 }
 
 /// Sets the clock to t if it is off.
@@ -311,6 +399,20 @@ mod tests {
     }
 
     #[test]
+    fn nlclient_restarts_for_a_zone_only_once_set_up_and_in_another() {
+        let settings = |done: &str, zone: Option<&str>| {
+            let zone = zone.map_or(String::new(), |z| format!("  <s key=\"time_zone_file\" value=\"{z}\"/>\n"));
+            format!("<settings>\n  <s key=\"startup_sequence_completed\" value=\"{done}\"/>\n{zone}</settings>\n")
+        };
+        let restarts = |b: String| takes_restart(b.as_bytes(), "America/New_York");
+        assert!(restarts(settings("1", Some("America/Los_Angeles"))));
+        assert!(restarts(settings("1", None)), "no zone yet");
+        assert!(!restarts(settings("1", Some("America/New_York"))), "already in it");
+        assert!(!restarts(settings("0", Some("America/Los_Angeles"))), "in its setup screens");
+        assert!(!restarts("<settings/>".into()), "never set up");
+    }
+
+    #[test]
     fn zone_files_with_no_dst_give_their_offset() {
         let tzif = |rule: &str| format!("TZif2...\n{rule}\n").into_bytes();
         assert_eq!(fixed_offset(&tzif("IST-5:30")), Some(19_800));
@@ -323,6 +425,13 @@ mod tests {
             assert_eq!(fixed_offset(&tzif(rule)), None, "{rule:?}");
         }
         assert_eq!(fixed_offset(b"IST-5:30\n"), None, "not a zone file");
+        // With DST, the standard time's offset.
+        let standard = |rule: &str| rule_offset(&tzif(rule)).map(|(offset, _)| offset);
+        assert_eq!(standard("GMT0BST,M3.5.0/1,M10.5.0"), Some(0));
+        assert_eq!(standard("EST5EDT,M3.2.0,M11.1.0"), Some(-18_000));
+        assert_eq!(standard("<+1245>-12:45<+1345>,M9.5.0/2:45,M4.1.0/3:45"), Some(45_900));
+        assert_eq!(standard("IST-5:30"), Some(19_800));
+        assert_eq!(standard("5"), None);
     }
 
     #[test]
