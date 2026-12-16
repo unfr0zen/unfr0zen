@@ -116,6 +116,8 @@ pub const TIME: u16 = 0x000A;
 ///   0x0006  motion               bool: writing true reports motion seen
 ///           elsewhere to nlclient (thermostat/motion.rs), as MQTT's set/motion; reads
 ///           false
+///   0x0007  time zone            string, a tz database name, as MQTT's
+///           set/time_zone; reads the unit's zone, empty while unknown
 ///   0x1hhf  hourly forecast, hour hh (0-23): f = 0 its time (UTCTime; none
 ///           leaves the hour out), 1 temperature (int16), 2 humidity (uint8)
 ///   0x2ddf  daily forecast, day dd (0-5): as hourly, and f = 3 the low
@@ -155,6 +157,7 @@ const NEXT_RISING: u16 = 0x0003;
 const NEXT_SETTING: u16 = 0x0004;
 const EXTERNAL_TEMPERATURE: u16 = 0x0005;
 const MOTION: u16 = 0x0006;
+const TIME_ZONE: u16 = 0x0007;
 const HOURLY: u16 = 0x1000;
 const DAILY: u16 = 0x2000;
 const HOURLY_SLOTS: u16 = 24;
@@ -166,8 +169,16 @@ const SLOT_HUMIDITY: u16 = 2;
 const SLOT_LOW: u16 = 3;
 /// The weather cluster's attributes, ascending.
 static WEATHER_ATTRIBUTES: LazyLock<Vec<u16>> = LazyLock::new(|| {
-    let mut ids =
-        vec![OUTDOOR_TEMPERATURE, OUTDOOR_HUMIDITY, CONDITION, NEXT_RISING, NEXT_SETTING, EXTERNAL_TEMPERATURE, MOTION];
+    let mut ids = vec![
+        OUTDOOR_TEMPERATURE,
+        OUTDOOR_HUMIDITY,
+        CONDITION,
+        NEXT_RISING,
+        NEXT_SETTING,
+        EXTERNAL_TEMPERATURE,
+        MOTION,
+        TIME_ZONE,
+    ];
     ids.extend((0..HOURLY_SLOTS).flat_map(|h| (SLOT_TIME..=SLOT_HUMIDITY).map(move |f| HOURLY | h << 4 | f)));
     ids.extend((0..DAILY_SLOTS).flat_map(|d| (SLOT_TIME..=SLOT_LOW).map(move |f| DAILY | d << 4 | f)));
     ids
@@ -573,6 +584,7 @@ impl Nest {
                     PAIRED_SENSOR => SENSOR_ATTRIBUTES,
                     THEME_INSTALL => &[THEME_REVISION],
                     HOT_WATER => HOT_WATER_ATTRIBUTES,
+                    WEATHER => &[TIME_ZONE],
                     _ => continue,
                 };
                 out.push((e.id, cluster, attributes));
@@ -1184,6 +1196,9 @@ impl Nest {
         if attribute == MOTION {
             return Some(Value::Bool(false));
         }
+        if attribute == TIME_ZONE {
+            return Some(Value::Str(self.bridge.outdoor.zone().unwrap_or_default()));
+        }
         if let Some(value) = self.weather.lock().unwrap().get(&attribute) {
             return Some(value.clone());
         }
@@ -1220,6 +1235,12 @@ impl Nest {
                 Value::Bool(false) => status::SUCCESS,
                 _ => status::INVALID_VALUE,
             };
+        }
+        if attribute == TIME_ZONE {
+            let Value::Str(zone) = value else {
+                return status::INVALID_VALUE;
+            };
+            return self.apply("time_zone", &zone);
         }
         let mut weather = self.weather.lock().unwrap();
         weather.insert(attribute, value);
@@ -2798,6 +2819,36 @@ mod tests {
         );
         assert_eq!(source(), Some(Value::Bool(false)), "the backplate is chosen");
         assert_eq!(n.write(TEMPERATURE_SOURCE_ENDPOINT, BINARY_INPUT, 0x0055, Value::Bool(true)), status::READ_ONLY);
+    }
+
+    #[test]
+    fn a_time_zone_written_over_zigbee_is_the_units_by_name() {
+        let n = nest(fields! {}, fields! {});
+        let zoneinfo = std::env::temp_dir().join(format!("nestlocal-zigbee-zone-{}", std::process::id()));
+        for zone in ["America/New_York", "Etc/GMT+5"] {
+            std::fs::create_dir_all(zoneinfo.join(zone).parent().unwrap()).unwrap();
+            std::fs::write(zoneinfo.join(zone), b"TZif").unwrap();
+        }
+        n.bridge.outdoor.use_zoneinfo(&zoneinfo);
+        assert_eq!(n.read(1, WEATHER, TIME_ZONE), Some(Value::Str(String::new())), "none yet");
+        // Over the air, with the manufacturer code.
+        let mut frame = vec![0x04, 0xD6, 0x10, 9, 0x02];
+        frame.extend(TIME_ZONE.to_le_bytes());
+        frame.push(0x42);
+        frame.push(16);
+        frame.extend(b"America/New_York");
+        assert_eq!(serve(&n, 1, WEATHER, &frame), Some(vec![0x1C, 0xD6, 0x10, 9, 0x04, 0x00]));
+        assert_eq!(n.read(1, WEATHER, TIME_ZONE), Some(Value::Str("America/New_York".into())));
+        let answer = n.bridge.outdoor.answer().map(Json::Object).unwrap();
+        assert_eq!(answer["location"]["timezone_long"], "America/New_York");
+        assert!(n.bridge.outdoor.has_named_zone(), "the coordinator's offset does not replace it");
+        assert!(n.reported().contains(&(THERMOSTAT_ENDPOINT, WEATHER, &[TIME_ZONE][..])), "reported as it changes");
+        for zone in ["No/Such_Zone", "../America/New_York", ""] {
+            assert_eq!(n.write(1, WEATHER, TIME_ZONE, Value::Str(zone.into())), status::INVALID_VALUE, "{zone:?}");
+        }
+        assert_eq!(n.write(1, WEATHER, TIME_ZONE, Value::U8(1)), status::INVALID_VALUE);
+        assert_eq!(n.read(1, WEATHER, TIME_ZONE), Some(Value::Str("America/New_York".into())));
+        std::fs::remove_dir_all(&zoneinfo).unwrap();
     }
 
     #[test]

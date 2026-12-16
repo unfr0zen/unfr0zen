@@ -30,6 +30,7 @@ mod srp;
 mod theme_deploy;
 mod thermostat;
 mod thread;
+mod time_zone;
 pub mod timer;
 pub mod wake_patterns;
 mod water_heater;
@@ -53,6 +54,7 @@ use rs_matter::dm::clusters::decl::{
 use rs_matter::dm::clusters::desc::{self, ClusterHandler as _};
 use rs_matter::dm::clusters::identify::{self, IdentifyAction, IdentifyHandler, IdentifyHooks};
 use rs_matter::dm::clusters::ota_req::{ClusterHandler as _, OtaRequestorHandler};
+use rs_matter::dm::clusters::time_sync::{ClusterHandler as _, TimeSyncHandler};
 // Every cluster's handler trait, for their CLUSTER constants.
 use rs_matter::dm::clusters::basic_info::BasicInfoConfig;
 use rs_matter::dm::clusters::decl::bridged_device_basic_information::{self, ClusterHandler as _};
@@ -546,6 +548,9 @@ fn note_shape<S: rs_matter::persist::KvBlobStoreAccess>(
     // endpoints otherwise unchanged, needs controllers to read its
     // descriptors again.
     now.push_str(" tag-list:1");
+    // The root endpoint's Time Synchronization cluster has the TimeZone
+    // feature: SetTimeZone and its attributes.
+    now.push_str(" time-zone:1");
     if std::fs::read_to_string(&path).is_ok_and(|before| before == now) {
         return false;
     }
@@ -666,6 +671,7 @@ fn run_network<C: NetworkController>(
         default_crypto(rand::rng(), rs_matter::dm::clusters::dev_att::DeviceAttestation::dac_priv_key(attestation));
     let rand = crypto.rand()?;
     let ota = ota::Ota::new();
+    let zones = time_zone::Zones(nest.clone());
     // A controller can remove every entity when an endpoint disappears. Preserve a
     // configured boiler's previously served descriptors while fresh telemetry arrives.
     let previous = if !settings.thread && nest.bridge.opentherm.configured_for_opentherm() {
@@ -698,6 +704,7 @@ fn run_network<C: NetworkController>(
             shape.switches.clone(),
             controller.root(&matter, netstore::Shared(&networks), rand),
             &ota,
+            &zones,
         ),
         &kv,
         &state,
@@ -979,13 +986,13 @@ const OTA_PROVIDER: u32 = 0x0029;
 const ROOT: Endpoint<'static> = Endpoint::new_with_clients(
     endpoints::ROOT_ENDPOINT_ID,
     devices!(DEV_TYPE_ROOT_NODE, DEV_TYPE_OTA_REQUESTOR, DEV_TYPE_POWER_SOURCE),
-    clusters!(wifi; OtaRequestorHandler::CLUSTER, Battery::CLUSTER),
+    clusters!(wifi, time_sync(time_zone); OtaRequestorHandler::CLUSTER, Battery::CLUSTER),
     &[OTA_PROVIDER],
 );
 const THREAD_ROOT: Endpoint<'static> = Endpoint::new_with_clients(
     endpoints::ROOT_ENDPOINT_ID,
     devices!(DEV_TYPE_ROOT_NODE, DEV_TYPE_OTA_REQUESTOR, DEV_TYPE_POWER_SOURCE),
-    clusters!(sys;
+    clusters!(sys, time_sync(time_zone);
         OtaRequestorHandler::CLUSTER,
         Battery::CLUSTER,
         rs_matter::dm::clusters::net_comm::cluster(NetworkType::Thread),
@@ -1326,6 +1333,7 @@ fn data_model<'a>(
     switches: Vec<Switch>,
     root: impl AsyncHandler + 'a,
     ota: &'a ota::Ota,
+    zones: &'a time_zone::Zones,
 ) -> impl DataModel + 'a {
     use extras::{BACKPLATE, EXTERNAL_TEMPERATURE, FAN, FAN_SCHEDULE, FAN_TIMER, TEMPERATURE_SOURCE};
     let mut names = vec![
@@ -1364,6 +1372,11 @@ fn data_model<'a>(
         node,
         EmptyHandler
             .chain(|e, _| e == 0, root)
+            // Over the root handler's own, which has no TimeZone feature.
+            .chain(
+                |e, c| e == 0 && c == TimeSyncHandler::CLUSTER.id,
+                Async(TimeSyncHandler::new(Dataver::new_rand(&mut rand), matter).with_time_zones(zones).adapt()),
+            )
             .chain(
                 |e, c| e == ota::ENDPOINT && c == OtaRequestorHandler::CLUSTER.id,
                 Async(

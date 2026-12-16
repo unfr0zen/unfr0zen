@@ -778,10 +778,11 @@ impl Bridge {
 
             // Not a bucket: the unit's clock (system/clock.rs).
             "time" => self.time_answer(arg).map(|()| None),
-            // Not a bucket either: nlclient takes it from the weather answer.
+            // Not a bucket either: nlclient takes it from the weather answer,
+            // at once (clock::apply_zones).
             "time_zone" => {
                 if self.outdoor.set_zone(arg)? {
-                    logf!("mqtt: time zone {arg}");
+                    logf!("time zone {arg}");
                 }
                 Ok(None)
             }

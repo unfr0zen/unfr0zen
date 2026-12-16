@@ -21,6 +21,8 @@
 //! Rain, Cloudy, or Default when there is none. The location stands alone:
 //! nlclient reads it from an answer with no weather too.
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Duration, FixedOffset};
@@ -28,14 +30,20 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::cloud::json::{num, Fields};
-use crate::fields;
+use crate::{fields, logf};
 
 /// Home Assistant's latest readings (set/outdoor_temperature,
 /// set/outdoor_humidity), conditions and forecast (set/weather), and time
-/// zone (set/time_zone, or the Zigbee coordinator's offset).
+/// zone (set/time_zone, Zigbee's or Matter's, or the Zigbee coordinator's
+/// offset).
 #[derive(Default)]
 pub struct Outdoor {
     state: Mutex<State>,
+    /// Woken when the zone changes (clock::apply_zones).
+    zone_changed: tokio::sync::Notify,
+    /// A change apply_zones has yet to finish with, which keeps the unit
+    /// awake for it.
+    zone_pending: AtomicBool,
 }
 
 #[derive(Default)]
@@ -51,6 +59,12 @@ struct State {
     /// The zone came by name (set/time_zone), with its own daylight saving
     /// time rules: the Zigbee coordinator's offset does not replace it.
     named: bool,
+    /// Where zone files are: clock::ZONEINFO unless set.
+    zoneinfo: Option<PathBuf>,
+    /// Where the zone that came by name is kept through restarts.
+    zone_store: Option<PathBuf>,
+    /// The name zone_store holds.
+    kept: Option<String>,
 }
 
 /// set/weather's payload: Home Assistant's own names, a weather entity's
@@ -173,13 +187,18 @@ impl Outdoor {
     /// unit's time zone if the unit has its zone file: true when it differs
     /// from the last.
     pub fn set_zone(&self, zone: &str) -> Result<bool, String> {
-        self.set_zone_in(std::path::Path::new(crate::system::clock::ZONEINFO), zone, true)
+        self.set_zone_in(&self.zoneinfo(), zone, true)
     }
 
     /// Takes zone, one that keeps the Zigbee coordinator's offset, unless a
     /// zone came by name: true when it differs from the last.
     pub fn set_offset_zone(&self, zone: &str) -> Result<bool, String> {
-        self.set_zone_in(std::path::Path::new(crate::system::clock::ZONEINFO), zone, false)
+        self.set_zone_in(&self.zoneinfo(), zone, false)
+    }
+
+    /// The unit's time zone, once known.
+    pub fn zone(&self) -> Option<String> {
+        self.state.lock().unwrap().zone.clone()
     }
 
     /// Whether the zone came by name.
@@ -187,7 +206,64 @@ impl Outdoor {
         self.state.lock().unwrap().named
     }
 
-    fn set_zone_in(&self, zoneinfo: &std::path::Path, zone: &str, named: bool) -> Result<bool, String> {
+    /// Where zone files are.
+    pub fn zoneinfo(&self) -> PathBuf {
+        let s = self.state.lock().unwrap();
+        s.zoneinfo.clone().unwrap_or_else(|| PathBuf::from(crate::system::clock::ZONEINFO))
+    }
+
+    /// Looks zones up in dir instead of clock::ZONEINFO.
+    #[cfg(test)]
+    pub fn use_zoneinfo(&self, dir: &Path) {
+        self.state.lock().unwrap().zoneinfo = Some(dir.into());
+    }
+
+    /// Keeps a zone that comes by name in path, and takes the one kept there
+    /// as the zone, without waking clock::apply_zones: nlclient took it
+    /// before the restart.
+    pub fn keep_zone(&self, path: &Path) {
+        let kept = std::fs::read_to_string(path).ok();
+        let zoneinfo = self.zoneinfo();
+        let mut s = self.state.lock().unwrap();
+        s.zone_store = Some(path.into());
+        let Some(zone) = kept.as_deref().map(str::trim).filter(|z| !z.is_empty()) else {
+            return;
+        };
+        if crate::system::clock::zone_known(&zoneinfo, zone) {
+            s.zone = Some(zone.into());
+            s.named = true;
+            s.kept = Some(zone.into());
+        } else {
+            logf!("time zone {zone:?} in {}: no zone file", path.display());
+        }
+    }
+
+    /// Takes zone, nlclient's own (its time_zone_file setting), until
+    /// another comes: what the unit runs before anything names one.
+    pub fn seed_zone(&self, zone: &str) {
+        let zoneinfo = self.zoneinfo();
+        let mut s = self.state.lock().unwrap();
+        if s.zone.is_none() && crate::system::clock::zone_known(&zoneinfo, zone) {
+            s.zone = Some(zone.into());
+        }
+    }
+
+    /// Waits for the zone to change.
+    pub async fn zone_changed(&self) {
+        self.zone_changed.notified().await;
+    }
+
+    /// Whether a change waits for apply_zones.
+    pub fn zone_pending(&self) -> bool {
+        self.zone_pending.load(Ordering::Relaxed)
+    }
+
+    /// apply_zones is done with the changes so far.
+    pub fn zone_applied(&self) {
+        self.zone_pending.store(false, Ordering::Relaxed);
+    }
+
+    fn set_zone_in(&self, zoneinfo: &Path, zone: &str, named: bool) -> Result<bool, String> {
         if !crate::system::clock::zone_known(zoneinfo, zone) {
             return Err(format!("expected a time zone in {}", zoneinfo.display()));
         }
@@ -198,6 +274,21 @@ impl Outdoor {
         let changed = s.zone.as_deref() != Some(zone);
         s.zone = Some(zone.into());
         s.named = named;
+        // Kept whenever the store holds another: a name the zone already
+        // was by offset, and one a failed write left out, are kept too.
+        if named && s.kept.as_deref() != Some(zone) {
+            if let Some(path) = s.zone_store.clone() {
+                match crate::system::durable::replace(&path, zone.as_bytes(), 0o644) {
+                    Ok(()) => s.kept = Some(zone.into()),
+                    Err(e) => logf!("time zone: {}: {e}", path.display()),
+                }
+            }
+        }
+        drop(s);
+        if changed {
+            self.zone_pending.store(true, Ordering::Relaxed);
+            self.zone_changed.notify_one();
+        }
         Ok(changed)
     }
 
@@ -380,6 +471,84 @@ mod tests {
         assert!(o.has_named_zone());
         assert_eq!(zone(&o), json!("America/New_York"));
         std::fs::remove_dir_all(&zoneinfo).unwrap();
+    }
+
+    #[test]
+    fn a_zone_by_name_is_kept_through_a_restart_and_a_change_wakes_the_waiter() {
+        let dir = std::env::temp_dir().join(format!("nestlocal-zone-kept-{}", std::process::id()));
+        let zoneinfo = dir.join("zoneinfo");
+        for zone in ["America/New_York", "Etc/GMT+5"] {
+            std::fs::create_dir_all(zoneinfo.join(zone).parent().unwrap()).unwrap();
+            std::fs::write(zoneinfo.join(zone), b"TZif").unwrap();
+        }
+        let store = dir.join("time-zone");
+        let changed = |o: &Outdoor| {
+            futures_lite::future::block_on(futures_lite::future::poll_once(Box::pin(o.zone_changed()))).is_some()
+        };
+
+        let o = Outdoor::default();
+        o.use_zoneinfo(&zoneinfo);
+        o.keep_zone(&store);
+        assert_eq!(o.zone(), None, "nothing kept yet");
+        assert_eq!(o.set_offset_zone("Etc/GMT+5"), Ok(true));
+        assert!(changed(&o), "the offset's zone is a change");
+        assert!(!store.exists(), "an offset's zone is not kept");
+        assert_eq!(o.set_zone("America/New_York"), Ok(true));
+        assert!(changed(&o));
+        assert_eq!(o.set_zone("America/New_York"), Ok(false));
+        assert!(!changed(&o), "the same zone again is none");
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), "America/New_York");
+
+        // Restarted: the kept name, as a name, and no change to apply.
+        let o = Outdoor::default();
+        o.use_zoneinfo(&zoneinfo);
+        o.keep_zone(&store);
+        assert_eq!((o.zone().as_deref(), o.has_named_zone()), (Some("America/New_York"), true));
+        assert!(!changed(&o));
+        assert_eq!(o.set_offset_zone("Etc/GMT+5"), Ok(false), "the coordinator's offset does not replace it");
+
+        // A name the zone already was by offset is kept as a name.
+        std::fs::remove_file(&store).unwrap();
+        let o = Outdoor::default();
+        o.use_zoneinfo(&zoneinfo);
+        o.keep_zone(&store);
+        assert_eq!(o.set_offset_zone("Etc/GMT+5"), Ok(true));
+        assert_eq!(o.set_zone("Etc/GMT+5"), Ok(false), "the same zone");
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), "Etc/GMT+5");
+        assert!(o.zone_pending(), "the offset's zone waits for apply_zones");
+        o.zone_applied();
+        assert!(!o.zone_pending());
+
+        // A write that failed is made by the same name sent again.
+        let later = dir.join("later/time-zone");
+        let o = Outdoor::default();
+        o.use_zoneinfo(&zoneinfo);
+        o.keep_zone(&later);
+        assert_eq!(o.set_zone("America/New_York"), Ok(true));
+        assert!(!later.exists(), "no directory to keep it in");
+        std::fs::create_dir_all(later.parent().unwrap()).unwrap();
+        assert_eq!(o.set_zone("America/New_York"), Ok(false));
+        assert_eq!(std::fs::read_to_string(&later).unwrap(), "America/New_York");
+
+        // nlclient's zone until another comes, as no name.
+        let o = Outdoor::default();
+        o.use_zoneinfo(&zoneinfo);
+        o.seed_zone("America/New_York");
+        assert_eq!(
+            (o.zone().as_deref(), o.has_named_zone(), o.zone_pending()),
+            (Some("America/New_York"), false, false)
+        );
+        assert_eq!(o.set_offset_zone("Etc/GMT+5"), Ok(true));
+        o.seed_zone("America/New_York");
+        assert_eq!(o.zone().as_deref(), Some("Etc/GMT+5"), "a seed replaces nothing");
+
+        // A kept name the unit has no zone file for is dropped.
+        std::fs::write(&store, "No/Such_Zone\n").unwrap();
+        let o = Outdoor::default();
+        o.use_zoneinfo(&zoneinfo);
+        o.keep_zone(&store);
+        assert_eq!(o.zone(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

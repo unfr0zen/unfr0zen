@@ -492,6 +492,8 @@ impl Bridge {
             Some("an update")
         } else if self.opentherm.writing() {
             Some("an OpenTherm supply write")
+        } else if self.outdoor.zone_pending() {
+            Some("a time zone change")
         } else if self.mqtt.theme_busy.load(Ordering::Relaxed) {
             Some("a theme install")
         } else if self.mqtt.theme_wire_until.lock().unwrap().is_some_and(|(_, until)| Instant::now() < until) {

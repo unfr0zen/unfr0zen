@@ -1,10 +1,10 @@
 blueprint:
   name: Nest clock (unfr0zen)
   description: >-
-    Answers Nest thermostats running unfr0zen when they ask for the time, so
-    their clocks stay right on a network with no way out to an NTP server,
-    and gives them Home Assistant's time zone. One automation answers every
-    thermostat.
+    Gives Nest thermostats running unfr0zen Home Assistant's time zone, on any
+    network, and answers them when they ask for the time, so their clocks stay
+    right on a network with no way out to an NTP server. One automation
+    answers every thermostat.
   domain: automation
   source_url: https://github.com/unfr0zen/unfr0zen/blob/main/integrations/home-assistant/time.yaml
 
