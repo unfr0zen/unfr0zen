@@ -115,6 +115,9 @@ struct Args {
     /// run nlclient's backplate simulator: 1H1C, simulated temperature
     #[arg(long, help_heading = "Root filesystem options")]
     backplate_sim: bool,
+    /// leave nlclient the stock executable: no settings screen or other patch, and take back an earlier run's
+    #[arg(long, conflicts_with_all = ["external_temperature", "dark_theme"], help_heading = "Root filesystem options")]
+    stock_nlclient: bool,
     /// let the unit install updates the release key does not sign (a developer's own builds), and older versions
     #[arg(long, help_heading = "Root filesystem options")]
     allow_unsigned_updates: bool,
@@ -222,6 +225,7 @@ impl Args {
             root_password: self.root_password.clone(),
             ntp_server: self.ntp_server.clone(),
             backplate_sim: self.backplate_sim,
+            stock_nlclient: self.stock_nlclient,
             allow_unsigned_updates: self.allow_unsigned_updates,
             block_cloud: self.block_cloud,
             mqtt: self.mqtt.clone(),

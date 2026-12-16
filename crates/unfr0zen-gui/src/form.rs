@@ -303,6 +303,7 @@ impl Form {
             root_password: text(&self.root_password),
             ntp_server: self.ntp.on.then(|| self.ntp.value.clone()),
             backplate_sim: self.backplate_sim,
+            stock_nlclient: false,
             allow_unsigned_updates: self.allow_unsigned_updates,
             block_cloud: self.block_cloud,
             mqtt: self.mqtt.on.then(|| self.mqtt.value.trim().to_string()),

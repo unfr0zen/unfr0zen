@@ -384,6 +384,9 @@ pub struct Settings {
     pub version: String,
     pub ntp_server: Option<String>,
     pub backplate_sim: bool,
+    /// nlclient stays stock (setup::Options::stock_nlclient).
+    #[serde(default)]
+    pub stock_nlclient: bool,
     pub block_cloud: bool,
     pub mqtt: Option<MqttSettings>,
     pub matter: Option<MatterSettings>,
@@ -444,6 +447,7 @@ impl Settings {
             version: options.version.clone(),
             ntp_server: options.ntp_server.clone(),
             backplate_sim: options.backplate_sim,
+            stock_nlclient: options.stock_nlclient,
             block_cloud: options.block_cloud,
             mqtt: options.mqtt.as_ref().map(|mqtt| MqttSettings {
                 url: mqtt.url.clone(),
@@ -488,6 +492,7 @@ impl Settings {
             version: self.version.clone(),
             ntp_server: self.ntp_server.clone(),
             backplate_sim: self.backplate_sim,
+            stock_nlclient: self.stock_nlclient,
             block_cloud: self.block_cloud,
             mqtt: self
                 .mqtt

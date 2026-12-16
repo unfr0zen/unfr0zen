@@ -31,6 +31,8 @@ pub struct SetupInputs {
     pub root_password: Option<String>,
     pub ntp_server: Option<String>,
     pub backplate_sim: bool,
+    /// nlclient stays the stock executable.
+    pub stock_nlclient: bool,
     /// The unit installs updates that the release key does not sign.
     pub allow_unsigned_updates: bool,
     /// Resolve Nest's and Google's names to nowhere; implies the default
@@ -116,6 +118,7 @@ impl SetupInputs {
             ("external-temperature", on(self.external_temperature)),
             ("dark-theme", on(self.dark_theme)),
             ("backplate-sim", on(self.backplate_sim)),
+            ("stock-nlclient", on(self.stock_nlclient)),
             ("allow-unsigned-updates", on(self.allow_unsigned_updates)),
             ("block-cloud", on(self.block_cloud)),
         ];
@@ -206,6 +209,7 @@ impl SetupInputs {
             version: progress::app_version().to_string(),
             ntp_server: self.ntp_server.clone().or_else(|| self.block_cloud.then(String::new)),
             backplate_sim: self.backplate_sim,
+            stock_nlclient: self.stock_nlclient,
             unsigned_updates: self.allow_unsigned_updates,
             block_cloud: self.block_cloud,
             mqtt,
