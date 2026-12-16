@@ -157,12 +157,31 @@ impl Bridge {
         self.apply_in_mode(from, name, arg, None)
     }
 
+    /// As `apply`, and the buckets the command changed that the unit has yet
+    /// to receive, each with the revision it left them at.
+    pub fn apply_written(&self, from: &str, name: &str, arg: &str) -> Result<Vec<(String, i64)>, String> {
+        let mut written = Vec::new();
+        self.run_command(from, name, arg, None, &mut written)?;
+        Ok(written)
+    }
+
     pub fn apply_in_mode(
         &self,
         from: &str,
         name: &str,
         arg: &str,
         expected: Option<crate::thermostat::schedule::Kind>,
+    ) -> Result<(), String> {
+        self.run_command(from, name, arg, expected, &mut Vec::new())
+    }
+
+    fn run_command(
+        &self,
+        from: &str,
+        name: &str,
+        arg: &str,
+        expected: Option<crate::thermostat::schedule::Kind>,
+        written: &mut Vec<(String, i64)>,
     ) -> Result<(), String> {
         let _applying = self.applying.lock().unwrap();
         if name == "opentherm_live_supply_limit" {
@@ -279,7 +298,10 @@ impl Bridge {
                 logged.insert(LOCK_PIN_HASH.into(), "****".into());
             }
             logf!("{from}: {name} {shown:?} -> {key} {}", Value::Object(logged));
-            self.store.merge(key, fields, 0, 0, false);
+            let (merged, _) = self.store.merge(key, fields, 0, 0, false);
+            if let Some(u) = merged.unconfirmed {
+                written.push((key.clone(), u.revision));
+            }
         }
         if emergency_after_heat {
             self.emergency_once_heating(from);

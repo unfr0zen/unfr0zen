@@ -205,14 +205,18 @@ impl fixed_label::ClusterHandler for Labels {
 }
 
 /// The room's humidity, on the thermostat's endpoint (the climate entity's
-/// current humidity, and a sensor).
+/// current humidity, and a sensor). The Thermostat device type lists the
+/// cluster only as a client, but Home Assistant's climate entity reads the
+/// humidity from its own endpoint alone.
 pub struct Humidity {
     pub dataver: Dataver,
     pub nest: Arc<Nest>,
 }
 
 impl relative_humidity_measurement::ClusterHandler for Humidity {
-    const CLUSTER: Cluster<'static> = relative_humidity_measurement::FULL_CLUSTER.with_attrs(with!(required));
+    // The 1.6 revision; rs-matter declares an older one.
+    const CLUSTER: Cluster<'static> =
+        relative_humidity_measurement::FULL_CLUSTER.with_revision(5).with_attrs(with!(required));
 
     dataver!();
 
@@ -283,7 +287,9 @@ pub struct Backplate {
 }
 
 impl temperature_measurement::ClusterHandler for Backplate {
-    const CLUSTER: Cluster<'static> = temperature_measurement::FULL_CLUSTER.with_attrs(with!(required));
+    // The 1.6 revision; rs-matter declares an older one.
+    const CLUSTER: Cluster<'static> =
+        temperature_measurement::FULL_CLUSTER.with_revision(6).with_attrs(with!(required));
 
     dataver!();
 
@@ -396,7 +402,9 @@ pub struct Light {
 }
 
 impl illuminance_measurement::ClusterHandler for Light {
-    const CLUSTER: Cluster<'static> = illuminance_measurement::FULL_CLUSTER.with_attrs(with!(required));
+    // The 1.6 revision; rs-matter declares an older one.
+    const CLUSTER: Cluster<'static> =
+        illuminance_measurement::FULL_CLUSTER.with_revision(5).with_attrs(with!(required));
 
     dataver!();
 
@@ -529,7 +537,10 @@ impl Fan {
 }
 
 impl fan_control::ClusterHandler for Fan {
-    const CLUSTER: Cluster<'static> = fan_control::FULL_CLUSTER.with_attrs(with!(required));
+    // The 1.6 revision (rs-matter declares an older one), and no Step
+    // command: the cluster lacks the Step feature.
+    const CLUSTER: Cluster<'static> =
+        fan_control::FULL_CLUSTER.with_revision(6).with_attrs(with!(required)).with_cmds(with!());
 
     dataver!();
 

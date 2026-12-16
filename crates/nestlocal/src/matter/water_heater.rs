@@ -473,11 +473,12 @@ impl thermostat::ClusterHandler for HotWater<'_> {
         _ctx: impl InvokeContext,
         request: thermostat::SetActiveScheduleRequestRequest<'_>,
     ) -> Result<(), Error> {
-        // The one schedule is always active.
+        // The one schedule is always active; a handle no entry of Schedules
+        // has is an invalid command, as on the thermostat.
         if request.schedule_handle()?.0 == SCHEDULE && !self.current().is_empty() {
             Ok(())
         } else {
-            Err(ErrorCode::NotFound.into())
+            Err(ErrorCode::InvalidCommand.into())
         }
     }
 
@@ -669,6 +670,8 @@ impl mode::ClusterHandler for Mode {
         _ctx: impl ReadContext,
         builder: ArrayAttributeRead<ModeOptionStructArrayBuilder<P>, ModeOptionStructBuilder<P>>,
     ) -> Result<P, Error> {
+        // No Manual mode, though the cluster requires one: the unit's hot
+        // water is never on indefinitely, only scheduled, off or boosted.
         const MODES: [(&str, u8, ModeTag); 2] =
             [("Off", MODE_OFF, ModeTag::Off), ("Schedule", MODE_TIMED, ModeTag::Timed)];
         fn one<P: TLVBuilderParent>(
