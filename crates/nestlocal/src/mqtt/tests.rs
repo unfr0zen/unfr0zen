@@ -611,7 +611,8 @@ async fn published(
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(5), read).await.expect("no such publish")
+    // Generous: a loaded CI runner can stall for seconds; a publish that comes passes at once.
+    tokio::time::timeout(Duration::from_secs(30), read).await.expect("no such publish")
 }
 
 #[test]
