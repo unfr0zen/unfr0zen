@@ -130,6 +130,25 @@ pub fn prepare(config: &Config, capacity: usize, thermostat_room: Option<&str>) 
     Ok(())
 }
 
+/// The paired sensor stock nlclient regulated with, for a store nestlocal has
+/// just created: the one its sensor manager file (`rcsmanager.json`) selects,
+/// or with no such file the first one its settings associate. 6.5-14 on
+/// Nest's service keeps no such file: the service sends its choice at every
+/// start. A file selecting anything else keeps the backplate.
+pub fn stock_choice(store: &Store, serial: &str, settings: &Path, manager: &Path) -> Option<String> {
+    let paired = listed(store.get(&format!("rcs_settings.{serial}"))?.value.get("associated_rcs_sensors"));
+    let paired = |bucket: &str| paired.iter().any(|v| v == bucket);
+    if let Ok(bytes) = fs::read(manager) {
+        let state: Value = serde_json::from_slice(&bytes).ok()?;
+        let bucket = state.get("active_sensors")?.as_str()?;
+        return (state.get("selected_sensor_type")?.as_str()? == "SINGLE_KRYPTONITE" && paired(bucket))
+            .then(|| bucket.to_owned());
+    }
+    let bytes = fs::read(settings).ok()?;
+    let associated = std::str::from_utf8(nlsettings::value(&bytes, "associated_rcs_sensors")?).ok()?;
+    associated.split(',').find(|bucket| paired(bucket)).map(str::to_owned)
+}
+
 pub type Keys = Arc<RwLock<BTreeMap<String, String>>>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -572,6 +591,30 @@ mod tests {
         let shown: Vec<_> = menu.choices.iter().map(Choice::display).collect();
         assert_eq!(shown, ["Attic [18B4300000000001]", "Hall [18B4300000000002]", "18B4300000000003", "Backplate"]);
         assert_eq!(store.get("kryptonite.18B4300000000001").unwrap().shown()["description"], "");
+    }
+
+    #[test]
+    fn the_stock_choice_is_the_managers_paired_sensor_else_the_first_associated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, manager) = (dir.path().join("settings.config"), dir.path().join("rcsmanager.json"));
+        let store = temp_store();
+        let choice = |store: &Store| stock_choice(store, "S", &settings, &manager);
+        fs::write(&settings, r#"<settings><s key="associated_rcs_sensors" value="kryptonite.18B4300000000009,kryptonite.18B4300000000002,kryptonite.18B4300000000001,"/></settings>"#).unwrap();
+        assert_eq!(choice(&store), None, "no sensors of its own yet");
+        store.merge("link.S", &fields! {"structure"=>"structure.home"}, 0, 0, false);
+        let roster = Roster { sensors: vec![paired("18B4300000000001", "", ""), paired("18B4300000000002", "", "")] };
+        apply(&store, "S", &roster, "18B4300000000009", 6, &Keys::default()).unwrap();
+        assert_eq!(choice(&store).as_deref(), Some("kryptonite.18B4300000000002"), "the stand-in is not paired");
+        let record = |kind: &str, active: &str| {
+            fs::write(&manager, serde_json::json!({"selected_sensor_type": kind, "active_sensors": active}).to_string())
+                .unwrap()
+        };
+        record("SINGLE_KRYPTONITE", "kryptonite.18B4300000000001");
+        assert_eq!(choice(&store).as_deref(), Some("kryptonite.18B4300000000001"));
+        record("BACKPLATE", "");
+        assert_eq!(choice(&store), None);
+        record("SINGLE_KRYPTONITE", "kryptonite.18B4300000000009");
+        assert_eq!(choice(&store), None);
     }
 
     #[test]
