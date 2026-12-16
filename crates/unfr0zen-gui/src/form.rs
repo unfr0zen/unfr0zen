@@ -518,14 +518,6 @@ impl Form {
                 (crate::tr!("form.radio.heat_link"), crate::MUTED)
             };
             ui.add(egui::Label::new(egui::RichText::new(heat_link).size(13.0).color(color)).wrap());
-            if self.matter.on && self.unit() == Some(Device::Diamond3) {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(crate::tr!("form.matter.sensor_warning")).size(13.0).color(crate::WARN),
-                    )
-                    .wrap(),
-                );
-            }
         });
     }
 
@@ -1084,7 +1076,7 @@ mod tests {
             assert!(form.inputs().matter && form.inputs().zigbee && !form.inputs().matter_thread);
             assert!(!form.inputs().wwn_boiler, "moving between radio modes keeps the user's choice");
             let texts = integrations_texts(&mut form);
-            for key in ["form.radio.wifi_zigbee", "setup.radio_warning", "form.matter.sensor_warning"] {
+            for key in ["form.radio.wifi_zigbee", "setup.radio_warning"] {
                 assert!(texts.iter().any(|(t, _)| t == crate::locale::text(key)));
             }
             form.matter.on = false;
@@ -1095,19 +1087,6 @@ mod tests {
             form.matter.on = false;
             frame(&mut form, vec![]);
             assert!(form.radio == Radio::Nest && !form.any_integration());
-        }
-    }
-
-    #[test]
-    fn the_matter_sensor_warning_only_appears_when_matter_takes_over_bluetooth() {
-        for device in [None, Some(Device::Diamond), Some(Device::J49), Some(Device::Diamond3), Some(Device::Onyx)] {
-            let mut form = Form { last_device: device, ..Form::new() };
-            for enabled in [false, true] {
-                form.matter.on = enabled;
-                let shown =
-                    integrations_texts(&mut form).iter().any(|(t, _)| t == crate::tr!("form.matter.sensor_warning"));
-                assert_eq!(shown, enabled && device == Some(Device::Diamond3), "{device:?}, Matter {enabled}");
-            }
         }
     }
 

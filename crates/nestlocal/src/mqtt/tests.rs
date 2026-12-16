@@ -906,6 +906,10 @@ fn paired_sensor_discovery_and_commands_follow_the_live_roster() {
     offer(&b, &[(a, "Office")]);
     assert_eq!(b.shown(&fields! {}, &fields! {})["paired_sensor"], "backplate");
     assert_eq!(announced().unwrap()["options"], json!([format!("Office [{a}]"), "Backplate"]));
+    // No description: named after its room, the thermostat's when it has none of its own.
+    offer(&b, &[(a, "")]);
+    assert_eq!(announced().unwrap()["options"], json!([format!("Living Room [{a}]"), "Backplate"]));
+    assert_eq!(b.paired_sensors()[0].label, "Living Room");
     offer(&b, &[]);
     assert!(announced().is_none());
     assert!(!b.shown(&fields! {}, &fields! {}).contains_key("paired_sensors"));

@@ -169,12 +169,13 @@ impl Bridge {
             .filter(|bucket| Some(*bucket) != external)
             .filter_map(|bucket| {
                 let id = bucket.strip_prefix("kryptonite.").filter(|id| nest_sensors::valid_id(id))?;
-                let label = self.store.get(bucket).and_then(|o| {
-                    o.shown().get("description").and_then(Value::as_str).filter(|d| !d.is_empty()).map(str::to_owned)
+                let label = self.store.get(bucket).map(|o| {
+                    let text = |field| o.shown().get(field).and_then(Value::as_str).unwrap_or_default();
+                    crate::sensor::paired::name(text("description"), text("where_id"))
                 });
                 Some(PairedSensor {
                     id: id.to_owned(),
-                    label: label.unwrap_or_else(|| id.to_owned()),
+                    label: label.filter(|l| !l.is_empty()).unwrap_or_else(|| id.to_owned()),
                     reading: self.readings.latest(bucket, now),
                 })
             })
