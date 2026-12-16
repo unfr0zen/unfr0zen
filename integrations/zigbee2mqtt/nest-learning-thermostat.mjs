@@ -1684,6 +1684,7 @@ const definition = {
     tz.thermostat_unoccupied_cooling_setpoint,
     tz.thermostat_system_mode,
     tz.thermostat_local_temperature,
+    tz.thermostat_local_temperature_calibration,
     tz.thermostat_running_state,
     tz.fan_mode,
     tz.thermostat_temperature_display_mode,
@@ -1825,6 +1826,23 @@ const definition = {
           .withLabel("Temperature source")
           .withCategory("diagnostic")
           .withDescription("Which sensor regulates"),
+      );
+    }
+    // Only with the external temperature, whose stand-in sensor carries it.
+    const calibration = isDummyDevice(device)
+      ? 0
+      : device.getEndpoint(THERMOSTAT)?.getClusterAttributeValue("hvacThermostat", "localTemperatureCalibration");
+    if (calibration !== undefined) {
+      result.push(
+        e
+          .numeric("local_temperature_calibration", ea.ALL)
+          .withLabel("Temperature calibration")
+          .withUnit("°C")
+          .withValueMin(-5)
+          .withValueMax(5)
+          .withValueStep(0.1)
+          .withCategory("config")
+          .withDescription("Added to the thermostat's own temperature, on its screen and for its regulation"),
       );
     }
     if (has(device, OUTPUTS.fan_timer_duration)) {
@@ -2302,6 +2320,12 @@ const definition = {
       .getEndpoint(THERMOSTAT)
       .read("hvacThermostat", [HOLD_EXPIRY], { manufacturerCode: NEST_LABS })
       .catch((error) => logger.debug(`Hold expiry read: ${error}`, "zhc:nest"));
+    // The calibration, which the unit reports unasked; refused without
+    // the external temperature, or by older firmware.
+    await device
+      .getEndpoint(THERMOSTAT)
+      .read("hvacThermostat", ["localTemperatureCalibration"])
+      .catch((error) => logger.debug(`Calibration read: ${error}`, "zhc:nest"));
     // The unit reports the last setpoint change unasked; firmware without
     // it refuses the read.
     await device

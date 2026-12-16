@@ -274,6 +274,8 @@ fn start_sensor(config: &flags::Config, store: &Arc<store::Store>) -> Option<Arc
             return None;
         }
     }
+    // After the transport, which the gen 1's and gen 2's selection waits on.
+    sensor::calibration::start(&sensor, store, &config.serial);
     Some(sensor)
 }
 

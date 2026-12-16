@@ -7,8 +7,13 @@
 //! controller of nestlocal's own (hci.rs) on the gen E, or a patched loopback
 //! RCS input (socket.rs) on gen 1 and gen 2. All use the same paired identity
 //! and room assignment through nlclient's cloud buckets.
+//!
+//! The same sensor carries the backplate's reading corrected by a
+//! calibration offset (calibration.rs) while no thermometer reading is
+//! fresh: nlclient shows and regulates from what the sensor says.
 
 pub mod beacon;
+pub mod calibration;
 pub mod chip;
 pub mod hci;
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -65,12 +70,15 @@ fn description() -> &'static str {
 }
 
 /// Who the sensor is, kept between runs: the key only nlclient and nestlocal
-/// hold, and the sequence numbers already spoken for.
+/// hold, the sequence numbers already spoken for, and the calibration offset.
 #[derive(Serialize, Deserialize)]
 struct Identity {
     id: String,
     key: String,
     sequence: u32,
+    /// The backplate's calibration offset, 0.1 °C.
+    #[serde(default)]
+    offset: i16,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -141,7 +149,7 @@ fn load_identity(path: &Path, serial: &str) -> io::Result<Identity> {
     let mut key = [0u8; 16];
     use std::io::Read;
     std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
-    let identity = Identity { id: sensor_id(serial), key: hex(&key), sequence: 1 };
+    let identity = Identity { id: sensor_id(serial), key: hex(&key), sequence: 1, offset: 0 };
     write_identity(path, &identity)?;
     Ok(identity)
 }
@@ -159,10 +167,17 @@ pub fn boot_time() -> Duration {
 }
 
 struct State {
-    /// The reading and when it came.
+    /// The thermometer's reading and when it came.
     reading: Option<(i16, Duration)>,
     /// The reading as given, °C, before the beacon's tenths.
     given: f64,
+    /// The calibrated backplate's reading and when it was taken, sent while
+    /// the thermometer's is not fresh.
+    calibration: Option<(i16, Duration)>,
+    /// The calibration offset, 0.1 °C.
+    offset: i16,
+    /// Whether the last beacon carried the calibrated backplate.
+    beacon_calibrated: bool,
     /// A reading not yet sent.
     pending: bool,
     last_beacon: Option<Duration>,
@@ -210,6 +225,9 @@ impl Sensor {
             state: Mutex::new(State {
                 reading: None,
                 given: 0.0,
+                calibration: None,
+                offset: identity.offset,
+                beacon_calibrated: false,
                 pending: false,
                 last_beacon: None,
                 sequence: identity.sequence.max(taken.map_or(0, |t| t.saturating_add(1))),
@@ -275,12 +293,97 @@ impl Sensor {
         Ok(())
     }
 
-    /// Whether a reading has come since nestlocal started.
+    /// Whether a reading has come since nestlocal started, the thermometer's
+    /// or the calibrated backplate's.
     pub fn has_reading(&self) -> bool {
-        self.state.lock().unwrap().reading.is_some()
+        let state = self.state.lock().unwrap();
+        state.reading.is_some() || state.calibration.is_some()
     }
 
-    /// The reading while it is fresh, °C.
+    /// The calibration offset, 0.1 °C.
+    pub fn offset(&self) -> i16 {
+        self.state.lock().unwrap().offset
+    }
+
+    /// Keeps a new calibration offset, 0.1 °C, with the sensor's identity.
+    pub fn set_offset(&self, tenths: i16) -> Result<(), String> {
+        if !calibration::RANGE.contains(&tenths) {
+            return Err(calibration::RANGE_ERROR.into());
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.offset == tenths {
+            return Ok(());
+        }
+        let sequence = state.reserved.max(state.sequence);
+        let identity = Identity { id: format!("{:016X}", self.id), key: hex(&self.key), sequence, offset: tenths };
+        write_identity(&self.path, &identity).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        state.offset = tenths;
+        Ok(())
+    }
+
+    /// Takes the backplate's reading, °C, corrected by the offset, for the
+    /// beacons while no thermometer reading is fresh; none (no reading, or
+    /// an offset of 0) ends the calibration.
+    pub fn calibrate(&self, backplate: Option<f64>) -> calibration::Step {
+        let step = {
+            let mut state = self.state.lock().unwrap();
+            let now = boot_time();
+            let corrected = backplate
+                .filter(|_| state.offset != 0)
+                .and_then(|b| beacon::tenths(b + f64::from(state.offset) / 10.0))
+                .filter(|&tenths| (RANGE.0..=RANGE.1).contains(&(f64::from(tenths) / 10.0)));
+            let thermometer = self.fresh(&state, now).is_some();
+            match (corrected, state.calibration) {
+                (None, None) => return calibration::Step::Same,
+                (None, Some(_)) => {
+                    state.calibration = None;
+                    calibration::Step::Stopped { thermometer }
+                }
+                (Some(tenths), before) => {
+                    state.calibration = Some((tenths, now));
+                    let moved = before.is_none_or(|(was, _)| was != tenths);
+                    state.pending |= moved && !thermometer;
+                    match before {
+                        Some(_) if moved => calibration::Step::Moved,
+                        Some(_) => calibration::Step::Same,
+                        None => calibration::Step::Started { thermometer },
+                    }
+                }
+            }
+        };
+        if step != calibration::Step::Same {
+            if let Some(notify) = self.notify.get() {
+                notify();
+            }
+            self.publish_changes(true);
+        }
+        step
+    }
+
+    /// The calibrated backplate's reading while it regulates, °C.
+    pub fn calibrated_reading(&self) -> Option<f64> {
+        let state = self.state.lock().unwrap();
+        let now = boot_time();
+        let heard = state.last_beacon.is_some_and(|at| now.saturating_sub(at) < SILENCE);
+        if !(heard && state.beacon_calibrated) {
+            return None;
+        }
+        self.fresh_calibration(&state, now).map(|tenths| f64::from(tenths) / 10.0)
+    }
+
+    fn fresh_calibration(&self, state: &State, now: Duration) -> Option<i16> {
+        state.calibration.filter(|(_, at)| now.saturating_sub(*at) < self.timeout).map(|(tenths, _)| tenths)
+    }
+
+    /// What the next beacon carries: the thermometer's reading while it is
+    /// fresh, else the calibrated backplate's; with whether it is the latter.
+    fn beacon_reading(&self, state: &State, now: Duration) -> Option<(i16, bool)> {
+        self.fresh(state, now)
+            .map(|tenths| (tenths, false))
+            .or_else(|| self.fresh_calibration(state, now).map(|tenths| (tenths, true)))
+    }
+
+    /// The thermometer's reading while it is fresh, °C.
     pub fn reading(&self) -> Option<f64> {
         let state = self.state.lock().unwrap();
         self.fresh(&state, boot_time()).map(|tenths| f64::from(tenths) / 10.0)
@@ -303,9 +406,10 @@ impl Sensor {
         Self::source_of(&state, boot_time())
     }
 
+    /// The calibrated backplate is the backplate.
     fn source_of(state: &State, now: Duration) -> &'static str {
         match state.last_beacon {
-            Some(at) if now.saturating_sub(at) < SILENCE => "external",
+            Some(at) if now.saturating_sub(at) < SILENCE && !state.beacon_calibrated => "external",
             _ => "backplate",
         }
     }
@@ -344,7 +448,7 @@ impl Sensor {
 
     fn next_report(&self, now: Duration) -> Option<[u8; beacon::REPORT_LEN]> {
         let mut state = self.state.lock().unwrap();
-        let Some(tenths) = self.fresh(&state, now) else {
+        let Some((tenths, calibrated)) = self.beacon_reading(&state, now) else {
             return self.introduction_report(&mut state);
         };
         let quiet = state.last_beacon.is_none_or(|at| now.saturating_sub(at) >= REPEAT);
@@ -354,6 +458,7 @@ impl Sensor {
         let sequence = self.next_sequence(&mut state)?;
         state.pending = false;
         state.last_beacon = Some(now);
+        state.beacon_calibrated = calibrated;
         Some(beacon::report(self.id, &self.key, sequence, tenths))
     }
 
@@ -362,7 +467,7 @@ impl Sensor {
     /// that menu falls silent and nlclient goes back to the backplate, where
     /// repeating the unit's own temperature to it would regulate from an echo.
     fn introduction_report(&self, state: &mut State) -> Option<[u8; beacon::REPORT_LEN]> {
-        if state.reading.is_some() || state.introduced {
+        if state.reading.is_some() || state.calibration.is_some() || state.introduced {
             return None;
         }
         let tenths = self.introduction.get().and_then(|temperature| temperature()).and_then(beacon::tenths)?;
@@ -378,7 +483,12 @@ impl Sensor {
         }
         if state.sequence >= state.reserved {
             let reserved = state.sequence + RESERVE;
-            let identity = Identity { id: format!("{:016X}", self.id), key: hex(&self.key), sequence: reserved };
+            let identity = Identity {
+                id: format!("{:016X}", self.id),
+                key: hex(&self.key),
+                sequence: reserved,
+                offset: state.offset,
+            };
             if let Err(e) = write_identity(&self.path, &identity) {
                 logf!("external temperature: {}: {e}", self.path.display());
                 return None;

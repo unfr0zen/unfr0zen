@@ -1049,25 +1049,29 @@ const THREAD_ROOT: Endpoint<'static> = Endpoint::new_with_clients(
     &[OTA_PROVIDER],
 );
 
-/// The thermostat endpoint, with the features of what the equipment does.
+/// The thermostat endpoint, with the features of what the equipment does,
+/// and the backplate's calibration where the stand-in sensor carries it.
 macro_rules! thermostat_endpoint {
-    ($equipment:expr) => {
+    ($equipment:expr, $calibrated:expr) => {
         Endpoint::new(
             THERMOSTAT,
             devices!(DEV_TYPE_THERMOSTAT),
             clusters!(
                 desc::DescHandler::CLUSTER,
                 identify::CLUSTER,
-                $equipment.cluster(),
+                $equipment.cluster($calibrated),
                 Humidity::CLUSTER,
                 Display::CLUSTER
             ),
         )
     };
 }
-const HEATING_THERMOSTAT: Endpoint<'static> = thermostat_endpoint!(Equipment::Heat);
-const COOLING_THERMOSTAT: Endpoint<'static> = thermostat_endpoint!(Equipment::Cool);
-const THERMOSTAT_ENDPOINT: Endpoint<'static> = thermostat_endpoint!(Equipment::Both);
+const HEATING_THERMOSTAT: Endpoint<'static> = thermostat_endpoint!(Equipment::Heat, false);
+const COOLING_THERMOSTAT: Endpoint<'static> = thermostat_endpoint!(Equipment::Cool, false);
+const THERMOSTAT_ENDPOINT: Endpoint<'static> = thermostat_endpoint!(Equipment::Both, false);
+const CALIBRATED_HEATING_THERMOSTAT: Endpoint<'static> = thermostat_endpoint!(Equipment::Heat, true);
+const CALIBRATED_COOLING_THERMOSTAT: Endpoint<'static> = thermostat_endpoint!(Equipment::Cool, true);
+const CALIBRATED_THERMOSTAT_ENDPOINT: Endpoint<'static> = thermostat_endpoint!(Equipment::Both, true);
 
 /// The namespace of the manufacturer-defined tags (`endpoint_tag`). Not 0:
 /// the certification tests take a NamespaceID of 0 for none.
@@ -1170,10 +1174,13 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
     let endpoint_tag = |id| endpoint_tag(id, &names);
     let mut endpoints = vec![
         if thread { THREAD_ROOT } else { ROOT },
-        match equipment {
-            Equipment::Heat => HEATING_THERMOSTAT,
-            Equipment::Cool => COOLING_THERMOSTAT,
-            Equipment::Both => THERMOSTAT_ENDPOINT,
+        match (equipment, external) {
+            (Equipment::Heat, false) => HEATING_THERMOSTAT,
+            (Equipment::Cool, false) => COOLING_THERMOSTAT,
+            (Equipment::Both, false) => THERMOSTAT_ENDPOINT,
+            (Equipment::Heat, true) => CALIBRATED_HEATING_THERMOSTAT,
+            (Equipment::Cool, true) => CALIBRATED_COOLING_THERMOSTAT,
+            (Equipment::Both, true) => CALIBRATED_THERMOSTAT_ENDPOINT,
         },
         Endpoint::new(
             BACKPLATE,
