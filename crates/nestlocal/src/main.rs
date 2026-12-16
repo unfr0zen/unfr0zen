@@ -282,8 +282,18 @@ async fn run(config: flags::Config) {
     let store = store::Store::new(&config.state);
     structure::ensure_structure(&store, &config.serial);
     tokio::spawn(store.clone().save_changes());
+    let first_start = store.get(&format!("rcs_settings.{}", config.serial)).is_none();
     let paired_keys = paired_slots(&config, device::current().ble.as_ref())
         .map(|slots| sensor::paired::start(&config, &store, slots));
+    // Setup leaves nlclient's choice behind: keep regulating with its paired sensor.
+    if first_start && paired_keys.is_some() {
+        let manager = std::path::Path::new(&config.sensors).with_file_name("rcsmanager.json");
+        let settings = std::path::Path::new(&config.settings);
+        if let Some(bucket) = sensor::paired::stock_choice(&store, &config.serial, settings, &manager) {
+            logf!("paired sensors: {bucket} stays selected, as before setup");
+            sensor::select(&store, &config.serial, &bucket);
+        }
+    }
     let sensor = start_sensor(&config, &store);
     if paired_keys.is_some() && sensor.is_none() {
         sensor::keep_selected(&store, &config.serial, None);

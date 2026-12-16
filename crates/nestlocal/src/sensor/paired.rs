@@ -130,6 +130,25 @@ pub fn prepare(config: &Config, capacity: usize, thermostat_room: Option<&str>) 
     Ok(())
 }
 
+/// The paired sensor stock nlclient regulated with, for a store nestlocal has
+/// just created: the one its sensor manager file (`rcsmanager.json`) selects,
+/// or with no such file the first one its settings associate. 6.5-14 on
+/// Nest's service keeps no such file: the service sends its choice at every
+/// start. A file selecting anything else keeps the backplate.
+pub fn stock_choice(store: &Store, serial: &str, settings: &Path, manager: &Path) -> Option<String> {
+    let paired = listed(store.get(&format!("rcs_settings.{serial}"))?.value.get("associated_rcs_sensors"));
+    let paired = |bucket: &str| paired.iter().any(|v| v == bucket);
+    if let Ok(bytes) = fs::read(manager) {
+        let state: Value = serde_json::from_slice(&bytes).ok()?;
+        let bucket = state.get("active_sensors")?.as_str()?;
+        return (state.get("selected_sensor_type")?.as_str()? == "SINGLE_KRYPTONITE" && paired(bucket))
+            .then(|| bucket.to_owned());
+    }
+    let bytes = fs::read(settings).ok()?;
+    let associated = std::str::from_utf8(nlsettings::value(&bytes, "associated_rcs_sensors")?).ok()?;
+    associated.split(',').find(|bucket| paired(bucket)).map(str::to_owned)
+}
+
 pub type Keys = Arc<RwLock<BTreeMap<String, String>>>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -242,13 +261,24 @@ impl crate::thermostat::bridge::Bridge {
     }
 }
 
-fn update_slots(slots: &mut Vec<Slot>, visible: &[&Paired]) {
-    for slot in slots.iter_mut() {
-        slot.label = visible.iter().find(|s| s.id == slot.id).map(|s| s.label.clone());
+/// A sensor's name as the unit shows it: its description, else its stock
+/// room's name, else empty.
+pub fn name(description: &str, where_id: &str) -> String {
+    if description.is_empty() {
+        nest_sensors::room_name(where_id).unwrap_or_default().to_owned()
+    } else {
+        description.to_owned()
     }
-    for s in visible {
-        if !slots.iter().any(|slot| slot.id == s.id) {
-            let slot = Slot { id: s.id.clone(), label: Some(s.label.clone()) };
+}
+
+/// `visible`: each shown sensor's id and name.
+fn update_slots(slots: &mut Vec<Slot>, visible: &[(&str, String)]) {
+    for slot in slots.iter_mut() {
+        slot.label = visible.iter().find(|(id, _)| *id == slot.id).map(|(_, label)| label.clone());
+    }
+    for (id, label) in visible {
+        if !slots.iter().any(|slot| slot.id == *id) {
+            let slot = Slot { id: (*id).to_owned(), label: Some(label.clone()) };
             if slots.len() < 254 {
                 slots.push(slot);
             } else if let Some(free) = slots.iter_mut().find(|s| s.label.is_none()) {
@@ -278,22 +308,25 @@ fn apply(store: &Store, serial: &str, roster: &Roster, ours: &str, slots: usize,
     }
     let ids: Vec<Value> = visible.iter().map(|s| Value::from(bucket(s))).collect();
     let room = super::where_id(store, serial, None).unwrap_or_else(|| DEFAULT_WHERE.into());
+    let mut named = Vec::with_capacity(visible.len());
     for s in &visible {
         let where_id = if s.room.is_empty() { room.as_str() } else { s.room.as_str() };
-        store.merge(
-            &bucket(s),
-            &fields! {
-                "model" => "KR1",
-                "serial_number" => s.id.as_str(),
-                "where_id" => where_id,
-                "description" => s.label.as_str(),
-                "structure_id" => structure.trim_start_matches("structure."),
-                "report_period_in_seconds" => 60,
-            },
-            0,
-            0,
-            false,
-        );
+        let mut fields = fields! {
+            "model" => "KR1",
+            "serial_number" => s.id.as_str(),
+            "where_id" => where_id,
+            "description" => s.label.as_str(),
+            "structure_id" => structure.trim_start_matches("structure."),
+            "report_period_in_seconds" => 60,
+        };
+        // nlclient's Sensors menu refuses a sensor whose last_updated_at is
+        // missing or over a day old, until it hears the sensor itself; the
+        // service would have kept the time of its last reading.
+        if store.get(&bucket(s)).is_none_or(|o| o.shown().get("last_updated_at").is_none_or(Value::is_null)) {
+            fields.insert("last_updated_at".into(), chrono::Utc::now().timestamp().into());
+        }
+        store.merge(&bucket(s), &fields, 0, 0, false);
+        named.push((s.id.as_str(), name(&s.label, where_id)));
     }
     for (key, field) in [(&structure, "swarm"), (&settings, "associated_rcs_sensors")] {
         store.update(key, 0, 0, false, |_, o| {
@@ -307,7 +340,7 @@ fn apply(store: &Store, serial: &str, roster: &Roster, ours: &str, slots: usize,
             }
             o.value.insert(field.into(), list.into());
             if key == &settings {
-                update_slots(&mut o.paired_modes, &visible);
+                update_slots(&mut o.paired_modes, &named);
                 if let Some(active) = o.value.get_mut("active_rcs_sensors").and_then(Value::as_array_mut) {
                     let was_active = !active.is_empty();
                     active.retain(keep);
@@ -515,6 +548,73 @@ mod tests {
             apply(&store, "S", &roster, ours, slots, &keys).unwrap();
             assert_eq!(!keys.read().unwrap().is_empty(), wanted);
         }
+    }
+
+    fn paired(id: &str, label: &str, room: &str) -> Paired {
+        Paired {
+            id: id.into(),
+            key: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+            label: label.into(),
+            room: room.into(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn a_new_sensor_bucket_gets_a_reading_time_and_keeps_the_one_it_has() {
+        let store = temp_store();
+        store.merge("link.S", &fields! {"structure"=>"structure.home"}, 0, 0, false);
+        let roster = Roster { sensors: vec![paired("18B4300000000001", "", "")] };
+        let at = |store: &Store| store.get("kryptonite.18B4300000000001").unwrap().shown()["last_updated_at"].clone();
+        let before = chrono::Utc::now().timestamp();
+        apply(&store, "S", &roster, "stand-in", 6, &Keys::default()).unwrap();
+        assert!(at(&store).as_i64().unwrap() >= before);
+        store.merge("kryptonite.18B4300000000001", &fields! {"last_updated_at" => 5}, 0, 0, true);
+        apply(&store, "S", &roster, "stand-in", 6, &Keys::default()).unwrap();
+        assert_eq!(at(&store), 5);
+    }
+
+    #[test]
+    fn a_sensor_without_a_description_is_named_after_its_stock_room() {
+        let store = temp_store();
+        store.merge("link.S", &fields! {"structure"=>"structure.home"}, 0, 0, false);
+        let attic = "00000000-0000-0000-0000-000100000004";
+        let roster = Roster {
+            sensors: vec![
+                paired("18B4300000000001", "", attic),
+                paired("18B4300000000002", "Hall", attic),
+                paired("18B4300000000003", "", "00000000-0000-0000-0000-000100000105"),
+            ],
+        };
+        apply(&store, "S", &roster, "stand-in", 6, &Keys::default()).unwrap();
+        let menu = Menu::from_settings(&store.get("rcs_settings.S").unwrap(), None);
+        let shown: Vec<_> = menu.choices.iter().map(Choice::display).collect();
+        assert_eq!(shown, ["Attic [18B4300000000001]", "Hall [18B4300000000002]", "18B4300000000003", "Backplate"]);
+        assert_eq!(store.get("kryptonite.18B4300000000001").unwrap().shown()["description"], "");
+    }
+
+    #[test]
+    fn the_stock_choice_is_the_managers_paired_sensor_else_the_first_associated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, manager) = (dir.path().join("settings.config"), dir.path().join("rcsmanager.json"));
+        let store = temp_store();
+        let choice = |store: &Store| stock_choice(store, "S", &settings, &manager);
+        fs::write(&settings, r#"<settings><s key="associated_rcs_sensors" value="kryptonite.18B4300000000009,kryptonite.18B4300000000002,kryptonite.18B4300000000001,"/></settings>"#).unwrap();
+        assert_eq!(choice(&store), None, "no sensors of its own yet");
+        store.merge("link.S", &fields! {"structure"=>"structure.home"}, 0, 0, false);
+        let roster = Roster { sensors: vec![paired("18B4300000000001", "", ""), paired("18B4300000000002", "", "")] };
+        apply(&store, "S", &roster, "18B4300000000009", 6, &Keys::default()).unwrap();
+        assert_eq!(choice(&store).as_deref(), Some("kryptonite.18B4300000000002"), "the stand-in is not paired");
+        let record = |kind: &str, active: &str| {
+            fs::write(&manager, serde_json::json!({"selected_sensor_type": kind, "active_sensors": active}).to_string())
+                .unwrap()
+        };
+        record("SINGLE_KRYPTONITE", "kryptonite.18B4300000000001");
+        assert_eq!(choice(&store).as_deref(), Some("kryptonite.18B4300000000001"));
+        record("BACKPLATE", "");
+        assert_eq!(choice(&store), None);
+        record("SINGLE_KRYPTONITE", "kryptonite.18B4300000000009");
+        assert_eq!(choice(&store), None);
     }
 
     #[test]

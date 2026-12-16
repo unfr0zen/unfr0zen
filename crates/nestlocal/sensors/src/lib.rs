@@ -35,6 +35,37 @@ fn canonical_key(key: &str) -> Option<String> {
     (bytes.len() == 16).then(|| STANDARD.encode(bytes))
 }
 
+/// The stock rooms, by the annotation number in the low 32 bits of their where UUIDs.
+const ROOMS: [&str; 27] = [
+    "Entryway",
+    "Basement",
+    "Hallway",
+    "Den",
+    "Attic",
+    "Master Bedroom",
+    "Downstairs",
+    "Garage",
+    "Kids Room",
+    "Bathroom",
+    "Kitchen",
+    "Family Room",
+    "Living Room",
+    "Bedroom",
+    "Office",
+    "Upstairs",
+    "Dining Room",
+    "Backyard",
+    "Driveway",
+    "Front Yard",
+    "Outside",
+    "Guest House",
+    "Shed",
+    "Deck",
+    "Patio",
+    "",
+    "Guest Room",
+];
+
 /// Stock room annotations occupy the low 32 bits of this family of where UUIDs.
 fn room_id(room: &str) -> Option<String> {
     let room = room.trim();
@@ -44,41 +75,19 @@ fn room_id(room: &str) -> Option<String> {
     if let Ok(id) = uuid::Uuid::parse_str(room) {
         return Some(id.to_string());
     }
-    const ROOMS: [&str; 27] = [
-        "Entryway",
-        "Basement",
-        "Hallway",
-        "Den",
-        "Attic",
-        "Master Bedroom",
-        "Downstairs",
-        "Garage",
-        "Kids Room",
-        "Bathroom",
-        "Kitchen",
-        "Family Room",
-        "Living Room",
-        "Bedroom",
-        "Office",
-        "Upstairs",
-        "Dining Room",
-        "Backyard",
-        "Driveway",
-        "Front Yard",
-        "Outside",
-        "Guest House",
-        "Shed",
-        "Deck",
-        "Patio",
-        "",
-        "Guest Room",
-    ];
     let index = if let Some(number) = room.strip_prefix("ANNOTATION_") {
         u32::from_str_radix(number, 16).ok()?
     } else {
         ROOMS.iter().position(|name| name.eq_ignore_ascii_case(room))? as u32
     };
     Some(uuid::Uuid::from_u128(0x1_0000_0000 + u128::from(index)).to_string())
+}
+
+/// The name a stock room's where UUID shows on the thermostat. A room named
+/// in the Nest app has no name the unit keeps.
+pub fn room_name(where_id: &str) -> Option<&'static str> {
+    let index = uuid::Uuid::parse_str(where_id).ok()?.as_u128().checked_sub(0x1_0000_0000)?;
+    ROOMS.get(usize::try_from(index).ok()?).copied().filter(|name| !name.is_empty())
 }
 
 impl Roster {
@@ -152,6 +161,15 @@ mod tests {
         assert_eq!(room_id("ANNOTATION_00000105").as_deref(), Some("00000000-0000-0000-0000-000100000105"));
         assert_eq!(room_id("ANNOTATION_FFFFFFFF").as_deref(), Some("00000000-0000-0000-0000-0001ffffffff"));
         assert_eq!(room_id("unknown"), None);
+    }
+    #[test]
+    fn room_name_reads_only_stock_rooms() {
+        assert_eq!(room_name("00000000-0000-0000-0000-000100000004"), Some("Attic"));
+        assert_eq!(room_name(&room_id("Guest Room").unwrap()), Some("Guest Room"));
+        assert_eq!(room_name("00000000-0000-0000-0000-000100000019"), None);
+        assert_eq!(room_name("00000000-0000-0000-0000-000100000105"), None);
+        assert_eq!(room_name("00000000-0000-0000-0000-000000000004"), None);
+        assert_eq!(room_name("ANNOTATION_00000004"), None);
     }
     #[test]
     fn capture_keeps_only_complete_pairings_and_decodes_xml() {
