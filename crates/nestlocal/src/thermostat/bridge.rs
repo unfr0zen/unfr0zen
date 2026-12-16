@@ -146,6 +146,9 @@ impl Bridge {
                 if sensor.source() == "external" {
                     return Some(("external", sensor.reading()));
                 }
+                if let Some(calibrated) = sensor.calibrated_reading() {
+                    return Some(("backplate", Some(calibrated)));
+                }
             } else if associated.is_some_and(|ids| ids.iter().any(|id| id == active)) {
                 if let Some(temp) = self.readings.temperature(active, chrono::Utc::now().timestamp()) {
                     return Some(("sensor", Some(temp)));
@@ -213,7 +216,8 @@ impl Bridge {
 
     /// What the entities show, from the device and shared buckets, with the
     /// stand-in sensor's reading as the current temperature while it
-    /// regulates: nlclient updates shared's only in steps of half a degree.
+    /// regulates (the thermometer's, or the calibrated backplate's): nlclient
+    /// updates shared's only in steps of half a degree.
     pub fn state(&self, dev: &Fields, sh: &Fields) -> Fields {
         let mut s = state(dev, sh);
         // The boiler's controls, each only while it can be used.
@@ -240,8 +244,11 @@ impl Bridge {
         s.insert("setpoint_change_source".into(), change.map_or(Value::Null, |c| c.source.name().into()));
         s.insert("setpoint_change_amount".into(), change.map_or(Value::Null, |c| (f64::from(c.amount) / 100.0).into()));
         s.insert("setpoint_change_time".into(), change.map_or(Value::Null, |c| c.at.into()));
+        if let Some(sensor) = self.sensor.get() {
+            s.insert("temperature_calibration".into(), num(f64::from(sensor.offset()) / 10.0));
+        }
         match self.regulating() {
-            None | Some(("backplate", _)) => {}
+            None | Some(("backplate", None)) => {}
             Some((_, Some(reading))) => {
                 s.insert("current_temperature".into(), tenth(Some(&reading.into())));
             }
@@ -790,6 +797,27 @@ pub mod tests {
         assert_eq!(current(), json!(26.8), "another sensor's to the tenth");
         b.store.merge("rcs_settings.S", &fields! {"active_rcs_sensors" => Vec::<Value>::new()}, 0, 0, true);
         assert_eq!(current(), json!(26.5), "the backplate chosen on the screen");
+    }
+
+    #[test]
+    fn the_current_temperature_is_the_calibrated_backplate_while_it_regulates() {
+        let b = test_bridge();
+        b.store.merge("device.S", &fields! {"backplate_temperature" => 21.04}, 0, 0, false);
+        let dir = tempfile::tempdir().unwrap();
+        let sensor = external_sensor(&b, dir.path());
+        let sh = obj(json!({"current_temperature": 21.0}));
+        let state = || b.state(&Fields::new(), &sh);
+        assert_eq!(state()["temperature_calibration"], json!(0));
+        assert_eq!(b.fields("temperature_calibration", "-1.2"), Ok(None));
+        assert_eq!(state()["temperature_calibration"], json!(-1.2));
+        assert_eq!(state()["current_temperature"], json!(21), "until nlclient hears the sensor");
+        sensor.due().unwrap();
+        assert_eq!(state()["current_temperature"], json!(19.8));
+        assert_eq!(b.temperature_source(), Some("backplate"));
+        assert!(b.fields("temperature_calibration", "6").is_err());
+        assert_eq!(b.fields("temperature_calibration", "0"), Ok(None));
+        assert_eq!(state()["current_temperature"], json!(21), "the backplate again");
+        assert!(test_bridge().fields("temperature_calibration", "1").is_err(), "no -external-temperature");
     }
 
     #[test]

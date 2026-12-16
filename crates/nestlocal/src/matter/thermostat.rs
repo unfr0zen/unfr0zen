@@ -73,8 +73,9 @@ impl Equipment {
         }
     }
 
-    /// The cluster with this equipment's features.
-    pub const fn cluster(self) -> Cluster<'static> {
+    /// The cluster with this equipment's features, and LocalTemperatureCalibration
+    /// where the stand-in sensor carries the backplate's offset.
+    pub const fn cluster(self, calibrated: bool) -> Cluster<'static> {
         let modes = match self {
             Self::Heat => thermostat::Feature::HEATING.bits(),
             Self::Cool => thermostat::Feature::COOLING.bits(),
@@ -84,12 +85,14 @@ impl Equipment {
                     | thermostat::Feature::AUTO_MODE.bits()
             }
         };
-        Thermostat::CLUSTER.with_features(
-            modes
-                | thermostat::Feature::OCCUPANCY.bits()
-                | thermostat::Feature::PRESETS.bits()
-                | thermostat::Feature::MATTER_SCHEDULE_CONFIGURATION.bits(),
-        )
+        Thermostat::CLUSTER
+            .with_features(
+                modes
+                    | thermostat::Feature::OCCUPANCY.bits()
+                    | thermostat::Feature::PRESETS.bits()
+                    | thermostat::Feature::MATTER_SCHEDULE_CONFIGURATION.bits(),
+            )
+            .with_attrs(if calibrated { attributes_with_calibration } else { attributes })
     }
 
     fn heats(self) -> bool {
@@ -163,6 +166,13 @@ fn attributes(attr: &Attribute, _revision: u16, features: u32) -> bool {
         ) => has(thermostat::Feature::MATTER_SCHEDULE_CONFIGURATION),
         _ => false,
     }
+}
+
+/// The attributes above and LocalTemperatureCalibration, the backplate's
+/// offset (sensor/calibration.rs). The cluster announces no
+/// LocalTemperatureNotExposed, which would disallow it.
+fn attributes_with_calibration(attr: &Attribute, revision: u16, features: u32) -> bool {
+    attr.id == thermostat::AttributeId::LocalTemperatureCalibration as u32 || attributes(attr, revision, features)
 }
 
 /// The built-in schedule's handle.
@@ -715,6 +725,19 @@ impl ClusterHandler for Thermostat<'_> {
 
     fn local_temperature(&self, _ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
         Ok(Nullable::new(self.nest.view().shown_centi("current_temperature")))
+    }
+
+    /// The backplate's offset, 0.1 °C, the same as MQTT's and Zigbee's.
+    fn local_temperature_calibration(&self, _ctx: impl ReadContext) -> Result<i8, Error> {
+        let offset = self.nest.view().state.get("temperature_calibration").and_then(serde_json::Value::as_f64);
+        Ok(offset.map_or(0, |c| (c * 10.0).round() as i8))
+    }
+
+    fn set_local_temperature_calibration(&self, _ctx: impl WriteContext, value: i8) -> Result<(), Error> {
+        if !crate::sensor::calibration::RANGE.contains(&i16::from(value)) {
+            return Err(ErrorCode::ConstraintError.into());
+        }
+        self.set("temperature_calibration", &format!("{:.1}", f64::from(value) / 10.0))
     }
 
     fn temperature_setpoint_hold(&self, _ctx: impl ReadContext) -> Result<TemperatureSetpointHoldEnum, Error> {
@@ -1305,27 +1328,58 @@ mod tests {
     }
 
     #[test]
+    fn the_calibration_is_the_stand_in_sensors_offset() {
+        let t = thermostat(fields! {"backplate_temperature" => 21.0}, fields! {"can_heat" => true});
+        let dir = tempfile::tempdir().unwrap();
+        let sensor = crate::thermostat::bridge::tests::external_sensor(&t.nest.bridge, dir.path());
+        assert_eq!(t.local_temperature_calibration(ctx(1)).unwrap(), 0);
+        t.set_local_temperature_calibration(ctx(1), -15).unwrap();
+        assert_eq!(sensor.offset(), -15, "the offset MQTT and Zigbee read");
+        assert_eq!(t.local_temperature_calibration(ctx(1)).unwrap(), -15);
+        t.nest.apply("temperature_calibration", "2.3").unwrap();
+        assert_eq!(t.local_temperature_calibration(ctx(1)).unwrap(), 23, "a change from elsewhere");
+        for out in [51, -51, i8::MAX, i8::MIN] {
+            assert_eq!(code(t.set_local_temperature_calibration(ctx(1), out)), ErrorCode::ConstraintError, "{out}");
+        }
+        assert_eq!(sensor.offset(), 23);
+    }
+
+    #[test]
     fn features_follow_the_equipment() {
         use thermostat::AttributeId as A;
-        let has = |equipment: Equipment, id: A| {
-            let cluster = equipment.cluster();
+        let has_with = |equipment: Equipment, calibrated: bool, id: A| {
+            let cluster = equipment.cluster(calibrated);
             cluster.attributes.iter().any(|a| a.id == id as u32 && (cluster.with_attrs)(a, 0, cluster.feature_map))
         };
+        let has = |equipment: Equipment, id: A| has_with(equipment, false, id);
         let (heat, cool, auto) =
             (thermostat::Feature::HEATING, thermostat::Feature::COOLING, thermostat::Feature::AUTO_MODE);
         for (equipment, features, absent) in [
             (Equipment::Heat, heat, [A::OccupiedCoolingSetpoint, A::MinCoolSetpointLimit, A::MinSetpointDeadBand]),
             (Equipment::Cool, cool, [A::OccupiedHeatingSetpoint, A::MaxHeatSetpointLimit, A::MinSetpointDeadBand]),
         ] {
-            let modes = equipment.cluster().feature_map & (heat | cool | auto).bits();
+            let modes = equipment.cluster(false).feature_map & (heat | cool | auto).bits();
             assert_eq!(modes, features.bits(), "{equipment:?}");
             for id in absent {
                 assert!(!has(equipment, id), "{equipment:?} {id:?}");
             }
             assert!(has(equipment, A::ControlSequenceOfOperation) && has(equipment, A::Presets));
         }
-        assert_eq!(Equipment::Both.cluster().feature_map & (heat | cool | auto).bits(), (heat | cool | auto).bits());
+        assert_eq!(
+            Equipment::Both.cluster(false).feature_map & (heat | cool | auto).bits(),
+            (heat | cool | auto).bits()
+        );
         assert!(has(Equipment::Both, A::MinSetpointDeadBand) && has(Equipment::Both, A::OccupiedCoolingSetpoint));
+        for equipment in [Equipment::Heat, Equipment::Cool, Equipment::Both] {
+            assert!(!has(equipment, A::LocalTemperatureCalibration), "only with the stand-in sensor");
+            assert!(has_with(equipment, true, A::LocalTemperatureCalibration), "{equipment:?}");
+            assert!(has_with(equipment, true, A::Presets) && !has_with(equipment, true, A::PIHeatingDemand));
+            assert_eq!(
+                equipment.cluster(true).feature_map & thermostat::Feature::LOCAL_TEMPERATURE_NOT_EXPOSED.bits(),
+                0,
+                "no LTNE, which disallows the calibration"
+            );
+        }
 
         // A unit that only heats offers its whole range: no dead band.
         let t = thermostat(fields! {}, fields! {"can_heat" => true});

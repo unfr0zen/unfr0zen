@@ -84,6 +84,7 @@ use crate::nlclient::band;
 use crate::thermostat::bridge::{self, Bridge};
 
 use super::zcl::{status, Answer, Clusters, Value, HOLD_EXPIRY};
+use crate::sensor::calibration;
 use crate::thermostat::hotwater;
 use crate::thermostat::schedule::{self, Kind};
 use crate::thermostat::setpoint_change::Source;
@@ -305,6 +306,23 @@ const THERMOSTAT_ATTRIBUTES: &[u16] = &[
     0x0032,
     HOLD_EXPIRY,
 ];
+/// LocalTemperatureCalibration: the backplate's offset, 0.1 °C, where the
+/// stand-in sensor carries it (sensor/calibration.rs).
+const CALIBRATION: u16 = 0x0010;
+/// THERMOSTAT_ATTRIBUTES with CALIBRATION, in order.
+const CALIBRATED_THERMOSTAT_ATTRIBUTES: &[u16] = &{
+    let mut out = [0u16; THERMOSTAT_ATTRIBUTES.len() + 1];
+    let (mut i, mut placed) = (0, 0);
+    while i < THERMOSTAT_ATTRIBUTES.len() {
+        if placed == 0 && THERMOSTAT_ATTRIBUTES[i] > CALIBRATION {
+            out[i] = CALIBRATION;
+            placed = 1;
+        }
+        out[i + placed] = THERMOSTAT_ATTRIBUTES[i];
+        i += 1;
+    }
+    out
+};
 const ANALOG_OUTPUT_ATTRIBUTES: &[u16] = &[0x001C, 0x0041, 0x0045, 0x0051, 0x0055, 0x006F, 0x0075];
 const HOLD_DURATION_ATTRIBUTES: &[u16] = &[0x001C, 0x0041, 0x0045, 0x0051, 0x0055, 0x006A, 0x006F, 0x0075];
 const ANALOG_INPUT_ATTRIBUTES: &[u16] = &[0x001C, 0x0051, 0x0055, 0x006F, 0x0075];
@@ -594,6 +612,9 @@ impl Nest {
                 out.push((e.id, cluster, attributes));
                 if cluster == THERMOSTAT {
                     out.push((e.id, cluster, &[HOLD_EXPIRY]));
+                    if self.bridge.sensor.get().is_some() {
+                        out.push((e.id, cluster, &[CALIBRATION]));
+                    }
                 }
             }
         }
@@ -840,6 +861,11 @@ impl Nest {
             0x0013 => Value::I16(view.shown("away_temperature_high").unwrap_or(MAX)),
             0x0014 => Value::I16(view.shown("away_temperature_low").unwrap_or(MIN)),
             0x0019 => Value::I8(DEAD_BAND),
+            CALIBRATION => {
+                self.bridge.sensor.get()?;
+                let offset = view.state.get("temperature_calibration").and_then(Json::as_f64).unwrap_or(0.0);
+                Value::I8((offset * 10.0).round() as i8)
+            }
             0x0020 => Value::Enum8(1), // StartOfWeek: Monday
             0x0021 => Value::U8((schedule::DAILY * 7) as u8),
             0x0022 => Value::U8(schedule::DAILY as u8),
@@ -934,7 +960,11 @@ impl Nest {
                 }
                 self.apply("preset", if mode & ECONOMY != 0 { "eco" } else { "none" })
             }
-            (0x0023..=0x0025, _) => status::INVALID_VALUE,
+            (CALIBRATION, _) if self.bridge.sensor.get().is_none() => status::UNSUPPORTED_ATTRIBUTE,
+            (CALIBRATION, Value::I8(t)) if calibration::RANGE.contains(&i16::from(t)) => {
+                self.apply("temperature_calibration", &format!("{:.1}", f64::from(t) / 10.0))
+            }
+            (0x0023..=0x0025 | CALIBRATION, _) => status::INVALID_VALUE,
             _ => status::READ_ONLY,
         }
     }
@@ -1333,6 +1363,7 @@ impl Clusters for Nest {
             BASIC => BASIC_ATTRIBUTES,
             POWER => &[0x0020, 0x0021],
             IDENTIFY => &[0x0000],
+            THERMOSTAT if self.bridge.sensor.get().is_some() => CALIBRATED_THERMOSTAT_ATTRIBUTES,
             THERMOSTAT => THERMOSTAT_ATTRIBUTES,
             FAN | DISPLAY => &[0x0000, 0x0001],
             TEMPERATURE | HUMIDITY | ILLUMINANCE => MEASUREMENT_ATTRIBUTES,
@@ -1731,6 +1762,30 @@ mod tests {
         let reported = n.reported();
         assert!(reported.contains(&(1, BASIC, &[0x0007][..])));
         assert!(reported.contains(&(1, POWER, &[0x0020, 0x0021][..])));
+    }
+
+    #[test]
+    fn the_calibration_is_the_stand_in_sensors_offset() {
+        let n = nest(fields! {"backplate_temperature" => 21.0}, fields! {"can_heat" => true});
+        assert_eq!(n.read(1, THERMOSTAT, CALIBRATION), None, "no stand-in sensor");
+        assert!(!n.attributes(1, THERMOSTAT).unwrap().contains(&CALIBRATION));
+        assert_eq!(n.write(1, THERMOSTAT, CALIBRATION, Value::I8(5)), status::UNSUPPORTED_ATTRIBUTE);
+        let dir = tempfile::tempdir().unwrap();
+        let sensor = crate::thermostat::bridge::tests::external_sensor(&n.bridge, dir.path());
+        let attributes = n.attributes(1, THERMOSTAT).unwrap();
+        assert!(attributes.contains(&CALIBRATION));
+        assert!(attributes.is_sorted(), "{attributes:x?}");
+        assert_eq!(attributes.len(), THERMOSTAT_ATTRIBUTES.len() + 1);
+        assert!(n.reported().contains(&(1, THERMOSTAT, &[CALIBRATION][..])));
+        assert_eq!(n.read(1, THERMOSTAT, CALIBRATION), Some(Value::I8(0)));
+        assert_eq!(n.write(1, THERMOSTAT, CALIBRATION, Value::I8(-12)), status::SUCCESS);
+        assert_eq!(sensor.offset(), -12);
+        assert_eq!(n.read(1, THERMOSTAT, CALIBRATION), Some(Value::I8(-12)));
+        for out in [51, -51] {
+            assert_eq!(n.write(1, THERMOSTAT, CALIBRATION, Value::I8(out)), status::INVALID_VALUE, "{out}");
+        }
+        assert_eq!(n.write(1, THERMOSTAT, CALIBRATION, Value::I16(5)), status::INVALID_VALUE);
+        assert_eq!(sensor.offset(), -12);
     }
 
     #[test]
