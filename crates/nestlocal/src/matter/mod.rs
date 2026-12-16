@@ -20,6 +20,7 @@ mod ble;
 mod boiler;
 mod changes;
 mod extras;
+mod groups;
 mod netifs;
 mod netstore;
 mod ota;
@@ -27,6 +28,8 @@ mod pairing;
 mod schedules;
 mod sensors;
 mod srp;
+mod switch_scenes;
+mod switches;
 mod theme_deploy;
 mod thermostat;
 mod thread;
@@ -52,8 +55,10 @@ use rs_matter::dm::clusters::decl::{
     water_heater_management, water_heater_mode,
 };
 use rs_matter::dm::clusters::desc::{self, ClusterHandler as _};
+use rs_matter::dm::clusters::groups::GroupsHandler;
 use rs_matter::dm::clusters::identify::{self, IdentifyAction, IdentifyHandler, IdentifyHooks};
 use rs_matter::dm::clusters::ota_req::{ClusterHandler as _, OtaRequestorHandler};
+use rs_matter::dm::clusters::scenes::{self, ScenesHandler, ScenesState};
 use rs_matter::dm::clusters::time_sync::{ClusterHandler as _, TimeSyncHandler};
 // Every cluster's handler trait, for their CLUSTER constants.
 use rs_matter::dm::clusters::basic_info::BasicInfoConfig;
@@ -63,7 +68,6 @@ use rs_matter::dm::clusters::decl::fixed_label::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::illuminance_measurement::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::mode_select::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::occupancy_sensing::ClusterHandler as _;
-use rs_matter::dm::clusters::decl::on_off::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::power_source::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::relative_humidity_measurement::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::temperature_measurement::ClusterHandler as _;
@@ -562,6 +566,9 @@ fn note_shape<S: rs_matter::persist::KvBlobStoreAccess>(
     // The 1.6 data model's revisions, without ThermostatProgrammingOperationMode
     // and the Fan Control Step command.
     now.push_str(" conformance:1");
+    // The switches' Groups, Scenes Management and On/Off Lighting feature,
+    // and the fan's Groups.
+    now.push_str(" groups-scenes:1");
     // The root endpoint's Time Synchronization cluster has the TimeZone
     // feature: SetTimeZone and its attributes.
     now.push_str(" time-zone:1");
@@ -705,6 +712,12 @@ fn run_network<C: NetworkController>(
     }
     let endpoints = endpoints_for(&shape, settings.thread, external);
     let node = Node { endpoints: &endpoints };
+    let scenes = ScenesState::<SCENES>::new();
+    let switches = Arc::new(Switches { nest: nest.clone(), all: shape.switches.clone() });
+    let switch_handlers = switches::Handlers::new(rand, switches, &scenes);
+    switch_handlers.seed(&kv, switches::first_since_boot(&settings.storage))?;
+    // One for every endpoint with the cluster, which Groups asks whether one identifies.
+    let identify = IdentifyHandler::new_with(Dataver::new_rand(&mut rand.clone()), WakeScreen(nest.clone()));
     let im = InteractionModel::new(
         &matter,
         &crypto,
@@ -716,6 +729,9 @@ fn run_network<C: NetworkController>(
             nest.clone(),
             shape.equipment,
             shape.switches.clone(),
+            &switch_handlers,
+            &scenes,
+            &identify,
             controller.root(&matter, netstore::Shared(&networks), rand),
             &ota,
             &zones,
@@ -724,6 +740,8 @@ fn run_network<C: NetworkController>(
         &state,
     );
     futures_lite::future::block_on(im.startup())?;
+    // The handlers' startup restored their OnOff; the unit has its own.
+    switch_handlers.refresh();
 
     let responder = DefaultResponder::new(&im);
     let mut respond = pin!(responder.run::<4, 4>());
@@ -806,6 +824,7 @@ fn run_network<C: NetworkController>(
                 im.notify_all_changed();
                 seen = now;
             }
+            switch_handlers.refresh();
         }
         Ok::<(), Error>(())
     });
@@ -992,6 +1011,15 @@ fn run_network<C: NetworkController>(
 const DEV_TYPE_TEMPERATURE_SENSOR: DeviceType = DeviceType { dtype: 0x0302, drev: 3 };
 const DEV_TYPE_ON_OFF_PLUG_IN_UNIT: DeviceType = DeviceType { dtype: 0x010A, drev: 4 };
 
+/// The Groups cluster, which the switches' and the fan's device types require.
+const GROUPS: rs_matter::dm::Cluster<'static> =
+    <GroupsHandler as rs_matter::dm::clusters::groups::ClusterHandler>::CLUSTER;
+
+/// The scenes the switches' Scenes Management keeps, for every fabric:
+/// rs-matter gives each fabric up to (SCENES - 1) / 2, the 16 a fabric
+/// is owed.
+const SCENES: usize = 33;
+
 /// The OTA Software Update Provider cluster, which the requestor is a client of.
 const OTA_PROVIDER: u32 = 0x0029;
 
@@ -1135,7 +1163,7 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
         endpoints.push(Endpoint::new(
             FAN,
             devices!(DEV_TYPE_FAN),
-            clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, Fan::CLUSTER, Labels::CLUSTER),
+            clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, GROUPS, Fan::CLUSTER, Labels::CLUSTER),
         ));
         endpoints.push(
             Endpoint::new(
@@ -1193,7 +1221,14 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
             Endpoint::new(
                 switch.endpoint,
                 devices!(DEV_TYPE_ON_OFF_PLUG_IN_UNIT),
-                clusters!(desc::CLUSTER_TAG_LIST, identify::CLUSTER, Switches::CLUSTER, Labels::CLUSTER),
+                clusters!(
+                    desc::CLUSTER_TAG_LIST,
+                    identify::CLUSTER,
+                    GROUPS,
+                    switches::CLUSTER,
+                    scenes::FULL_CLUSTER,
+                    Labels::CLUSTER
+                ),
             )
             .with_tags(endpoint_tag(switch.endpoint)),
         );
@@ -1391,6 +1426,9 @@ fn data_model<'a>(
     nest: Arc<Nest>,
     equipment: Equipment,
     switches: Vec<Switch>,
+    switch_handlers: &'a switches::Handlers<'a>,
+    scenes: &'a ScenesState<SCENES>,
+    identify: &'a IdentifyHandler<WakeScreen>,
     root: impl AsyncHandler + 'a,
     ota: &'a ota::Ota,
     zones: &'a time_zone::Zones,
@@ -1437,10 +1475,7 @@ fn data_model<'a>(
                 |e, c| e != 0 && c == desc::DescHandler::CLUSTER.id,
                 Async(desc::DescHandler::new_matching(Dataver::new_rand(&mut rand), &sensors::PARTS).adapt()),
             )
-            .chain(
-                |e, c| e != 0 && c == identify::CLUSTER.id,
-                Async(IdentifyHandler::new_with(Dataver::new_rand(&mut rand), WakeScreen(nest.clone())).adapt()),
-            )
+            .chain(|e, c| e != 0 && c == identify::CLUSTER.id, Async(identify::HandlerAdaptor(identify)))
             .chain(
                 |e, c| e == THERMOSTAT && c == Thermostat::CLUSTER.id,
                 Async(thermostat_cluster::HandlerAdaptor(Thermostat::new(
@@ -1613,8 +1648,20 @@ fn data_model<'a>(
                 })),
             )
             .chain(
-                |e, c| e >= extras::SWITCHES && c == Switches::CLUSTER.id,
-                Async(on_off::HandlerAdaptor(Switches { dataver: Dataver::new_rand(&mut rand), nest, all: switches })),
+                |e, c| e >= extras::SWITCHES && c == switches::CLUSTER.id,
+                Async(on_off::HandlerAdaptor(switch_handlers)),
+            )
+            .chain(
+                |e, c| e != 0 && c == GROUPS.id,
+                Async(rs_matter::dm::clusters::groups::HandlerAdaptor(groups::Groups(
+                    GroupsHandler::new_with_identify(Dataver::new_rand(&mut rand), matter, identify),
+                ))),
+            )
+            .chain(
+                |e, c| e != 0 && c == scenes::FULL_CLUSTER.id,
+                rs_matter::dm::clusters::decl::scenes_management::HandlerAsyncAdaptor(switch_scenes::Scenes(
+                    ScenesHandler::new(Dataver::new_rand(&mut rand), matter, scenes, switch_handlers),
+                )),
             )
             .chain(
                 |e, c| e > THERMOSTAT && c == Labels::CLUSTER.id,
@@ -2327,6 +2374,7 @@ mod tests {
     fn clusters_and_device_types_are_at_their_1_6_revisions() {
         const CLUSTERS: &[(u32, u16)] = &[
             (0x0003, 6),
+            (0x0004, 4),
             (0x0006, 6),
             (0x001D, 3),
             (0x001F, 3),
@@ -2346,6 +2394,7 @@ mod tests {
             (0x003F, 3),
             (0x0040, 1),
             (0x0050, 2),
+            (0x0062, 1),
             (0x0094, 2),
             (0x009E, 1),
             (0x0201, 11),

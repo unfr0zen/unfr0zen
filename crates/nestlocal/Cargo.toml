@@ -50,6 +50,7 @@ rs-matter = { version = "0.5.1", default-features = false, features = [
   "rustcrypto",
   "log",
   "persistent-subscriptions",
+  "groups",
 ] }
 critical-section = { version = "1.1", features = ["std"] }
 embassy-sync = { version = "0.8", features = ["std"] }

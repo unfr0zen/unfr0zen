@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use rs_matter::dm::clusters::decl::globals::{LabelStructArrayBuilder, LabelStructBuilder};
 use rs_matter::dm::clusters::decl::{
-    fan_control, fixed_label, illuminance_measurement, mode_select, occupancy_sensing, on_off, power_source,
+    fan_control, fixed_label, illuminance_measurement, mode_select, occupancy_sensing, power_source,
     relative_humidity_measurement, temperature_measurement, thermostat_user_interface_configuration as ui_config,
 };
 use rs_matter::dm::{ArrayAttributeRead, Cluster, Dataver, InvokeContext, ReadContext, WriteContext};
@@ -1572,9 +1572,9 @@ impl mode_select::ClusterHandler for LockRange {
     }
 }
 
-/// The unit's on/off settings, a switch each.
+/// The unit's on/off settings, a switch each: what each reads as and sets
+/// on the unit. switches.rs serves them over Matter.
 pub struct Switches {
-    pub dataver: Dataver,
     pub nest: Arc<Nest>,
     pub all: Vec<Switch>,
 }
@@ -1591,58 +1591,19 @@ impl Switches {
         }
     }
 
-    fn set(&self, endpoint: u16, on: Option<bool>) -> Result<(), Error> {
-        let key = self.key(endpoint)?;
-        let on = on.unwrap_or_else(|| !self.is_on(key));
-        self.nest.apply(key, if on { "ON" } else { "OFF" }).map_err(failed)
-    }
-}
-
-impl on_off::ClusterHandler for Switches {
-    const CLUSTER: Cluster<'static> = on_off::FULL_CLUSTER
-        .with_attrs(with!(required))
-        .with_cmds(with!(on_off::CommandId::Off | on_off::CommandId::On | on_off::CommandId::Toggle));
-
-    dataver!();
-
-    fn on_off(&self, ctx: impl ReadContext) -> Result<bool, Error> {
-        let endpoint = ctx.attr().endpoint_id;
+    /// Whether the switch on `endpoint` is on, as the unit has it.
+    pub fn on(&self, endpoint: u16) -> Result<bool, Error> {
         if endpoint == TRUE_RADIANT && !self.nest.bridge.opentherm.snapshot().true_radiant(&self.nest.view().dev) {
             return Err(ErrorCode::InvalidInState.into());
         }
         Ok(self.is_on(self.key(endpoint)?))
     }
 
-    fn handle_on(&self, ctx: impl InvokeContext) -> Result<(), Error> {
-        self.set(ctx.cmd().endpoint_id, Some(true))
-    }
-
-    fn handle_off(&self, ctx: impl InvokeContext) -> Result<(), Error> {
-        self.set(ctx.cmd().endpoint_id, Some(false))
-    }
-
-    fn handle_toggle(&self, ctx: impl InvokeContext) -> Result<(), Error> {
-        self.set(ctx.cmd().endpoint_id, None)
-    }
-
-    fn handle_off_with_effect(
-        &self,
-        _ctx: impl InvokeContext,
-        _request: on_off::OffWithEffectRequest<'_>,
-    ) -> Result<(), Error> {
-        Err(ErrorCode::CommandNotFound.into())
-    }
-
-    fn handle_on_with_recall_global_scene(&self, _ctx: impl InvokeContext) -> Result<(), Error> {
-        Err(ErrorCode::CommandNotFound.into())
-    }
-
-    fn handle_on_with_timed_off(
-        &self,
-        _ctx: impl InvokeContext,
-        _request: on_off::OnWithTimedOffRequest<'_>,
-    ) -> Result<(), Error> {
-        Err(ErrorCode::CommandNotFound.into())
+    /// Turns the switch on `endpoint` on, off, or (None) over.
+    pub fn set(&self, endpoint: u16, on: Option<bool>) -> Result<(), Error> {
+        let key = self.key(endpoint)?;
+        let on = on.unwrap_or_else(|| !self.is_on(key));
+        self.nest.apply(key, if on { "ON" } else { "OFF" }).map_err(failed)
     }
 }
 
@@ -1672,7 +1633,6 @@ mod tests {
     use fan_control::ClusterHandler as _;
     use fixed_label::ClusterHandler as _;
     use mode_select::ClusterHandler as _;
-    use on_off::ClusterHandler as _;
     use power_source::ClusterHandler as _;
     use relative_humidity_measurement::ClusterHandler as _;
     use rs_matter::dm::clusters::decl::globals::LabelStruct;
@@ -1916,18 +1876,18 @@ mod tests {
     #[test]
     fn screen_brightness_auto_is_a_switch_reading_what_the_unit_shows() {
         let unit = nest(crate::fields! {}, crate::fields! {"can_heat" => true});
-        let switches = Switches { dataver: Dataver::new(0), all: switches(&unit), nest: unit.clone() };
-        assert!(switches.on_off(ctx(SCREEN_BRIGHTNESS_AUTO)).unwrap(), "an unset preference is automatic");
+        let switches = Switches { all: switches(&unit), nest: unit.clone() };
+        assert!(switches.on(SCREEN_BRIGHTNESS_AUTO).unwrap(), "an unset preference is automatic");
         switches.set(SCREEN_BRIGHTNESS_AUTO, Some(false)).unwrap();
         assert_eq!(field(&unit, "device", crate::nlclient::brightness::AUTO), Value::Bool(false));
-        assert!(!switches.on_off(ctx(SCREEN_BRIGHTNESS_AUTO)).unwrap());
+        assert!(!switches.on(SCREEN_BRIGHTNESS_AUTO).unwrap());
         switches.set(SCREEN_BRIGHTNESS_AUTO, Some(true)).unwrap();
         assert_eq!(field(&unit, "device", crate::nlclient::brightness::AUTO), Value::Bool(true));
-        assert!(switches.on_off(ctx(SCREEN_BRIGHTNESS_AUTO)).unwrap());
+        assert!(switches.on(SCREEN_BRIGHTNESS_AUTO).unwrap());
         unit.bridge.brightness.set_shown(Some(crate::nlclient::brightness::Shown::Percent(70)));
-        assert!(!switches.on_off(ctx(SCREEN_BRIGHTNESS_AUTO)).unwrap(), "the unit's own choice wins");
+        assert!(!switches.on(SCREEN_BRIGHTNESS_AUTO).unwrap(), "the unit's own choice wins");
         switches.set(SCREEN_ALWAYS_ON, None).unwrap();
-        assert!(switches.on_off(ctx(SCREEN_ALWAYS_ON)).unwrap());
+        assert!(switches.on(SCREEN_ALWAYS_ON).unwrap());
     }
 
     #[test]
@@ -2006,14 +1966,14 @@ mod tests {
     #[test]
     fn the_filter_reset_switch_reads_off_and_resets_when_turned_on() {
         let unit = nest(fields! {"has_air_filter" => true, "filter_changed_date" => 0}, fields! {});
-        let s = Switches { dataver: Dataver::new(0), nest: unit.clone(), all: switches(&unit) };
-        s.handle_off(ctx(15)).unwrap();
+        let s = Switches { nest: unit.clone(), all: switches(&unit) };
+        s.set(15, Some(false)).unwrap();
         assert_eq!(field(&unit, "device", "filter_changed_date").as_f64(), Some(0.0));
-        s.handle_on(ctx(15)).unwrap();
+        s.set(15, Some(true)).unwrap();
         let changed = field(&unit, "device", "filter_changed_date").as_f64().unwrap() as i64;
         assert!((chrono::Utc::now().timestamp() - changed).abs() <= 2);
-        assert!(!s.on_off(ctx(15)).unwrap());
-        s.handle_on(ctx(14)).unwrap();
+        assert!(!s.on(15).unwrap());
+        s.set(14, Some(true)).unwrap();
         assert_eq!(field(&unit, "device", "filter_reminder_enabled"), Value::Bool(true));
     }
 
@@ -2024,13 +1984,13 @@ mod tests {
         assert!(switches(&unit).iter().all(|s| s.key != "motion"), "no backplate UART");
         let (motion, sent) = crate::thermostat::motion::counting();
         let _ = unit.bridge.motion.set(motion);
-        let s = Switches { dataver: Dataver::new(0), nest: unit.clone(), all: switches(&unit) };
+        let s = Switches { nest: unit.clone(), all: switches(&unit) };
         assert_eq!(s.all.last(), Some(&Switch { endpoint: MOTION, key: "motion", name: "Motion" }));
-        s.handle_off(ctx(MOTION)).unwrap();
+        s.set(MOTION, Some(false)).unwrap();
         assert_eq!(sent.load(Ordering::Relaxed), 0);
-        s.handle_on(ctx(MOTION)).unwrap();
+        s.set(MOTION, Some(true)).unwrap();
         assert_eq!(sent.load(Ordering::Relaxed), 1);
-        assert!(!s.on_off(ctx(MOTION)).unwrap());
+        assert!(!s.on(MOTION).unwrap());
     }
 
     #[test]
@@ -2047,9 +2007,9 @@ mod tests {
         unit.bridge.store.watch(move |_| {
             changed.fetch_add(1, Ordering::SeqCst);
         });
-        let switches = Switches { dataver: Dataver::new(0), nest: unit.clone(), all: switches(&unit) };
+        let switches = Switches { nest: unit.clone(), all: switches(&unit) };
         let duration = HoldDuration { dataver: Dataver::new(0), nest: unit.clone() };
-        assert!(switches.on_off(ctx(SCHEDULE_ENABLED)).unwrap());
+        assert!(switches.on(SCHEDULE_ENABLED).unwrap());
         for (mode, minutes) in HOLD_MINUTES.iter().enumerate() {
             duration.set(mode as u8).unwrap();
             assert_eq!(unit.bridge.schedule_status().hold_minutes, *minutes);
@@ -2093,17 +2053,17 @@ mod tests {
         assert_eq!(changes.load(Ordering::SeqCst), before);
         unit.bridge.control_schedule("hold", "ON", chrono::Utc::now().timestamp() - 60).unwrap();
         let expiry = unit.bridge.schedule_status().hold_until.unwrap();
-        switches.handle_on(ctx(HOLD)).unwrap();
+        switches.set(HOLD, Some(true)).unwrap();
         assert!(unit.bridge.schedule_status().hold_until.unwrap() >= expiry + 60);
-        assert!(switches.on_off(ctx(HOLD)).unwrap());
-        assert!(!switches.on_off(ctx(SCHEDULE_ENABLED)).unwrap());
-        switches.handle_off(ctx(SCHEDULE_ENABLED)).unwrap();
+        assert!(switches.on(HOLD).unwrap());
+        assert!(!switches.on(SCHEDULE_ENABLED).unwrap());
+        switches.set(SCHEDULE_ENABLED, Some(false)).unwrap();
         assert_eq!(unit.bridge.schedule_status().hold_until, None);
-        assert!(!switches.on_off(ctx(SCHEDULE_ENABLED)).unwrap());
-        switches.handle_on(ctx(HOLD)).unwrap();
-        switches.handle_off(ctx(HOLD)).unwrap();
-        assert!(switches.on_off(ctx(SCHEDULE_ENABLED)).unwrap());
-        assert!(!switches.on_off(ctx(HOLD)).unwrap());
+        assert!(!switches.on(SCHEDULE_ENABLED).unwrap());
+        switches.set(HOLD, Some(true)).unwrap();
+        switches.set(HOLD, Some(false)).unwrap();
+        assert!(switches.on(SCHEDULE_ENABLED).unwrap());
+        assert!(!switches.on(HOLD).unwrap());
         assert!(changes.load(Ordering::SeqCst) > before);
         let before = changes.load(Ordering::SeqCst);
         unit.apply("hold_duration", "38").unwrap();
@@ -2128,20 +2088,20 @@ mod tests {
     #[test]
     fn each_switch_sets_its_own_setting() {
         let unit = nest(fields! {"learning_mode" => true, "auto_away_enable" => false}, fields! {});
-        let s = Switches { dataver: Dataver::new(0), nest: unit.clone(), all: switches(&unit) };
-        assert!(s.on_off(ctx(10)).unwrap());
-        assert!(!s.on_off(ctx(11)).unwrap());
-        s.handle_off(ctx(10)).unwrap();
-        s.handle_on(ctx(11)).unwrap();
+        let s = Switches { nest: unit.clone(), all: switches(&unit) };
+        assert!(s.on(10).unwrap());
+        assert!(!s.on(11).unwrap());
+        s.set(10, Some(false)).unwrap();
+        s.set(11, Some(true)).unwrap();
         assert_eq!(field(&unit, "device", "learning_mode"), Value::Bool(false));
         assert_eq!(field(&unit, "device", "auto_away_enable"), Value::Bool(true));
-        s.handle_toggle(ctx(12)).unwrap();
-        assert!(s.on_off(ctx(12)).unwrap());
-        s.handle_toggle(ctx(12)).unwrap();
-        assert!(!s.on_off(ctx(12)).unwrap());
+        s.set(12, None).unwrap();
+        assert!(s.on(12).unwrap());
+        s.set(12, None).unwrap();
+        assert!(!s.on(12).unwrap());
         // An endpoint past this unit's switches.
-        assert_eq!(code(s.handle_on(ctx(14))), ErrorCode::NotFound);
-        assert_eq!(s.on_off(ctx(14)).expect_err("read").code(), ErrorCode::NotFound);
+        assert_eq!(code(s.set(14, Some(true))), ErrorCode::NotFound);
+        assert_eq!(s.on(14).expect_err("read").code(), ErrorCode::NotFound);
     }
 
     #[test]
