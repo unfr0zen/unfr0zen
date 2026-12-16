@@ -1,12 +1,12 @@
 version: 2.1
 
-# The app: the workspace's tests, clippy and the app for one target of each
-# operating system, each with every module of what the app carries as build/.
-# Its workflow, the only one building the modules outside a release, runs on
-# main, and on a branch when anything built changes; a job in it runs when its
-# inputs changed since it last passed. The release workflow
-# (.circleci/release.yml) runs the same jobs for a release tag, all of them,
-# with the app for every target.
+# The app: the workspace's tests, clippy, the Matter certification tests and
+# the app for one target of each operating system, each with every module of
+# what the app carries as build/. Its workflow, the only one building the
+# modules outside a release, runs on main, and on a branch when anything built
+# changes; a job in it runs when its inputs changed since it last passed. The
+# release workflow (.circleci/release.yml) runs the same jobs for a release
+# tag, all of them, with the app for every target.
 
 parameters:
   app:
@@ -82,6 +82,47 @@ jobs:
           check: test
       - store_test_results:
           path: .work/test-results
+
+  # connectedhomeip's Matter certification tests against nestlocal serving a
+  # test unit (utils/matter/certify.py), in the Matter test image. A machine,
+  # for a Docker network with IPv6: nestlocal announces from an interface with
+  # a link-local address. The JUnit report holds a case per test and per
+  # problem a conformance test found; a known deviation or a warning is a
+  # skipped case, and anything else failing fails the job.
+  matter:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: arm.medium
+    working_directory: /tmp/project
+    environment:
+      MATTER_IMAGE: << pipeline.parameters.matter-image >>
+    steps:
+      - checkout
+      - keys
+      - wait-for-image:
+          image: << pipeline.parameters.matter-image >>
+      - restore_cache:
+          keys:
+            - matter-cargo-v1-{{ checksum "Cargo.lock" }}-{{ checksum "utils/ci/matter/Dockerfile" }}
+      - run:
+          name: Matter certification tests
+          no_output_timeout: 30m
+          command: |
+            [ -z "${DOCKERHUB_USER:-}" ] || echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USER" --password-stdin
+            docker network create --ipv6 --subnet fd00:5540::/64 matter
+            docker run --rm --network matter -v "$PWD:$PWD" -w "$PWD" -e CARGO_HOME="$PWD/.work/cargo" \
+              "$MATTER_IMAGE" python3 utils/matter/certify.py --out "$PWD/.work/matter-tests"
+      - save_cache:
+          key: matter-cargo-v1-{{ checksum "Cargo.lock" }}-{{ checksum "utils/ci/matter/Dockerfile" }}
+          paths:
+            - .work/cargo/registry
+            - .work/matter-target
+      - store_test_results:
+          path: .work/matter-tests/results
+      - store_artifacts:
+          path: .work/matter-tests/logs
+      - passed:
+          check: matter
 
   # Clippy over the workspace, beside the tests rather than after them.
   clippy:
@@ -225,6 +266,8 @@ workflows:
       - clippy:
           requires: *modules
           context: docker-hub
+      - matter:
+          context: docker-hub
       # Nothing publishes these builds: they show that the app compiles and
       # links for each operating system, and a release builds the other targets.
       - app:
@@ -243,4 +286,4 @@ workflows:
           requires: *modules
           context: docker-hub
       - ci:
-          requires: [test, app-linux-x86_64, app-windows-x86_64, app-macos]
+          requires: [test, matter, app-linux-x86_64, app-windows-x86_64, app-macos]

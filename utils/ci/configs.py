@@ -29,7 +29,8 @@ It reaches the keys as FORCE, with the pipeline's number as SALT: a job named
 gets a key of this pipeline alone, and so does everything taking it, which
 builds and passes again on what the job made. Nothing later finds those keys.
 The build image's tag is the Dockerfile's SHA-256, twelve hex
-digits, as utils/ci/.circleci/config.yml publishes it. The configs are
+digits, as utils/ci/.circleci/config.yml publishes it; the Matter test
+image's (matter-image) is its own Dockerfile's. The configs are
 rendered on their way: a line naming __ZBWAKE_RELEASE__ is repeated for each
 gen 3 or Onyx release in the boards' zbwake/releases files, as the zbwake
 job's step for that release. A fork's pull
@@ -63,6 +64,10 @@ ZBWAKE_RELEASES = [f"{board}/releases" for board in ZBWAKE_BOARDS]
 NONE = ".circleci/none.yml"
 DOCKERFILE = "utils/ci/Dockerfile"
 IMAGE = "unfr0zen/unfr0zen-build"
+# The Matter certification tests' image (utils/matter/certify.py), tagged the
+# same way.
+MATTER_DOCKERFILE = "utils/ci/matter/Dockerfile"
+MATTER_IMAGE = "unfr0zen/unfr0zen-matter"
 
 # The configs defining the app's jobs: each module's, then its own.
 APP = [
@@ -168,9 +173,22 @@ CHECK = {
 }
 CHECKS = dict.fromkeys(["test", "clippy"] + ["app-" + platform for platform in PLATFORMS], CHECK)
 CHECKS["test"] = {**CHECK, "paths": [*CHECK["paths"], "integrations/zigbee2mqtt", "integrations/matter"]}
+# The Matter certification tests: nestlocal built for the host in the Matter
+# test image, whose Dockerfile is among the paths, so the build image's tag
+# isn't in the key.
+CHECKS["matter"] = {
+    "paths": [
+        "crates/.circleci/config.yml",
+        *MODULES["nestlocal"]["paths"],
+        "platform/common/nlclient/src/locales",
+        "utils/matter",
+        "utils/ci/matter",
+    ],
+    "image": False,
+}
 
 # The jobs the app workflow lists, the ones the setup job looks for in the cache.
-APP_JOBS = list(MODULES) + ["test", "clippy", "app-linux-x86_64", "app-windows-x86_64", "app-macos"]
+APP_JOBS = list(MODULES) + ["test", "clippy", "matter", "app-linux-x86_64", "app-windows-x86_64", "app-macos"]
 
 
 def releases():
@@ -296,9 +314,9 @@ def render(configs, directory=RENDERED, fork=False, cached=()):
     return rendered
 
 
-def image_tag():
-    with open(DOCKERFILE, "rb") as dockerfile:
-        return IMAGE + ":" + hashlib.sha256(dockerfile.read()).hexdigest()[:12]
+def image_tag(dockerfile=DOCKERFILE, image=IMAGE):
+    with open(dockerfile, "rb") as f:
+        return image + ":" + hashlib.sha256(f.read()).hexdigest()[:12]
 
 
 def setup(parameters_path, config_list_path):
@@ -314,6 +332,7 @@ def setup(parameters_path, config_list_path):
         parameters["build-image"] = False
     cached = sorted(cached_jobs()) if parameters.get("app") else []
     parameters["image"] = image_tag()
+    parameters["matter-image"] = image_tag(MATTER_DOCKERFILE, MATTER_IMAGE)
     with open(parameters_path, "w") as f:
         json.dump(parameters, f)
     configs = configs_for(parameters)
@@ -369,7 +388,11 @@ def validate():
             print(f"FAILED: {len(gate)} ci jobs")
         with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as f:
             f.write(merged)
-        values = {**{name: True for name in parameters}, "image": IMAGE + ":000000000000"}
+        values = {
+            **{name: True for name in parameters},
+            "image": IMAGE + ":000000000000",
+            "matter-image": MATTER_IMAGE + ":000000000000",
+        }
         result = subprocess.run(
             ["circleci", "config", "process", "--pipeline-parameters", json.dumps(values), f.name],
             capture_output=True,

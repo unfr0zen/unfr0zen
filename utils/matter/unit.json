@@ -1,0 +1,43 @@
+[
+  {
+    "object_key": "device.09AA01AC00000TST",
+    "object_revision": 1,
+    "object_timestamp": 1797400000000,
+    "value": {
+      "temperature_scale": "C",
+      "has_fan": true,
+      "has_air_filter": true,
+      "has_humidifier": false,
+      "current_humidity": 41,
+      "backplate_temperature": 21.5,
+      "learning_mode": true,
+      "auto_away_enable": false,
+      "sunlight_correction_enabled": true,
+      "preconditioning_enabled": false,
+      "away_temperature_low": 15,
+      "away_temperature_low_enabled": true,
+      "away_temperature_high": 28,
+      "away_temperature_high_enabled": true,
+      "filter_reminder_enabled": false,
+      "fan_mode": "auto",
+      "fan_timer_duration": 900
+    }
+  },
+  {
+    "object_key": "shared.09AA01AC00000TST",
+    "object_revision": 1,
+    "object_timestamp": 1797400000000,
+    "value": {
+      "can_heat": true,
+      "can_cool": true,
+      "current_temperature": 21.2,
+      "target_temperature_type": "heat",
+      "target_temperature": 20,
+      "target_temperature_low": 19,
+      "target_temperature_high": 24,
+      "hvac_heater_state": false,
+      "hvac_ac_state": false,
+      "hvac_fan_state": false
+    }
+  }
+]

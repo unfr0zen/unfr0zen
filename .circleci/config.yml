@@ -2,7 +2,7 @@ version: 2.1
 
 # The setup half of every pipeline: which workflows run, from the files the
 # push changed against main. Each mapping names a path pattern and the
-# workflow whose parameter it sets: the build image's, the formatters' and
+# workflow whose parameter it sets: the images', the formatters' and
 # linters', which run for any change, and the app's, which builds every module
 # and so runs for anything built. utils/ci/configs.py then
 # picks the configs to merge (each workflow's, those defining the jobs it
@@ -46,7 +46,7 @@ jobs:
       - path-filtering/set-parameters:
           base-revision: main
           mapping: |
-            utils/ci/Dockerfile build-image true
+            utils/ci/(matter/)?Dockerfile build-image true
             .* lint true
             (crates|platform|utils|\.circleci|\.cargo)/.* app true
             integrations/(zigbee2mqtt|matter)/.* app true
@@ -94,6 +94,9 @@ jobs:
       - restore_cache:
           keys:
             - passed-clippy-v2-{{ checksum ".work/keys/clippy" }}
+      - restore_cache:
+          keys:
+            - passed-matter-v2-{{ checksum ".work/keys/matter" }}
       - restore_cache:
           keys:
             - passed-app-linux-x86_64-v2-{{ checksum ".work/keys/app-linux-x86_64" }}

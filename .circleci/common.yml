@@ -17,9 +17,13 @@ parameters:
     type: string
     default: ""
   build-image:
-    description: utils/ci/Dockerfile changed, so this pipeline publishes the image and the gate waits for it.
+    description: An image's Dockerfile changed, so this pipeline publishes it and the gates wait for it.
     type: boolean
     default: false
+  matter-image:
+    description: The Matter test image, unfr0zen/unfr0zen-matter at its Dockerfile's tag.
+    type: string
+    default: ""
   force:
     description: Jobs to run whatever the cache holds, or all, as given to the pipeline (.circleci/config.yml).
     type: string
@@ -168,6 +172,49 @@ commands:
 
   # The mark that the check passed with these inputs: the setup workflow
   # finds it and has the next pipeline with the same ones skip the job.
+  # Waits until the image is on Docker Hub, for as long as the build-image
+  # workflow of this pipeline is making it.
+  wait-for-image:
+    parameters:
+      image:
+        type: string
+    steps:
+      - run:
+          name: Wait for << parameters.image >>
+          no_output_timeout: 60m
+          environment:
+            IMAGE: << parameters.image >>
+          command: |
+            [ -n "$IMAGE" ] || { echo "no image parameter: the setup workflow sets it"; exit 1; }
+            repo=${IMAGE%%:*}; tag=${IMAGE#*:}
+            # The image is public: without the context (a fork's pull request), ask anonymously.
+            set --
+            [ -z "${DOCKERHUB_USER:-}" ] || set -- -u "$DOCKERHUB_USER:$DOCKERHUB_TOKEN"
+            for attempt in $(seq 1 100); do
+              curl -fsS -o /tmp/token.json "$@" \
+                "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$repo:pull" \
+                || { echo "Docker Hub refused the docker-hub context's DOCKERHUB_USER and DOCKERHUB_TOKEN"; exit 1; }
+              token=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])' < /tmp/token.json)
+              status=$(curl -sS -o /dev/null -w '%{http_code}' -I -H "Authorization: Bearer $token" \
+                -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+                "https://registry-1.docker.io/v2/$repo/manifests/$tag")
+              case $status in
+                200) echo "$IMAGE is on Docker Hub"; exit 0 ;;
+                404)
+                  # In the script's text: a machine executor's environment
+                # doesn't hand the boolean over as "true".
+                if [ "<< pipeline.parameters.build-image >>" = true ]; then
+                    echo "$IMAGE is not on Docker Hub yet; the build-image workflow is making it ($attempt)"
+                    sleep 30
+                  else
+                    echo "$IMAGE is not on Docker Hub. It is built when a push changes its Dockerfile; rerun the build-image workflow or push a change there."
+                    exit 1
+                  fi ;;
+                *) echo "Docker Hub answered $status for $IMAGE"; exit 1 ;;
+              esac
+            done
+            echo "gave up waiting for $IMAGE"; exit 1
+
   passed:
     parameters:
       check:
@@ -266,38 +313,6 @@ jobs:
   # same pipeline, so wait for it; otherwise a missing image is an error.
   image-ready:
     executor: tools
-    environment:
-      IMAGE: << pipeline.parameters.image >>
-      IMAGE_BUILDING: << pipeline.parameters.build-image >>
     steps:
-      - run:
-          name: Wait for << pipeline.parameters.image >>
-          no_output_timeout: 60m
-          command: |
-            [ -n "$IMAGE" ] || { echo "no image parameter: the setup workflow sets it"; exit 1; }
-            repo=${IMAGE%%:*}; tag=${IMAGE#*:}
-            # The image is public: without the context (a fork's pull request), ask anonymously.
-            set --
-            [ -z "${DOCKERHUB_USER:-}" ] || set -- -u "$DOCKERHUB_USER:$DOCKERHUB_TOKEN"
-            for attempt in $(seq 1 100); do
-              curl -fsS -o /tmp/token.json "$@" \
-                "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$repo:pull" \
-                || { echo "Docker Hub refused the docker-hub context's DOCKERHUB_USER and DOCKERHUB_TOKEN"; exit 1; }
-              token=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])' < /tmp/token.json)
-              status=$(curl -sS -o /dev/null -w '%{http_code}' -I -H "Authorization: Bearer $token" \
-                -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
-                "https://registry-1.docker.io/v2/$repo/manifests/$tag")
-              case $status in
-                200) echo "$IMAGE is on Docker Hub"; exit 0 ;;
-                404)
-                  if [ "$IMAGE_BUILDING" = true ]; then
-                    echo "$IMAGE is not on Docker Hub yet; the build-image workflow is making it ($attempt)"
-                    sleep 30
-                  else
-                    echo "$IMAGE is not on Docker Hub. It is built when a push changes utils/ci/Dockerfile; rerun that workflow or push a change there."
-                    exit 1
-                  fi ;;
-                *) echo "Docker Hub answered $status for $IMAGE"; exit 1 ;;
-              esac
-            done
-            echo "gave up waiting for $IMAGE"; exit 1
+      - wait-for-image:
+          image: << pipeline.parameters.image >>
