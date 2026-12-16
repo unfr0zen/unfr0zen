@@ -446,6 +446,13 @@ impl Bridge {
                 "temperature",
             );
         }
+        if self.sensor.get().is_some() {
+            // An offset: without the temperature class, which would convert
+            // it as a temperature, 32 °F apart.
+            let (min, max) = crate::sensor::calibration::RANGE.into_inner();
+            let (min, max) = (f64::from(min) / 10.0, f64::from(max) / 10.0);
+            number_entity(&mut add, "temperature_calibration", "Temperature calibration", min, max, 0.1, "°C", "");
+        }
         // The temperature lock: on once a PIN is set, and the range it keeps
         // the setpoint in (low and high the same keep one temperature).
         sw(&mut add, "temperature_lock", "Temperature lock", "mdi:lock");

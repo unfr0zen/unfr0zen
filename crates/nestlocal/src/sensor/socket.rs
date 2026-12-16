@@ -13,18 +13,22 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy)]
 struct Reading {
     tenths: i16,
+    /// When the reading was taken; none for the introduction.
     at: Option<Duration>,
+    /// The calibrated backplate's, not the thermometer's.
+    calibrated: bool,
 }
 
 fn due(sensor: &Sensor, now: Duration) -> Option<Reading> {
     let state = sensor.state.lock().unwrap();
-    if let Some(tenths) = sensor.fresh(&state, now) {
+    if let Some((tenths, calibrated)) = sensor.beacon_reading(&state, now) {
         if state.pending || state.last_beacon.is_none_or(|at| now.saturating_sub(at) >= REPEAT) {
-            return Some(Reading { tenths, at: state.reading.map(|(_, at)| at) });
+            let taken = if calibrated { state.calibration } else { state.reading };
+            return Some(Reading { tenths, at: taken.map(|(_, at)| at), calibrated });
         }
-    } else if state.reading.is_none() && !state.introduced {
+    } else if state.reading.is_none() && state.calibration.is_none() && !state.introduced {
         let tenths = sensor.introduction.get().and_then(|temperature| temperature()).and_then(beacon::tenths)?;
-        return Some(Reading { tenths, at: None });
+        return Some(Reading { tenths, at: None, calibrated: false });
     }
     None
 }
@@ -53,7 +57,14 @@ fn delivered(sensor: &Sensor, reading: Reading, now: Duration) {
     let mut state = sensor.state.lock().unwrap();
     if let Some(at) = reading.at {
         state.last_beacon = Some(now);
-        if state.reading == Some((reading.tenths, at)) {
+        state.beacon_calibrated = reading.calibrated;
+        // The calibration is taken again every minute, its value unchanged.
+        let current = if reading.calibrated {
+            state.calibration.is_some_and(|(tenths, _)| tenths == reading.tenths)
+        } else {
+            state.reading == Some((reading.tenths, at))
+        };
+        if current {
             state.pending = false;
         }
     } else {

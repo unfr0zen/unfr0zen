@@ -44,6 +44,7 @@
                 <li><a href="#thread">Matter over Thread</a></li>
                 <li><a href="#zigbee">Zigbee</a></li>
                 <li><a href="#external-temperature">External temperature</a></li>
+                <li><a href="#temperature-calibration">Temperature calibration</a></li>
                 <li><a href="#schedules">Schedules in Home Assistant</a></li>
                 <li><a href="#options">Other options</a></li>
                 <li><a href="#backup">Backup &amp; restore</a></li>
@@ -288,6 +289,14 @@ data:
                 <li>While the thermostat uses the external temperature, it reports that reading as its current temperature over MQTT, Zigbee and Matter.</li>
                 <li>Home Assistant shows <b>External temperature</b>, the reading while it counts, and <b>Temperature source</b>, <code>external</code>, <code>sensor</code> (a paired Nest sensor), or <code>backplate</code>. Zigbee2MQTT reads all three sources from the temperature sensor endpoint. On Matter both are selects: Temperature source shows the source, and choosing the other one is refused.</li>
                 <li>Installing again without the option removes the sensor from the thermostat, its Sensors menu entry included, and undoes the gen 1 and 2 input patch or restores the gen 3 Bluetooth setting.</li>
+            </ul>
+
+            <h3 id="temperature-calibration">Temperature calibration</h3>
+            <p>If the thermostat reads a little high or low, set an offset of −5 to +5 °C, in steps of 0.1 °C. The thermostat then shows the corrected temperature and regulates from it, and so do MQTT, Zigbee and Matter. It needs the external temperature option: the virtual sensor carries the corrected reading to the thermostat.</p>
+            <ul>
+                <li><b>Where to set it.</b> Home Assistant shows <b>Temperature calibration</b> on the thermostat's device, over MQTT and Zigbee2MQTT (after you Reconfigure the thermostat with the updated converter). Over Matter, a controller sets the Thermostat cluster's LocalTemperatureCalibration. All three set the same offset, which the thermostat keeps through restarts.</li>
+                <li><b>It corrects the thermostat's own sensor.</b> While your thermometer's readings count, the thermostat regulates from them, uncorrected, and goes back to its corrected sensor when they stop. A paired Nest Temperature Sensor you selected stays selected. <b>Backplate temperature</b> keeps showing the uncorrected reading.</li>
+                <li>The Sensors menu shows the virtual sensor selected while the correction applies. Choosing the backplate there uses the uncorrected reading until nlclient restarts. Setting the offset to 0 goes back to the backplate at once.</li>
             </ul>
 
             <h3 id="paired-sensors">Paired Nest Temperature Sensors</h3>

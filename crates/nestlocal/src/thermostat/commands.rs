@@ -745,6 +745,18 @@ impl Bridge {
                 Ok(None)
             }
 
+            // Not a bucket: the backplate's offset, carried by the stand-in
+            // sensor (sensor/calibration.rs).
+            "temperature_calibration" => {
+                let Some(sensor) = self.sensor.get() else {
+                    return Err("this unit runs without -external-temperature".into());
+                };
+                let tenths = crate::sensor::calibration::parse(arg)?;
+                sensor.set_offset(tenths)?;
+                crate::sensor::calibration::apply(sensor, &self.store, &self.serial);
+                Ok(None)
+            }
+
             // Not a bucket: a motion report on the backplate UART (motion.rs).
             // OFF does nothing, for On/Off endpoints.
             "motion" => {

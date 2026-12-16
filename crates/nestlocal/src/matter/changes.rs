@@ -14,7 +14,8 @@
 //! (on its own endpoint), Battery (on the root endpoint)
 //! device.battery_level, Thermostat's LocalTemperature the state's
 //! current_temperature, its occupied setpoints the state's target, target_low
-//! and target_high, its ThermostatRunningState the state's action,
+//! and target_high, its LocalTemperatureCalibration the state's
+//! temperature_calibration, its ThermostatRunningState the state's action,
 //! fan_running, heat_stage_2 and cool_stage_2, Fan's PercentCurrent
 //! fan_running, and ExternalTemperature the stand-in sensor's reading. The
 //! shared bucket's setpoints and relays reach the clusters through the state
@@ -108,9 +109,12 @@ struct Sensed {
 /// rounded backplate_temperature), and shows the regulating sensor's
 /// temperature as current_temperature.
 fn state_field(field: &str) -> Option<Vec<Path>> {
-    use thermostat_cluster::AttributeId::{OccupiedCoolingSetpoint, OccupiedHeatingSetpoint, ThermostatRunningState};
+    use thermostat_cluster::AttributeId::{
+        LocalTemperatureCalibration, OccupiedCoolingSetpoint, OccupiedHeatingSetpoint, ThermostatRunningState,
+    };
     match field {
         "current_temperature" => Some(vec![local_temperature()]),
+        "temperature_calibration" => Some(vec![thermostat_attr(LocalTemperatureCalibration)]),
         "backplate_temperature" => Some(vec![Path::Cluster(BACKPLATE, Backplate::CLUSTER.id)]),
         "current_humidity" | "battery_level" | "battery" | "leaf" | "time_to_target" => Some(vec![]),
         // Either setpoint moves the other when the dead band keeps them apart.
@@ -461,6 +465,16 @@ mod tests {
     }
 
     #[test]
+    fn a_new_calibration_reaches_its_attribute() {
+        use thermostat_cluster::AttributeId::LocalTemperatureCalibration;
+        let mut before = base();
+        before.state.insert("temperature_calibration".into(), 0.into());
+        let mut now = before.clone();
+        now.state.insert("temperature_calibration".into(), (-1.5).into());
+        assert_eq!(before.changes(&now, "S"), Changed::Paths(vec![thermostat_attr(LocalTemperatureCalibration)]));
+    }
+
+    #[test]
     fn the_external_sensor_reaches_its_endpoint_and_a_new_source_everything() {
         let mut now = base();
         now.external = Some(22.3);
@@ -601,6 +615,7 @@ mod tests {
             ("\"backplate_temperature\"".into(), &["impl temperature_measurement::ClusterHandler for Backplate"]),
             ("\"battery_level\"".into(), &["impl power_source::ClusterHandler for Battery"]),
             ("\"current_temperature\"".into(), THERMOSTAT_READS),
+            ("\"temperature_calibration\"".into(), THERMOSTAT_READS),
             // The state's copy of battery_level: read by no cluster.
             ("\"battery\"".into(), NO_CLUSTER),
             ("external_reading()".into(), &["impl mode_select::ClusterHandler for ExternalTemperature"]),
