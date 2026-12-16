@@ -7,9 +7,25 @@ import { runInNewContext } from "node:vm";
 const source = readFileSync(new URL("./nest-learning-thermostat.mjs", import.meta.url), "utf8")
   .replace(/^import .*;\n/gm, "")
   .replace("export default [definition, gen2];", "[definition, gen2];");
+// fz.thermostat as zhc reports the last setpoint change: its names, the
+// source "externally" and the time as a local-time string.
+const thermostat = {
+  cluster: "hvacThermostat",
+  type: ["attributeReport", "readResponse"],
+  convert: (_model, msg) => {
+    const result = {};
+    const { setpointChangeSource: source, setpointChangeAmount: amount } = msg.data;
+    if (source !== undefined) result.setpoint_change_source = { 0: "manual", 1: "schedule", 2: "externally" }[source];
+    if (amount !== undefined) result.setpoint_change_amount = amount / 100;
+    if (msg.data.setpointChangeSourceTimeStamp !== undefined) {
+      result.setpoint_change_source_timestamp = "2000-01-01T01:00:00";
+    }
+    return result;
+  },
+};
 const [definition] = runInNewContext(source, {
   exposes: { presets: {}, access: {} },
-  fz: {},
+  fz: { thermostat },
   tz: {},
   logger: { debug() {} },
   isDummyDevice: () => true,
@@ -145,6 +161,40 @@ test("hold expiry reads Nest's manufacturer attribute and converts its epoch", a
   );
   assert.equal(converter.convert(null, { data: { 61440: 3600 } }).hold_until, 946688400);
   assert.equal(converter.convert(null, { data: { 61440: 0xffffffff } }).hold_until, 0);
+});
+
+test("the last setpoint change takes nestlocal's MQTT names, values and epoch", async () => {
+  // Zigbee2MQTT merges the converters' results in their order.
+  const report = (data) => {
+    const state = {};
+    for (const c of definition.fromZigbee.filter((c) => c?.cluster === "hvacThermostat")) {
+      Object.assign(state, c.convert(null, { data }));
+    }
+    return state;
+  };
+  assert.equal(definition.fromZigbee[0], thermostat, "fz.thermostat runs first");
+  const data = { setpointChangeSource: 2, setpointChangeAmount: -50, setpointChangeSourceTimeStamp: 3600 };
+  assert.deepEqual(report(data), {
+    setpoint_change_source: "external",
+    setpoint_change_amount: -0.5,
+    setpoint_change_time: 946688400,
+    setpoint_change_source_timestamp: undefined,
+  });
+  const none = { setpointChangeSource: 0, setpointChangeAmount: -0x8000, setpointChangeSourceTimeStamp: 0 };
+  assert.deepEqual(report(none), {
+    setpoint_change_source: "manual",
+    setpoint_change_amount: null,
+    setpoint_change_time: null,
+    setpoint_change_source_timestamp: undefined,
+  });
+  assert.deepEqual(report({ setpointChangeSource: 1 }), { setpoint_change_source: "schedule" });
+  const requests = [];
+  await writer("setpoint_change_time").convertGet(
+    { read: async (...args) => requests.push(args) },
+    "setpoint_change_time",
+  );
+  assert.equal(requests[0][0], "hvacThermostat");
+  assert.deepEqual([...requests[0][1]], ["setpointChangeSourceTimeStamp"]);
 });
 
 test("reports expose schedule, hold and remembered duration independently", () => {

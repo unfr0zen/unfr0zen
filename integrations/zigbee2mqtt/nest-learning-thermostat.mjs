@@ -351,6 +351,13 @@ const SCHEDULE = 0x01;
 const ECONOMY = 0x04;
 // Nest manufacturer attribute on Thermostat: UTCTime, 0xFFFFFFFF when not held.
 const HOLD_EXPIRY = 0xf000;
+// The last setpoint change's fields, by the standard attributes they are.
+const SETPOINT_CHANGE = {
+  setpoint_change_source: "setpointChangeSource",
+  setpoint_change_amount: "setpointChangeAmount",
+  setpoint_change_time: "setpointChangeSourceTimeStamp",
+};
+const SETPOINT_CHANGE_SOURCES = ["manual", "schedule", "external"];
 // Weekly schedule days, from Monday as heating_times names them; the ZCL
 // day bit of each is bit 0 Sunday to bit 6 Saturday.
 const WEEK = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
@@ -693,6 +700,29 @@ const nest = {
       }
       if (msg.data[HOLD_EXPIRY] !== undefined) {
         state.hold_until = msg.data[HOLD_EXPIRY] === 0xffffffff ? 0 : msg.data[HOLD_EXPIRY] + ZIGBEE_EPOCH;
+      }
+      return state;
+    },
+  },
+  // The last setpoint change, under nestlocal's MQTT names: after
+  // fz.thermostat, whose names and values for it differ, and whose
+  // local-time setpoint_change_source_timestamp it clears.
+  setpoint_change: {
+    cluster: "hvacThermostat",
+    type: ["attributeReport", "readResponse"],
+    convert: (model, msg) => {
+      const state = {};
+      const { setpointChangeSource: source, setpointChangeAmount: amount } = msg.data;
+      const time = msg.data.setpointChangeSourceTimeStamp;
+      if (source !== undefined) {
+        state.setpoint_change_source = SETPOINT_CHANGE_SOURCES[source] ?? null;
+      }
+      if (amount !== undefined) {
+        state.setpoint_change_amount = amount === -0x8000 ? null : amount / 100;
+      }
+      if (time !== undefined) {
+        state.setpoint_change_time = time === 0 || time === 0xffffffff ? null : time + ZIGBEE_EPOCH;
+        state.setpoint_change_source_timestamp = undefined;
       }
       return state;
     },
@@ -1063,6 +1093,12 @@ const set = {
     key: ["hold_until"],
     convertGet: async (entity) => {
       await entity.read("hvacThermostat", [HOLD_EXPIRY], { manufacturerCode: NEST_LABS });
+    },
+  },
+  setpoint_change: {
+    key: Object.keys(SETPOINT_CHANGE),
+    convertGet: async (entity, key) => {
+      await entity.read("hvacThermostat", [SETPOINT_CHANGE[key]]);
     },
   },
   hold: {
@@ -1567,6 +1603,7 @@ const definition = {
     fz.hvac_user_interface,
     nest.preset,
     nest.hold,
+    nest.setpoint_change,
     nest.schedule_mode,
     nest.heating_times,
     nest.hot_water_times,
@@ -1606,6 +1643,7 @@ const definition = {
     set.schedule_enabled,
     set.hold,
     set.hold_until,
+    set.setpoint_change,
     set.outputs,
     set.heat_pump,
     set.temperature_lock,
@@ -1919,6 +1957,23 @@ const definition = {
         .withLabel("Hold until")
         .withUnit("s")
         .withDescription("Hold expiry as Unix seconds; 0 when no timed hold is active"),
+      e
+        .enum("setpoint_change_source", ea.STATE_GET, ["manual", "schedule", "external"])
+        .withLabel("Setpoint change source")
+        .withCategory("diagnostic")
+        .withDescription("Where the last setpoint change came from: the unit, its schedule, or a controller"),
+      e
+        .numeric("setpoint_change_amount", ea.STATE_GET)
+        .withLabel("Setpoint change amount")
+        .withUnit("°C")
+        .withCategory("diagnostic")
+        .withDescription("The last setpoint change: the new setpoint less the previous one"),
+      e
+        .numeric("setpoint_change_time", ea.STATE_GET)
+        .withLabel("Setpoint change time")
+        .withUnit("s")
+        .withCategory("diagnostic")
+        .withDescription("The last setpoint change's time as Unix seconds"),
     );
     if (has(device, HOT_WATER_BOOST)) {
       result.push(
@@ -2195,6 +2250,12 @@ const definition = {
       .getEndpoint(THERMOSTAT)
       .read("hvacThermostat", [HOLD_EXPIRY], { manufacturerCode: NEST_LABS })
       .catch((error) => logger.debug(`Hold expiry read: ${error}`, "zhc:nest"));
+    // The unit reports the last setpoint change unasked; firmware without
+    // it refuses the read.
+    await device
+      .getEndpoint(THERMOSTAT)
+      .read("hvacThermostat", Object.values(SETPOINT_CHANGE))
+      .catch((error) => logger.debug(`Setpoint change read: ${error}`, "zhc:nest"));
     await report(THERMOSTAT, "hvacFanCtrl", ["fanMode"]);
     await report(THERMOSTAT, "hvacUserInterfaceCfg", ["tempDisplayMode", "keypadLockout"]);
     await report(THERMOSTAT, "msRelativeHumidity", ["measuredValue"]);
