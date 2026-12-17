@@ -9,7 +9,6 @@ use std::sync::Arc;
 use rs_matter::dm::clusters::decl::{
     bridged_device_basic_information as bridged, power_source, temperature_measurement,
 };
-use rs_matter::dm::clusters::desc::PartsMatcher;
 use rs_matter::dm::{ArrayAttributeRead, Cluster, Dataver, EndptId, InvokeContext, ReadContext};
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::tlv::{Nullable, TLVBuilderParent, ToTLVArrayBuilder, ToTLVBuilder, Utf8StrBuilder};
@@ -19,7 +18,7 @@ use super::Nest;
 use crate::thermostat::bridge::PairedSensor;
 
 pub const AGGREGATOR: u16 = 100;
-const LAST: u16 = AGGREGATOR + 254;
+pub const LAST: u16 = AGGREGATOR + 254;
 
 /// The sensors' endpoints, ascending: those of sensors gone since stay,
 /// unreachable, until nestlocal restarts.
@@ -32,19 +31,6 @@ pub fn sensor(nest: &Nest, endpoint: EndptId) -> Option<PairedSensor> {
     let slot = u8::try_from(endpoint.checked_sub(AGGREGATOR)?).ok()?;
     nest.bridge.paired_sensor_slots().into_iter().find(|(s, _)| *s == slot).map(|(_, sensor)| sensor)
 }
-
-/// Descriptor's PartsList on every endpoint but the root: the sensors'
-/// endpoints on the aggregator, none elsewhere.
-#[derive(Debug)]
-pub struct Parts;
-
-impl PartsMatcher for Parts {
-    fn matches(&self, our_endpoint: EndptId, endpoint: EndptId) -> bool {
-        our_endpoint == AGGREGATOR && (AGGREGATOR + 1..=LAST).contains(&endpoint)
-    }
-}
-
-pub static PARTS: Parts = Parts;
 
 fn found(sensor: Option<PairedSensor>) -> Result<PairedSensor, Error> {
     sensor.ok_or_else(|| ErrorCode::EndpointNotFound.into())

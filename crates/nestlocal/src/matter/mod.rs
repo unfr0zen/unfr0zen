@@ -569,6 +569,8 @@ fn note_shape<S: rs_matter::persist::KvBlobStoreAccess>(
     // The switches' Groups, Scenes Management and On/Off Lighting feature,
     // and the fan's Groups.
     now.push_str(" groups-scenes:1");
+    // Controllers need to reread PartsList even when the endpoint IDs stay the same.
+    now.push_str(" composition:1");
     // The root endpoint's Time Synchronization cluster has the TimeZone
     // feature: SetTimeZone and its attributes.
     now.push_str(" time-zone:1");
@@ -1139,6 +1141,27 @@ fn endpoint_names(switches: &[Switch]) -> Vec<(u16, &'static str)> {
     names
 }
 
+/// Descriptor filters the served endpoints through this matcher. The root's
+/// own handler lists every non-root endpoint, including these children.
+#[derive(Debug)]
+struct Parts;
+
+impl desc::PartsMatcher for Parts {
+    fn matches(&self, parent: u16, endpoint: u16) -> bool {
+        use extras::*;
+        match parent {
+            THERMOSTAT => matches!(endpoint,
+                BACKPLATE | FAN..=TEMPERATURE_SOURCE | PAIRED_SENSOR | SWITCHES..HOT_WATER_SWITCHES
+                | FAN_SCHEDULE..=HOLD_DURATION | MOTION..=MOTION_SENSOR | HEAT_BAND | COOL_BAND
+                | TRUE_RADIANT | RADIANT_DURATION | LIVE_SUPPLY_LIMIT
+            ),
+            water_heater::WATER_HEATER => matches!(endpoint, HOT_WATER_SWITCHES..=HOT_WATER_BOOST | DHW_TARGET),
+            sensors::AGGREGATOR => (sensors::AGGREGATOR + 1..=sensors::LAST).contains(&endpoint),
+            _ => false,
+        }
+    }
+}
+
 /// The node's endpoints, ascending.
 fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'static>> {
     let Shape { has_fan, equipment, hot_water, switches, themes, paired, heat_pump, bands, boiler, sensors } = shape;
@@ -1473,7 +1496,7 @@ fn data_model<'a>(
             )
             .chain(
                 |e, c| e != 0 && c == desc::DescHandler::CLUSTER.id,
-                Async(desc::DescHandler::new_matching(Dataver::new_rand(&mut rand), &sensors::PARTS).adapt()),
+                Async(desc::DescHandler::new_matching(Dataver::new_rand(&mut rand), &Parts).adapt()),
             )
             .chain(|e, c| e != 0 && c == identify::CLUSTER.id, Async(identify::HandlerAdaptor(identify)))
             .chain(
@@ -2232,6 +2255,32 @@ mod tests {
     }
 
     #[test]
+    fn settings_belong_to_the_thermostat_or_water_heater_but_not_both() {
+        use desc::PartsMatcher;
+        let unit = nest(
+            crate::fields! {"has_hot_water_control" => true, "has_fan" => true},
+            crate::fields! {"can_heat" => true},
+        );
+        let mut shape = Shape::of(&unit);
+        shape.boiler.dhw_target = true;
+        let ids = shape.endpoints(false, true);
+        let parts = |parent| ids.iter().copied().filter(|&id| Parts.matches(parent, id)).collect::<Vec<_>>();
+        assert_eq!(parts(water_heater::WATER_HEATER), [30, 31, 32, 77]);
+        let thermostat = parts(THERMOSTAT);
+        for id in [2, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 40, 41, 42, 43, 44, 45, 58] {
+            assert!(thermostat.contains(&id), "missing {id}");
+        }
+        for id in [1, 8, 30, 31, 32, 46, 47, 48, 49, 50, 59, 60, 77] {
+            assert!(!thermostat.contains(&id), "unexpected {id}");
+        }
+        for &id in &ids {
+            if ![0, THERMOSTAT, water_heater::WATER_HEATER].contains(&id) {
+                assert!(parts(id).is_empty(), "unexpected parent {id}");
+            }
+        }
+    }
+
+    #[test]
     fn each_paired_sensor_is_a_bridged_device_on_its_slots_endpoint() {
         use crate::sensor::paired::offer;
         use rs_matter::dm::clusters::desc::PartsMatcher;
@@ -2247,11 +2296,11 @@ mod tests {
         assert!(hall.clusters.iter().any(|c| c.id == sensors::Info::CLUSTER.id));
         assert_eq!(sensors::sensor(&unit, 102).unwrap().label, "Office");
         // The parts of every endpoint but the root's, whose handler lists them all.
-        assert!(sensors::PARTS.matches(sensors::AGGREGATOR, 101));
-        assert!(!sensors::PARTS.matches(sensors::AGGREGATOR, extras::BACKPLATE));
-        assert!(!sensors::PARTS.matches(sensors::AGGREGATOR, sensors::AGGREGATOR));
-        assert!(!sensors::PARTS.matches(THERMOSTAT, 101), "only the aggregator has parts");
-        assert!(!sensors::PARTS.matches(101, 102));
+        assert!(Parts.matches(sensors::AGGREGATOR, 101));
+        assert!(!Parts.matches(sensors::AGGREGATOR, extras::BACKPLATE));
+        assert!(!Parts.matches(sensors::AGGREGATOR, sensors::AGGREGATOR));
+        assert!(!Parts.matches(THERMOSTAT, 101), "bridged sensors belong to the aggregator");
+        assert!(!Parts.matches(101, 102));
         // A sensor gone keeps its endpoint, unreachable, and the next one still grows the node.
         offer(&unit.bridge, &[("18B4300000000002", "Office")]);
         let without = Shape::of(&unit);
