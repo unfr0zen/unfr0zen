@@ -18,6 +18,33 @@ use crate::engine::display::{Geometry, Step};
 use crate::engine::paint::{perspective_weights, Align, Baseline, Color, Painter, TextStyle};
 use crate::engine::typeset;
 
+/// The Vivante sampler can read 4-pixel-aligned tile rows after wake while
+/// the texture uses 16. Only widen textures where the two pitches differ.
+fn texture_width(width: usize) -> usize {
+    let pitch = width.next_multiple_of(16);
+    if width.next_multiple_of(4) == pitch {
+        width
+    } else {
+        pitch
+    }
+}
+
+/// Horizontal texture coordinate at the right edge of the visible pixels.
+fn right_u(width: usize) -> f32 {
+    width as f32 / texture_width(width) as f32
+}
+
+fn run_pixels(alpha: &[u8], width: usize) -> Vec<RGBA8> {
+    let stride = texture_width(width);
+    let mut pixels = Vec::with_capacity(alpha.len() / width * stride);
+    for row in alpha.chunks_exact(width) {
+        pixels.extend(row.iter().map(|&a| RGBA8::new(a, a, a, a)));
+        // Preserve CLAMP_TO_EDGE under linear filtering at fractional positions.
+        pixels.extend(std::iter::repeat_n(pixels[pixels.len() - 1], stride - width));
+    }
+    pixels
+}
+
 /// A canvas and what it has loaded for the current theme.
 pub struct Renderer {
     pub canvas: Canvas<OpenGl>,
@@ -583,10 +610,13 @@ impl GpuPainter<'_> {
             }
             let image = (run.width > 0 && run.height > 0)
                 .then(|| {
-                    let pixels: Vec<RGBA8> = run.alpha.iter().map(|&a| RGBA8::new(a, a, a, a)).collect();
+                    let pixels = run_pixels(&run.alpha, run.width);
                     self.r
                         .canvas
-                        .create_image(Img::new(pixels.as_slice(), run.width, run.height), ImageFlags::PREMULTIPLIED)
+                        .create_image(
+                            Img::new(pixels.as_slice(), texture_width(run.width), run.height),
+                            ImageFlags::PREMULTIPLIED,
+                        )
                         .ok()
                 })
                 .flatten();
@@ -649,13 +679,14 @@ impl GpuPainter<'_> {
         let snap = |v: f32| if style.snap { (v * scale).round() / scale } else { v };
         let (ox, oy) = (snap(x) + run.left as f32 / scale, snap(baseline) - run.top as f32 / scale);
         let (w, h) = (run.width as f32 / scale, run.height as f32 / scale);
-        let corners = [(ox, oy, 0.0, 0.0), (ox + w, oy, 1.0, 0.0), (ox + w, oy + h, 1.0, 1.0), (ox, oy + h, 0.0, 1.0)];
+        let u = right_u(run.width);
+        let corners = [(ox, oy, 0.0, 0.0), (ox + w, oy, u, 0.0), (ox + w, oy + h, u, 1.0), (ox, oy + h, 0.0, 1.0)];
         if self.quad(image, &corners, color, false) {
             return;
         }
         let mut shape = Shape::new();
         shape.rect(ox, oy, w, h);
-        let mut paint = Paint::image_tint(image, ox, oy, w, h, 0.0, rgba(color));
+        let mut paint = Paint::image_tint(image, ox, oy, w / u, h, 0.0, rgba(color));
         paint.set_anti_alias(false);
         self.fill(&shape, &paint);
     }
@@ -1023,20 +1054,21 @@ impl Painter for GpuPainter<'_> {
             }
             _ => {}
         }
+        let stride = texture_width(pixels.0);
         let image = match self.r.layers.get(name) {
             Some(l) => l.image,
             None => self
                 .r
                 .canvas
                 .create_image_empty(
-                    pixels.0,
+                    stride,
                     pixels.1,
                     PixelFormat::Rgba8,
                     ImageFlags::FLIP_Y | ImageFlags::PREMULTIPLIED,
                 )
                 .map_err(|e| format!("layer {name}: {e:?}"))?,
         };
-        let (pw, ph) = (pixels.0 as u32, pixels.1 as u32);
+        let (pw, ph) = (stride as u32, pixels.1 as u32);
         if key == name {
             trace!("paint: layer {name} drawn, {pw}x{ph} pixels");
         } else {
@@ -1080,7 +1112,8 @@ impl Painter for GpuPainter<'_> {
         };
         let ((w, h), image, opaque) = (layer.size, layer.image, layer.opaque);
         // Layers are drawn upside down in their textures (FLIP_Y).
-        let corner = |x: f32, y: f32| (x, y, x / w, 1.0 - y / h);
+        let u = right_u(layer.pixels.0);
+        let corner = |x: f32, y: f32| (x, y, x / w * u, 1.0 - y / h);
         let corners: Vec<_> = match clip {
             Some(points) => points.iter().map(|&(x, y)| corner(x, y)).collect(),
             None => vec![corner(0.0, 0.0), corner(w, 0.0), corner(w, h), corner(0.0, h)],
@@ -1088,7 +1121,7 @@ impl Painter for GpuPainter<'_> {
         if corners.len() <= 16 && self.quad(image, &corners, tint, opaque) {
             return Ok(());
         }
-        let mut paint = Paint::image_tint(image, 0.0, 0.0, w, h, 0.0, rgba(tint));
+        let mut paint = Paint::image_tint(image, 0.0, 0.0, w / u, h, 0.0, rgba(tint));
         // The layer carries its own soft edges; clips fall between its marks.
         paint.set_anti_alias(false);
         let mut shape = Shape::new();
@@ -1114,6 +1147,7 @@ impl Painter for GpuPainter<'_> {
             return Err(format!("no layer {name}"));
         };
         let ((w, h), image, opaque) = (layer.size, layer.image, layer.opaque);
+        let u = right_u(layer.pixels.0);
         let texture = match self.r.quads {
             Some(_) if self.target != RenderTarget::Image(image) => self.r.canvas.get_native_texture(image).ok(),
             _ => None,
@@ -1146,7 +1180,7 @@ impl Painter for GpuPainter<'_> {
         let device = corners.map(|(x, y)| transform.transform_point(x, y));
         let q = perspective_weights(&device);
         // Layers are drawn upside down in their textures (FLIP_Y).
-        let uv = [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)];
+        let uv = [(0.0, 1.0), (u, 1.0), (u, 0.0), (0.0, 0.0)];
         let points: [[f32; 5]; 4] =
             std::array::from_fn(|i| [device[i].0, device[i].1, uv[i].0 * q[i], uv[i].1 * q[i], q[i]]);
         let a = self.alpha.last().copied().unwrap_or(1.0);
@@ -1156,5 +1190,34 @@ impl Painter for GpuPainter<'_> {
         self.r.shapes += 1;
         self.r.painting += started.elapsed();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_tile_rows_have_the_same_pitch_at_both_sampler_alignments() {
+        for width in [12, 20, 44, 46, 64, 70, 207, 480] {
+            let stored = texture_width(width);
+            assert!(stored >= width);
+            assert_eq!(right_u(width) * stored as f32, width as f32);
+            assert_eq!(stored.next_multiple_of(4), stored.next_multiple_of(16), "width {width}");
+        }
+    }
+
+    #[test]
+    fn text_rows_keep_their_pixels_when_the_sampler_alignment_changes() {
+        let width = 70;
+        let alpha: Vec<_> = (0..width * 21).map(|i| i as u8).collect();
+        let pixels = run_pixels(&alpha, width);
+        let stride = texture_width(width);
+        assert_eq!(pixels.len(), stride * 21);
+        for (src, row) in alpha.chunks_exact(width).zip(pixels.chunks_exact(stride)) {
+            assert_eq!(&row[..width].iter().map(|p| p.a).collect::<Vec<_>>(), src);
+            assert!(row[width..].iter().all(|p| p.a == src[width - 1]));
+        }
+        assert_eq!(stride, 80);
     }
 }
