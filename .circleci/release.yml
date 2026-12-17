@@ -177,6 +177,9 @@ workflows:
           requires: [recovery, j49, j49-kernel, diamond-xloader, zbwake, radio, thread, doom, nlclient, nestlocal]
           context: docker-hub
           filters: *release-tags
+      - matter:
+          context: docker-hub
+          filters: *release-tags
       - app:
           matrix:
             parameters:
@@ -210,6 +213,7 @@ workflows:
               apply-reference,
               test,
               clippy,
+              matter,
               app-linux-x86_64,
               app-linux-arm64,
               app-linux-riscv64,

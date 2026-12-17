@@ -360,13 +360,21 @@ impl Bridge {
     /// them (a change it has yet to receive is left out). With
     /// using_wwn_boiler, shared has can_heat true, as the unit heats.
     pub fn buckets(&self) -> BTreeMap<String, Fields> {
+        self.buckets_written(&BTreeMap::new())
+    }
+
+    /// As `buckets`, except that a bucket `written` names reads as the
+    /// change it names left it, while the unit has yet to receive exactly
+    /// that change (its `Unconfirmed` revision).
+    pub fn buckets_written(&self, written: &BTreeMap<String, i64>) -> BTreeMap<String, Fields> {
         self.store
             .all()
             .into_iter()
             .filter_map(|o| {
                 let (typ, id) = o.key.split_once('.').unwrap_or((o.key.as_str(), ""));
                 (id == self.serial).then(|| {
-                    let mut value = o.shown().clone();
+                    let pending = o.unconfirmed.as_ref().is_some_and(|u| written.get(&o.key) == Some(&u.revision));
+                    let mut value = if pending { o.value.clone() } else { o.shown().clone() };
                     if self.wwn_boiler && typ == "shared" {
                         value.insert("can_heat".into(), true.into());
                     }

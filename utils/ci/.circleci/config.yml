@@ -1,14 +1,16 @@
 version: 2.1
 
-# The build image, from utils/ci/Dockerfile, on Docker Hub as
-# unfr0zen/unfr0zen-build for the jobs to run in. Built once per Dockerfile
-# and reused until it changes, so the rust base tag and the apt packages only
-# move when it is edited. Tagged by the first twelve hex digits of the
-# Dockerfile's SHA-256: each architecture builds natively on a machine of its
-# own, as <hash>-<uname -m>; the manifest job then joins the two under <hash>.
+# The images on Docker Hub: the build image, from utils/ci/Dockerfile, as
+# unfr0zen/unfr0zen-build for the jobs to run in, and the Matter test image,
+# from utils/ci/matter/Dockerfile, as unfr0zen/unfr0zen-matter for the matter
+# check. Each is built once per Dockerfile and reused until it changes, so the
+# base tags and the packages only move when it is edited. Tagged by the first
+# twelve hex digits of the Dockerfile's SHA-256: each architecture builds
+# natively on a machine of its own, as <hash>-<uname -m>; the manifest job
+# then joins the two under <hash>. An image already on Docker Hub is skipped.
 #
 # Run by .circleci/config.yml, which sets build-image when a push changes
-# utils/ci/Dockerfile; the build's image gate waits for the manifest meanwhile.
+# either Dockerfile; the jobs' image gates wait for the manifests meanwhile.
 
 parameters:
   build-image:
@@ -18,10 +20,13 @@ parameters:
 commands:
   # The Dockerfile's tag, for every step after.
   image-tag:
+    parameters:
+      dockerfile:
+        type: string
     steps:
       - run:
-          name: The build image's tag
-          command: echo "export TAG=$(sha256sum utils/ci/Dockerfile | cut -c1-12)" >> "$BASH_ENV"
+          name: The image's tag
+          command: echo "export TAG=$(sha256sum << parameters.dockerfile >> | cut -c1-12)" >> "$BASH_ENV"
 
   # Ends the job, successfully, when the tag is already on Docker Hub. Only a
   # missing tag means build; any other answer (auth, network) fails the job
@@ -70,14 +75,21 @@ jobs:
         enum: [x86_64, aarch64]
       resource_class:
         type: string
+      dockerfile:
+        type: string
+        default: utils/ci/Dockerfile
+      repo:
+        type: string
+        default: unfr0zen/unfr0zen-build
     machine:
       image: ubuntu-2404:current
     resource_class: << parameters.resource_class >>
     environment:
-      REPO: unfr0zen/unfr0zen-build
+      REPO: << parameters.repo >>
     steps:
       - checkout
-      - image-tag
+      - image-tag:
+          dockerfile: << parameters.dockerfile >>
       - skip-if-on-docker-hub:
           tag: $TAG-<< parameters.arch >>
       - docker-hub-login
@@ -87,22 +99,30 @@ jobs:
       # manifest job joins exactly one image per architecture.
       - run:
           name: Build and push the << parameters.arch >> image
-          no_output_timeout: 30m
+          no_output_timeout: 60m
           command: |
             [ "$(uname -m)" = << parameters.arch >> ] || { echo "this machine is $(uname -m), not << parameters.arch >>"; exit 1; }
             docker buildx build --tag "$REPO:$TAG-<< parameters.arch >>" \
-              --provenance=false --push - < utils/ci/Dockerfile
+              --provenance=false --push - < << parameters.dockerfile >>
 
   # The multi-architecture tag, from the two images' manifests.
   image-manifest:
+    parameters:
+      dockerfile:
+        type: string
+        default: utils/ci/Dockerfile
+      repo:
+        type: string
+        default: unfr0zen/unfr0zen-build
     machine:
       image: ubuntu-2404:current
     resource_class: medium
     environment:
-      REPO: unfr0zen/unfr0zen-build
+      REPO: << parameters.repo >>
     steps:
       - checkout
-      - image-tag
+      - image-tag:
+          dockerfile: << parameters.dockerfile >>
       - skip-if-on-docker-hub:
           tag: $TAG
       - docker-hub-login
@@ -132,5 +152,29 @@ workflows:
           filters: *on-tags-too
       - image-manifest:
           requires: [image-x86_64, image-aarch64]
+          context: docker-hub
+          filters: *on-tags-too
+      # CHIP's controller builds for long: the large classes.
+      - image:
+          name: matter-image-x86_64
+          arch: x86_64
+          resource_class: large
+          dockerfile: &matter-dockerfile utils/ci/matter/Dockerfile
+          repo: &matter-repo unfr0zen/unfr0zen-matter
+          context: docker-hub
+          filters: *on-tags-too
+      - image:
+          name: matter-image-aarch64
+          arch: aarch64
+          resource_class: arm.large
+          dockerfile: *matter-dockerfile
+          repo: *matter-repo
+          context: docker-hub
+          filters: *on-tags-too
+      - image-manifest:
+          name: matter-image-manifest
+          requires: [matter-image-x86_64, matter-image-aarch64]
+          dockerfile: *matter-dockerfile
+          repo: *matter-repo
           context: docker-hub
           filters: *on-tags-too

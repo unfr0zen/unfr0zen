@@ -20,6 +20,7 @@ mod ble;
 mod boiler;
 mod changes;
 mod extras;
+mod groups;
 mod netifs;
 mod netstore;
 mod ota;
@@ -27,6 +28,8 @@ mod pairing;
 mod schedules;
 mod sensors;
 mod srp;
+mod switch_scenes;
+mod switches;
 mod theme_deploy;
 mod thermostat;
 mod thread;
@@ -52,8 +55,10 @@ use rs_matter::dm::clusters::decl::{
     water_heater_management, water_heater_mode,
 };
 use rs_matter::dm::clusters::desc::{self, ClusterHandler as _};
+use rs_matter::dm::clusters::groups::GroupsHandler;
 use rs_matter::dm::clusters::identify::{self, IdentifyAction, IdentifyHandler, IdentifyHooks};
 use rs_matter::dm::clusters::ota_req::{ClusterHandler as _, OtaRequestorHandler};
+use rs_matter::dm::clusters::scenes::{self, ScenesHandler, ScenesState};
 use rs_matter::dm::clusters::time_sync::{ClusterHandler as _, TimeSyncHandler};
 // Every cluster's handler trait, for their CLUSTER constants.
 use rs_matter::dm::clusters::basic_info::BasicInfoConfig;
@@ -63,7 +68,6 @@ use rs_matter::dm::clusters::decl::fixed_label::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::illuminance_measurement::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::mode_select::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::occupancy_sensing::ClusterHandler as _;
-use rs_matter::dm::clusters::decl::on_off::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::power_source::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::relative_humidity_measurement::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::temperature_measurement::ClusterHandler as _;
@@ -125,9 +129,18 @@ pub fn check_passcode(passcode: u32) -> Result<(), String> {
 /// The unit as the cluster handlers see it.
 pub struct Nest {
     bridge: Arc<Bridge>,
+    /// The change each bucket a Matter write changed is at: until the unit
+    /// has that change, Matter reads the bucket as written, as a write's
+    /// success means. Otherwise Matter, like MQTT and Zigbee, reads what the
+    /// unit holds (`Bridge::buckets`).
+    written: std::sync::Mutex<std::collections::BTreeMap<String, i64>>,
 }
 
 impl Nest {
+    pub fn new(bridge: Arc<Bridge>) -> Self {
+        Self { bridge, written: Default::default() }
+    }
+
     /// The stand-in sensor's reading while it is fresh.
     pub fn external_reading(&self) -> Option<f64> {
         self.bridge.sensor.get().and_then(|sensor| sensor.reading())
@@ -147,7 +160,7 @@ impl Nest {
 
     /// The buckets and the computed state, as of now.
     pub fn view(&self) -> View {
-        let buckets = self.bridge.buckets();
+        let buckets = self.bridge.buckets_written(&self.written.lock().unwrap());
         let dev = buckets.get("device").cloned().unwrap_or_default();
         let sh = buckets.get("shared").cloned().unwrap_or_default();
         let state = self.bridge.state(&dev, &sh);
@@ -156,7 +169,9 @@ impl Nest {
 
     /// Runs a command, as MQTT's set/<name> would.
     pub fn apply(&self, name: &str, arg: &str) -> Result<(), String> {
-        self.bridge.apply("matter", name, arg)
+        let written = self.bridge.apply_written("matter", name, arg)?;
+        self.written.lock().unwrap().extend(written);
+        Ok(())
     }
 
     /// The unit's hot water schedule bucket, once nlclient has synced it.
@@ -278,7 +293,7 @@ pub fn start(settings: Settings, bridge: Arc<Bridge>) {
     THREAD_REQUIRED.store(settings.thread, std::sync::atomic::Ordering::SeqCst);
     let _ = log::set_logger(&LOG).map(|()| log::set_max_level(log::LevelFilter::Info));
     let spawned = std::thread::Builder::new().name("matter".into()).stack_size(16 << 20).spawn(move || {
-        let nest = Arc::new(Nest { bridge });
+        let nest = Arc::new(Nest::new(bridge));
         while !nest.reported() {
             std::thread::sleep(Duration::from_secs(5));
         }
@@ -544,10 +559,16 @@ fn note_shape<S: rs_matter::persist::KvBlobStoreAccess>(
         now.push_str(" theme-deployment:2");
     }
     // Endpoints sharing a device type now also advertise the Descriptor
-    // TagList feature and attribute: a node already serving them, with its
-    // endpoints otherwise unchanged, needs controllers to read its
-    // descriptors again.
-    now.push_str(" tag-list:1");
+    // TagList feature and attribute (2: tags with a namespace and a label):
+    // a node already serving them, with its endpoints otherwise unchanged,
+    // needs controllers to read its descriptors again.
+    now.push_str(" tag-list:2");
+    // The 1.6 data model's revisions, without ThermostatProgrammingOperationMode
+    // and the Fan Control Step command.
+    now.push_str(" conformance:1");
+    // The switches' Groups, Scenes Management and On/Off Lighting feature,
+    // and the fan's Groups.
+    now.push_str(" groups-scenes:1");
     // The root endpoint's Time Synchronization cluster has the TimeZone
     // feature: SetTimeZone and its attributes.
     now.push_str(" time-zone:1");
@@ -691,6 +712,12 @@ fn run_network<C: NetworkController>(
     }
     let endpoints = endpoints_for(&shape, settings.thread, external);
     let node = Node { endpoints: &endpoints };
+    let scenes = ScenesState::<SCENES>::new();
+    let switches = Arc::new(Switches { nest: nest.clone(), all: shape.switches.clone() });
+    let switch_handlers = switches::Handlers::new(rand, switches, &scenes);
+    switch_handlers.seed(&kv, switches::first_since_boot(&settings.storage))?;
+    // One for every endpoint with the cluster, which Groups asks whether one identifies.
+    let identify = IdentifyHandler::new_with(Dataver::new_rand(&mut rand.clone()), WakeScreen(nest.clone()));
     let im = InteractionModel::new(
         &matter,
         &crypto,
@@ -702,6 +729,9 @@ fn run_network<C: NetworkController>(
             nest.clone(),
             shape.equipment,
             shape.switches.clone(),
+            &switch_handlers,
+            &scenes,
+            &identify,
             controller.root(&matter, netstore::Shared(&networks), rand),
             &ota,
             &zones,
@@ -710,6 +740,8 @@ fn run_network<C: NetworkController>(
         &state,
     );
     futures_lite::future::block_on(im.startup())?;
+    // The handlers' startup restored their OnOff; the unit has its own.
+    switch_handlers.refresh();
 
     let responder = DefaultResponder::new(&im);
     let mut respond = pin!(responder.run::<4, 4>());
@@ -792,6 +824,7 @@ fn run_network<C: NetworkController>(
                 im.notify_all_changed();
                 seen = now;
             }
+            switch_handlers.refresh();
         }
         Ok::<(), Error>(())
     });
@@ -974,9 +1007,18 @@ fn run_network<C: NetworkController>(
     Ok(reshaped.get())
 }
 
-// Device types rs-matter does not name.
-const DEV_TYPE_TEMPERATURE_SENSOR: DeviceType = DeviceType { dtype: 0x0302, drev: 2 };
-const DEV_TYPE_ON_OFF_PLUG_IN_UNIT: DeviceType = DeviceType { dtype: 0x010A, drev: 3 };
+// Device types rs-matter does not name, at their 1.6 revisions.
+const DEV_TYPE_TEMPERATURE_SENSOR: DeviceType = DeviceType { dtype: 0x0302, drev: 3 };
+const DEV_TYPE_ON_OFF_PLUG_IN_UNIT: DeviceType = DeviceType { dtype: 0x010A, drev: 4 };
+
+/// The Groups cluster, which the switches' and the fan's device types require.
+const GROUPS: rs_matter::dm::Cluster<'static> =
+    <GroupsHandler as rs_matter::dm::clusters::groups::ClusterHandler>::CLUSTER;
+
+/// The scenes the switches' Scenes Management keeps, for every fabric:
+/// rs-matter gives each fabric up to (SCENES - 1) / 2, the 16 a fabric
+/// is owed.
+const SCENES: usize = 33;
 
 /// The OTA Software Update Provider cluster, which the requestor is a client of.
 const OTA_PROVIDER: u32 = 0x0029;
@@ -1025,38 +1067,84 @@ const HEATING_THERMOSTAT: Endpoint<'static> = thermostat_endpoint!(Equipment::He
 const COOLING_THERMOSTAT: Endpoint<'static> = thermostat_endpoint!(Equipment::Cool);
 const THERMOSTAT_ENDPOINT: Endpoint<'static> = thermostat_endpoint!(Equipment::Both);
 
+/// The namespace of the manufacturer-defined tags (`endpoint_tag`). Not 0:
+/// the certification tests take a NamespaceID of 0 for none.
+const TAG_NAMESPACE: u8 = 1;
+
 /// This endpoint's `Descriptor::TagList` entry: a manufacturer-defined tag
 /// derived from the endpoint's own id, which is already unique node-wide and
 /// so, a fortiori, among whichever of the node's other endpoints share its
 /// device type, as Matter Core spec 9.5 requires. Always non-empty: deriving
 /// the tag, instead of looking it up in a table keyed by id, means no
 /// endpoint can be missed and silently advertise an empty `TagList` (exactly
-/// what `TC_DESC_2_2` fails) as new endpoints are added. No label: the
-/// `Fixed Label` cluster, already on every endpoint this is paired with,
-/// reports the endpoint's name instead, so `TagList` does not keep a third
-/// copy of it. Pair a call with [`desc::CLUSTER_TAG_LIST`] in place of the
-/// default `desc::DescHandler::CLUSTER`, or the tag is never reported.
-fn endpoint_tag(id: u16) -> &'static [SemanticTag<'static>] {
-    static TAGS: [SemanticTag<'static>; 256] = {
-        let mfg_code = Some(crate::update::package::VENDOR);
-        let mut tags = [SemanticTag { mfg_code, namespace_id: 0, tag: 0, label: None }; 256];
-        let mut i = 0;
-        while i < tags.len() {
-            tags[i].tag = i as u8;
-            i += 1;
-        }
-        tags
+/// what `TC_DESC_2_2` fails) as new endpoints are added. Its label is the
+/// endpoint's name in `names`, as the `Fixed Label` cluster reports it: a
+/// manufacturer-defined tag carries one. Pair a call with
+/// [`desc::CLUSTER_TAG_LIST`] in place of the default
+/// `desc::DescHandler::CLUSTER`, or the tag is never reported.
+fn endpoint_tag(id: u16, names: &[(u16, &'static str)]) -> &'static [SemanticTag<'static>] {
+    type Tags = std::collections::BTreeMap<(u16, Option<&'static str>), &'static [SemanticTag<'static>]>;
+    // One per endpoint and name, made once: the endpoints are built again
+    // whenever the shape is checked.
+    static TAGS: std::sync::Mutex<Tags> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let Ok(tag) = u8::try_from(id) else {
+        return &[];
     };
-    match TAGS.get(id as usize) {
-        Some(tag) => std::slice::from_ref(tag),
-        None => &[],
+    let label = names.iter().find(|(e, _)| *e == id).map(|(_, name)| *name);
+    let mut tags = TAGS.lock().unwrap();
+    if let Some(&made) = tags.get(&(id, label)) {
+        return made;
     }
+    let mfg_code = Some(crate::update::package::VENDOR);
+    let made = Box::leak(Box::new([SemanticTag { mfg_code, namespace_id: TAG_NAMESPACE, tag, label }]));
+    tags.insert((id, label), made);
+    made
+}
+
+/// Each named endpoint's name: its Fixed Label, and its tag's label.
+fn endpoint_names(switches: &[Switch]) -> Vec<(u16, &'static str)> {
+    use extras::{BACKPLATE, EXTERNAL_TEMPERATURE, FAN, FAN_SCHEDULE, FAN_TIMER, TEMPERATURE_SOURCE};
+    let mut names = vec![
+        (BACKPLATE, "Backplate temperature"),
+        (FAN, "Fan"),
+        (FAN_TIMER, "Fan timer duration"),
+        (EXTERNAL_TEMPERATURE, "External temperature"),
+        (TEMPERATURE_SOURCE, "Temperature source"),
+        (extras::PAIRED_SENSOR, "Temperature sensor"),
+        (FAN_SCHEDULE, "Fan schedule run time"),
+        (FAN_SCHEDULE + 1, "Fan schedule start"),
+        (FAN_SCHEDULE + 2, "Fan schedule end"),
+        (water_heater::WATER_HEATER, "Hot water"),
+        (extras::HOT_WATER_BOOST, "Hot water boost"),
+        (extras::HOLD_DURATION, "Hold duration"),
+        (extras::SCREEN_TIMEOUT, "Screen timeout"),
+        (extras::SCREEN_BRIGHTNESS, "Screen brightness"),
+        (extras::THEME, "Home screen theme"),
+        (extras::HEAT_PUMP_BALANCE, "Heat Pump Balance"),
+        (extras::AUX_LOCKOUT, "Aux heat lockout"),
+        (extras::COMPRESSOR_LOCKOUT, "Compressor lockout"),
+        (extras::LOCK_LOW, "Temperature lock low"),
+        (extras::LIVE_SUPPLY_LIMIT, "Maximum supply temperature"),
+        (extras::DHW_TARGET, "DHW Target Temperature"),
+        (extras::RADIANT_DURATION, "True Radiant Max Duration"),
+        (extras::LOCK_HIGH, "Temperature lock high"),
+        (extras::MOTION_SENSOR, "Motion"),
+        (extras::APPROACH_SENSOR, "Approach"),
+        (extras::LIGHT_SENSOR, "Illuminance"),
+        (extras::HEAT_BAND, "Heating band"),
+        (extras::COOL_BAND, "Cooling band"),
+    ];
+    names.extend(extras::BOILER_TEMPERATURES.iter().map(|&(id, _, name)| (id, name)));
+    names.extend(switches.iter().map(|s| (s.endpoint, s.name)));
+    names
 }
 
 /// The node's endpoints, ascending.
 fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'static>> {
     let Shape { has_fan, equipment, hot_water, switches, themes, paired, heat_pump, bands, boiler, sensors } = shape;
     use extras::{BACKPLATE, EXTERNAL_TEMPERATURE, FAN, FAN_SCHEDULE, FAN_TIMER, TEMPERATURE_SOURCE};
+    let names = endpoint_names(switches);
+    let endpoint_tag = |id| endpoint_tag(id, &names);
     let mut endpoints = vec![
         if thread { THREAD_ROOT } else { ROOT },
         match equipment {
@@ -1075,7 +1163,7 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
         endpoints.push(Endpoint::new(
             FAN,
             devices!(DEV_TYPE_FAN),
-            clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, Fan::CLUSTER, Labels::CLUSTER),
+            clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, GROUPS, Fan::CLUSTER, Labels::CLUSTER),
         ));
         endpoints.push(
             Endpoint::new(
@@ -1133,7 +1221,14 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
             Endpoint::new(
                 switch.endpoint,
                 devices!(DEV_TYPE_ON_OFF_PLUG_IN_UNIT),
-                clusters!(desc::CLUSTER_TAG_LIST, identify::CLUSTER, Switches::CLUSTER, Labels::CLUSTER),
+                clusters!(
+                    desc::CLUSTER_TAG_LIST,
+                    identify::CLUSTER,
+                    GROUPS,
+                    switches::CLUSTER,
+                    scenes::FULL_CLUSTER,
+                    Labels::CLUSTER
+                ),
             )
             .with_tags(endpoint_tag(switch.endpoint)),
         );
@@ -1331,43 +1426,15 @@ fn data_model<'a>(
     nest: Arc<Nest>,
     equipment: Equipment,
     switches: Vec<Switch>,
+    switch_handlers: &'a switches::Handlers<'a>,
+    scenes: &'a ScenesState<SCENES>,
+    identify: &'a IdentifyHandler<WakeScreen>,
     root: impl AsyncHandler + 'a,
     ota: &'a ota::Ota,
     zones: &'a time_zone::Zones,
 ) -> impl DataModel + 'a {
     use extras::{BACKPLATE, EXTERNAL_TEMPERATURE, FAN, FAN_SCHEDULE, FAN_TIMER, TEMPERATURE_SOURCE};
-    let mut names = vec![
-        (BACKPLATE, "Backplate temperature"),
-        (FAN, "Fan"),
-        (FAN_TIMER, "Fan timer duration"),
-        (EXTERNAL_TEMPERATURE, "External temperature"),
-        (TEMPERATURE_SOURCE, "Temperature source"),
-        (extras::PAIRED_SENSOR, "Temperature sensor"),
-        (FAN_SCHEDULE, "Fan schedule run time"),
-        (FAN_SCHEDULE + 1, "Fan schedule start"),
-        (FAN_SCHEDULE + 2, "Fan schedule end"),
-        (water_heater::WATER_HEATER, "Hot water"),
-        (extras::HOT_WATER_BOOST, "Hot water boost"),
-        (extras::HOLD_DURATION, "Hold duration"),
-        (extras::SCREEN_TIMEOUT, "Screen timeout"),
-        (extras::SCREEN_BRIGHTNESS, "Screen brightness"),
-        (extras::THEME, "Home screen theme"),
-        (extras::HEAT_PUMP_BALANCE, "Heat Pump Balance"),
-        (extras::AUX_LOCKOUT, "Aux heat lockout"),
-        (extras::COMPRESSOR_LOCKOUT, "Compressor lockout"),
-        (extras::LOCK_LOW, "Temperature lock low"),
-        (extras::LIVE_SUPPLY_LIMIT, "Maximum supply temperature"),
-        (extras::DHW_TARGET, "DHW Target Temperature"),
-        (extras::RADIANT_DURATION, "True Radiant Max Duration"),
-        (extras::LOCK_HIGH, "Temperature lock high"),
-        (extras::MOTION_SENSOR, "Motion"),
-        (extras::APPROACH_SENSOR, "Approach"),
-        (extras::LIGHT_SENSOR, "Illuminance"),
-        (extras::HEAT_BAND, "Heating band"),
-        (extras::COOL_BAND, "Cooling band"),
-    ];
-    names.extend(extras::BOILER_TEMPERATURES.iter().map(|&(id, _, name)| (id, name)));
-    names.extend(switches.iter().map(|s| (s.endpoint, s.name)));
+    let names = endpoint_names(&switches);
     (
         node,
         EmptyHandler
@@ -1408,10 +1475,7 @@ fn data_model<'a>(
                 |e, c| e != 0 && c == desc::DescHandler::CLUSTER.id,
                 Async(desc::DescHandler::new_matching(Dataver::new_rand(&mut rand), &sensors::PARTS).adapt()),
             )
-            .chain(
-                |e, c| e != 0 && c == identify::CLUSTER.id,
-                Async(IdentifyHandler::new_with(Dataver::new_rand(&mut rand), WakeScreen(nest.clone())).adapt()),
-            )
+            .chain(|e, c| e != 0 && c == identify::CLUSTER.id, Async(identify::HandlerAdaptor(identify)))
             .chain(
                 |e, c| e == THERMOSTAT && c == Thermostat::CLUSTER.id,
                 Async(thermostat_cluster::HandlerAdaptor(Thermostat::new(
@@ -1584,8 +1648,20 @@ fn data_model<'a>(
                 })),
             )
             .chain(
-                |e, c| e >= extras::SWITCHES && c == Switches::CLUSTER.id,
-                Async(on_off::HandlerAdaptor(Switches { dataver: Dataver::new_rand(&mut rand), nest, all: switches })),
+                |e, c| e >= extras::SWITCHES && c == switches::CLUSTER.id,
+                Async(on_off::HandlerAdaptor(switch_handlers)),
+            )
+            .chain(
+                |e, c| e != 0 && c == GROUPS.id,
+                Async(rs_matter::dm::clusters::groups::HandlerAdaptor(groups::Groups(
+                    GroupsHandler::new_with_identify(Dataver::new_rand(&mut rand), matter, identify),
+                ))),
+            )
+            .chain(
+                |e, c| e != 0 && c == scenes::FULL_CLUSTER.id,
+                rs_matter::dm::clusters::decl::scenes_management::HandlerAsyncAdaptor(switch_scenes::Scenes(
+                    ScenesHandler::new(Dataver::new_rand(&mut rand), matter, scenes, switch_handlers),
+                )),
             )
             .chain(
                 |e, c| e > THERMOSTAT && c == Labels::CLUSTER.id,
@@ -1851,7 +1927,7 @@ mod tests {
         let bridge = crate::thermostat::bridge::tests::test_bridge();
         bridge.store.merge(&format!("device.{}", bridge.serial), &dev, 0, 0, true);
         bridge.store.merge(&format!("shared.{}", bridge.serial), &sh, 0, 0, true);
-        Arc::new(Nest { bridge })
+        Arc::new(Nest::new(bridge))
     }
 
     /// A bucket's field, as a command left it.
@@ -2280,6 +2356,7 @@ mod tests {
                     e.id
                 );
                 for tag in e.semantic_tags {
+                    assert!(tag.namespace_id != 0 && tag.label.is_some(), "endpoint {} has an unnamed tag", e.id);
                     assert!(
                         seen.insert((tag.mfg_code, tag.namespace_id, tag.tag)),
                         "endpoint {} repeats a sibling's tag (device type {dtype:#06x})",
@@ -2289,6 +2366,81 @@ mod tests {
             }
         }
         assert!(sharing_a_device_type > 10, "this shape should exercise several duplicated device types");
+    }
+
+    /// The 1.6 data model's revisions of the standard clusters and device
+    /// types the node serves, which SpecificationVersion 1.6.0 commits to.
+    #[test]
+    fn clusters_and_device_types_are_at_their_1_6_revisions() {
+        const CLUSTERS: &[(u32, u16)] = &[
+            (0x0003, 6),
+            (0x0004, 4),
+            (0x0006, 6),
+            (0x001D, 3),
+            (0x001F, 3),
+            (0x0028, 6),
+            (0x002A, 1),
+            (0x002F, 3),
+            (0x0030, 2),
+            (0x0031, 2),
+            (0x0033, 3),
+            (0x0034, 1),
+            (0x0035, 3),
+            (0x0036, 1),
+            (0x0038, 2),
+            (0x0039, 6),
+            (0x003C, 1),
+            (0x003E, 2),
+            (0x003F, 3),
+            (0x0040, 1),
+            (0x0050, 2),
+            (0x0062, 1),
+            (0x0094, 2),
+            (0x009E, 1),
+            (0x0201, 11),
+            (0x0202, 6),
+            (0x0204, 2),
+            (0x0400, 5),
+            (0x0402, 6),
+            (0x0405, 5),
+            (0x0406, 7),
+        ];
+        const DEVICE_TYPES: &[(u16, u16)] = &[
+            (0x000E, 2),
+            (0x0011, 1),
+            (0x0012, 1),
+            (0x0013, 3),
+            (0x0016, 4),
+            (0x0027, 1),
+            (0x002B, 4),
+            (0x0106, 4),
+            (0x0107, 4),
+            (0x010A, 4),
+            (0x0301, 6),
+            (0x0302, 3),
+            (0x050F, 1),
+        ];
+        let dev = crate::fields! {
+            "has_fan" => true, "has_air_filter" => true, "has_hot_water_control" => true,
+            "has_heat_pump" => true, "has_aux_heat" => true, "has_emer_heat" => true,
+        };
+        let mut shape = Shape::of(&nest(dev, crate::fields! {"can_heat" => true, "can_cool" => true}));
+        shape.boiler.telemetry = true;
+        shape.themes = true;
+        shape.sensors = vec![sensors::AGGREGATOR + 1];
+        for thread in [false, true] {
+            for e in endpoints_for(&shape, thread, true) {
+                // Manufacturer-specific clusters carry a vendor prefix.
+                for c in e.clusters.iter().filter(|c| c.id >> 16 == 0) {
+                    let spec = CLUSTERS.iter().find(|(id, _)| *id == c.id).map(|(_, rev)| *rev);
+                    assert_eq!(Some(c.revision), spec, "cluster {:#06x} on endpoint {}", c.id, e.id);
+                }
+                for d in e.device_types {
+                    let spec = DEVICE_TYPES.iter().find(|(id, _)| *id == d.dtype).map(|(_, rev)| *rev);
+                    assert_eq!(Some(d.drev), spec, "device type {:#06x} on endpoint {}", d.dtype, e.id);
+                }
+            }
+        }
     }
 
     #[test]

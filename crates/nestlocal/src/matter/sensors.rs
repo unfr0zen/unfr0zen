@@ -126,7 +126,9 @@ pub struct Temperature {
 }
 
 impl temperature_measurement::ClusterHandler for Temperature {
-    const CLUSTER: Cluster<'static> = temperature_measurement::FULL_CLUSTER.with_attrs(with!(required));
+    // The 1.6 revision; rs-matter declares an older one.
+    const CLUSTER: Cluster<'static> =
+        temperature_measurement::FULL_CLUSTER.with_revision(6).with_attrs(with!(required));
 
     fn dataver(&self) -> u32 {
         self.dataver.get()

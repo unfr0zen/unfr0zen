@@ -24,9 +24,9 @@ use std::sync::Arc;
 use rs_matter::dm::clusters::decl::thermostat::{
     self, ClusterHandler, ControlSequenceOfOperationEnum, OccupancyBitmap, PresetScenarioEnum,
     PresetStructArrayBuilder, PresetStructBuilder, PresetTypeFeaturesBitmap, PresetTypeStructArrayBuilder,
-    PresetTypeStructBuilder, ProgrammingOperationModeBitmap, RelayStateBitmap, ScheduleStructArrayBuilder,
-    ScheduleStructBuilder, ScheduleTypeFeaturesBitmap, ScheduleTypeStructArrayBuilder, ScheduleTypeStructBuilder,
-    SetpointChangeSourceEnum, SetpointRaiseLowerModeEnum, SystemModeEnum, TemperatureSetpointHoldEnum,
+    PresetTypeStructBuilder, RelayStateBitmap, ScheduleStructArrayBuilder, ScheduleStructBuilder,
+    ScheduleTypeFeaturesBitmap, ScheduleTypeStructArrayBuilder, ScheduleTypeStructBuilder, SetpointChangeSourceEnum,
+    SetpointRaiseLowerModeEnum, SystemModeEnum, TemperatureSetpointHoldEnum,
 };
 use rs_matter::dm::{
     ArrayAttributeRead, ArrayAttributeWrite, Attribute, Cluster, Dataver, InvokeContext, Quality, ReadContext,
@@ -49,7 +49,9 @@ const MAX: i16 = 3200;
 const DEAD_BAND: i8 = 15;
 const GAP: i16 = DEAD_BAND as i16 * 10;
 /// The eco temperatures' own bounds, as the MQTT number entities have them:
-/// the unoccupied heating setpoint at most, the cooling one at least.
+/// the unoccupied heating setpoint at most, the cooling one at least. The
+/// unit holds no eco heating above 70 °F (21.1 °C), short of the heating
+/// limits Matter would have the unoccupied setpoint take.
 const ECO_HEAT_MAX: i16 = 2100;
 const ECO_COOL_MIN: i16 = 2400;
 const ECO: &[u8] = b"eco";
@@ -126,7 +128,6 @@ fn attributes(attr: &Attribute, _revision: u16, features: u32) -> bool {
             | A::ThermostatRunningState
             | A::TemperatureSetpointHold
             | A::TemperatureSetpointHoldDuration
-            | A::ThermostatProgrammingOperationMode
             | A::SetpointHoldExpiryTimestamp
             | A::SetpointChangeSource
             | A::SetpointChangeAmount
@@ -531,9 +532,11 @@ impl<'a> Thermostat<'a> {
         let (mode, current) = Self::bucket_schedule(live).ok_or(ErrorCode::InvalidInState)?;
         let catalog = original.local_schedules.clone().unwrap_or_default();
         let old = catalog.handle(mode);
+        // A handle no entry of Schedules has is an invalid command, as
+        // SetActivePresetRequest's is.
         if handle == old.as_bytes() {
             if current.is_empty() && catalog.named.is_empty() {
-                return Err(ErrorCode::NotFound);
+                return Err(ErrorCode::InvalidCommand);
             }
             return self
                 .nest
@@ -541,13 +544,13 @@ impl<'a> Thermostat<'a> {
                 .replace_schedule_active(&original, None, original.local_schedules.clone())
                 .map_err(|_| ErrorCode::InvalidInState);
         }
-        let key = std::str::from_utf8(handle).map_err(|_| ErrorCode::NotFound)?;
+        let key = std::str::from_utf8(handle).map_err(|_| ErrorCode::InvalidCommand)?;
         let target = if handle == SCHEDULE {
             catalog.native.get(mode_key(mode))
         } else {
             catalog.named.get(key).map(|w| &w.bucket)
         }
-        .ok_or(ErrorCode::NotFound)?
+        .ok_or(ErrorCode::InvalidCommand)?
         .clone();
         if schedule::kind(&target) != schedule::kind(live) {
             return Err(ErrorCode::InvalidInState);
@@ -766,39 +769,6 @@ impl ClusterHandler for Thermostat<'_> {
 
     fn setpoint_change_source_timestamp(&self, _ctx: impl ReadContext) -> Result<u32, Error> {
         Ok(self.nest.bridge.setpoint_change().and_then(|c| u32::try_from(c.at - 946_684_800).ok()).unwrap_or(0))
-    }
-
-    fn thermostat_programming_operation_mode(
-        &self,
-        _ctx: impl ReadContext,
-    ) -> Result<ProgrammingOperationModeBitmap, Error> {
-        let mut mode = ProgrammingOperationModeBitmap::empty();
-        if self.nest.bridge.schedule_status().enabled {
-            mode |= ProgrammingOperationModeBitmap::SCHEDULE_ACTIVE;
-        }
-        if self.nest.view().state_str("preset") == "eco" {
-            mode |= ProgrammingOperationModeBitmap::ECONOMY;
-        }
-        Ok(mode)
-    }
-
-    fn set_thermostat_programming_operation_mode(
-        &self,
-        _ctx: impl WriteContext,
-        value: ProgrammingOperationModeBitmap,
-    ) -> Result<(), Error> {
-        let supported = ProgrammingOperationModeBitmap::SCHEDULE_ACTIVE | ProgrammingOperationModeBitmap::ECONOMY;
-        if value.bits() & !supported.bits() != 0 {
-            return Err(ErrorCode::ConstraintError.into());
-        }
-        let enabled = value.contains(ProgrammingOperationModeBitmap::SCHEDULE_ACTIVE);
-        let eco = self.nest.view().state_str("preset") == "eco";
-        if enabled != self.nest.bridge.schedule_status().enabled
-            || value.contains(ProgrammingOperationModeBitmap::ECONOMY) == eco
-        {
-            self.set("schedule_enabled", if enabled { "ON" } else { "OFF" })?;
-        }
-        self.set("preset", if value.contains(ProgrammingOperationModeBitmap::ECONOMY) { "eco" } else { "none" })
     }
 
     fn outdoor_temperature(&self, _ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
@@ -1048,7 +1018,7 @@ impl ClusterHandler for Thermostat<'_> {
         match request.preset_handle()?.into_option() {
             None => self.set("preset", "none"),
             Some(handle) if handle.0 == ECO => self.set("preset", "eco"),
-            Some(_) => Err(ErrorCode::NotFound.into()),
+            Some(_) => Err(ErrorCode::InvalidCommand.into()),
         }
     }
 
@@ -1598,7 +1568,8 @@ mod tests {
     #[test]
     fn writes_before_the_unit_reported_are_refused() {
         let bridge = crate::thermostat::bridge::tests::test_bridge();
-        let t = Thermostat::new(Dataver::new(0), test_matter(), std::sync::Arc::new(Nest { bridge }), Equipment::Both);
+        let t =
+            Thermostat::new(Dataver::new(0), test_matter(), std::sync::Arc::new(Nest::new(bridge)), Equipment::Both);
         assert_eq!(code(t.set_system_mode(ctx(1), SystemModeEnum::Heat)), ErrorCode::ConstraintError);
         assert_eq!(code(t.set_occupied_heating_setpoint(ctx(1), 2000)), ErrorCode::ConstraintError);
     }
@@ -1795,7 +1766,7 @@ mod tests {
         select(ECO).unwrap();
         assert_eq!(field(&t.nest, "device", "eco")["mode"], json!("manual-eco"));
         assert_eq!(active_preset(&t).as_deref(), Some(ECO));
-        assert_eq!(code(select(b"away")), ErrorCode::NotFound);
+        assert_eq!(code(select(b"away")), ErrorCode::InvalidCommand);
         assert_eq!(field(&t.nest, "device", "eco")["mode"], json!("manual-eco"));
         select(&[]).unwrap();
         assert_eq!(field(&t.nest, "device", "eco")["mode"], json!("schedule"));
@@ -2007,7 +1978,7 @@ mod tests {
         t.set_temperature_setpoint_hold_duration(ctx(1), Nullable::some(30)).unwrap();
         assert_eq!(changes.load(std::sync::atomic::Ordering::Relaxed), 1, "metadata-only writes notify subscriptions");
         assert_eq!(t.temperature_setpoint_hold(ctx(1)).unwrap(), TemperatureSetpointHoldEnum::SetpointHoldOff);
-        t.set_thermostat_programming_operation_mode(ctx(1), ProgrammingOperationModeBitmap::empty()).unwrap();
+        t.set("schedule_enabled", "OFF").unwrap();
         t.set_temperature_setpoint_hold(ctx(1), TemperatureSetpointHoldEnum::SetpointHoldOn).unwrap();
         assert_eq!(t.temperature_setpoint_hold(ctx(1)).unwrap(), TemperatureSetpointHoldEnum::SetpointHoldOn);
         assert_eq!(t.temperature_setpoint_hold_duration(ctx(1)).unwrap(), Nullable::some(30));
@@ -2021,58 +1992,48 @@ mod tests {
         for minutes in [Nullable::none(), Nullable::some(0), Nullable::some(1441)] {
             assert_eq!(code(t.set_temperature_setpoint_hold_duration(ctx(1), minutes)), ErrorCode::ConstraintError);
         }
-        assert_eq!(
-            code(t.set_thermostat_programming_operation_mode(
-                ctx(1),
-                ProgrammingOperationModeBitmap::from_bits_retain(7)
-            )),
-            ErrorCode::ConstraintError
-        );
         let after = t.snapshot().unwrap();
         assert_eq!(after.value, before.value);
         assert_eq!(after.local_schedules, before.local_schedules);
         assert_eq!(t.nest.bridge.buckets()["device"], device);
         t.set_temperature_setpoint_hold(ctx(1), TemperatureSetpointHoldEnum::SetpointHoldOff).unwrap();
-        assert_eq!(
-            t.thermostat_programming_operation_mode(ctx(1)).unwrap(),
-            ProgrammingOperationModeBitmap::SCHEDULE_ACTIVE
-        );
+        assert!(t.nest.bridge.schedule_status().enabled);
         assert_eq!(t.setpoint_hold_expiry_timestamp(ctx(1)).unwrap(), Nullable::none());
         assert_eq!(schedules(&t), week);
-        t.set_thermostat_programming_operation_mode(
-            ctx(1),
-            ProgrammingOperationModeBitmap::SCHEDULE_ACTIVE | ProgrammingOperationModeBitmap::ECONOMY,
-        )
-        .unwrap();
-        assert_eq!(t.thermostat_programming_operation_mode(ctx(1)).unwrap().bits(), 5);
     }
 
     #[test]
-    fn programming_mode_eco_changes_preserve_holds_and_repeated_off_cancels_them() {
+    fn a_setpoint_written_reads_back_before_the_unit_has_it() {
+        let t = thermostat(
+            fields! {"temperature_scale" => "C"},
+            fields! {"target_temperature_type" => "heat", "target_temperature" => 20.0,
+            "target_temperature_low" => 18.0, "target_temperature_high" => 25.0},
+        );
+        let bridge = &t.nest.bridge;
+        let key = format!("shared.{}", bridge.serial);
+        let confirm = || bridge.store.confirm(&key, bridge.store.get(&key).unwrap().revision);
+        confirm();
+        t.set_occupied_heating_setpoint(ctx(1), 2150).unwrap();
+        assert_eq!(t.occupied_heating_setpoint(ctx(1)).unwrap(), 2150);
+        // MQTT and Zigbee report what the unit holds.
+        assert_eq!(bridge.buckets()["shared"]["target_temperature"].as_f64(), Some(20.0));
+        // Another change before the unit has the write: reads follow the unit.
+        bridge.apply("mqtt", "target_high", "24").unwrap();
+        assert_eq!(t.occupied_heating_setpoint(ctx(1)).unwrap(), 2000);
+        confirm();
+        assert_eq!(t.occupied_heating_setpoint(ctx(1)).unwrap(), 2150);
+    }
+
+    #[test]
+    fn activating_a_schedule_no_entry_has_is_an_invalid_command() {
         let t = thermostat(fields! {}, fields! {"can_heat" => true, "target_temperature_type" => "heat"});
         heating(&t);
-        for eco in [0, 4] {
-            for scheduled in [0, 1] {
-                t.set("hold", "ON").unwrap();
-                t.set("preset", if eco == 0 { "eco" } else { "none" }).unwrap();
-                let expiry = t.nest.bridge.schedule_status().hold_until;
-                t.set_thermostat_programming_operation_mode(
-                    ctx(1),
-                    ProgrammingOperationModeBitmap::from_bits_retain(scheduled | eco),
-                )
-                .unwrap();
-                assert_eq!(t.nest.bridge.schedule_status().hold_until, if scheduled == 0 { expiry } else { None });
-                if scheduled == 0 {
-                    t.set_thermostat_programming_operation_mode(
-                        ctx(1),
-                        ProgrammingOperationModeBitmap::from_bits_retain(eco),
-                    )
-                    .unwrap();
-                    assert_eq!(t.nest.bridge.schedule_status().hold_until, None);
-                    assert!(!t.nest.bridge.schedule_status().enabled);
-                }
-            }
+        let before = t.snapshot().unwrap();
+        for handle in [&b"s9"[..], &[0xde, 0xad, 0xbe, 0xef][..]] {
+            assert_eq!(t.activate(handle), Err(ErrorCode::InvalidCommand));
         }
+        let after = t.snapshot().unwrap();
+        assert_eq!((after.value, after.local_schedules), (before.value, before.local_schedules));
     }
 
     #[test]
