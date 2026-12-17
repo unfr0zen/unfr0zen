@@ -151,7 +151,7 @@ pub fn switches(nest: &Nest) -> Vec<Switch> {
     ]);
     // Reads off: turning it on reports motion to the unit (thermostat/motion.rs).
     if nest.bridge.motion.get().is_some() {
-        switches.push(Switch { endpoint: MOTION, key: "motion", name: "Motion" });
+        switches.push(Switch { endpoint: MOTION, key: "motion", name: "External motion" });
     }
     if view.device_flag("has_emer_heat") {
         switches.push(Switch { endpoint: EMERGENCY_HEAT, key: "emer_heat_enable", name: "Emergency heat mode" });
@@ -1985,7 +1985,7 @@ mod tests {
         let (motion, sent) = crate::thermostat::motion::counting();
         let _ = unit.bridge.motion.set(motion);
         let s = Switches { nest: unit.clone(), all: switches(&unit) };
-        assert_eq!(s.all.last(), Some(&Switch { endpoint: MOTION, key: "motion", name: "Motion" }));
+        assert_eq!(s.all.last(), Some(&Switch { endpoint: MOTION, key: "motion", name: "External motion" }));
         s.set(MOTION, Some(false)).unwrap();
         assert_eq!(sent.load(Ordering::Relaxed), 0);
         s.set(MOTION, Some(true)).unwrap();
