@@ -161,6 +161,7 @@ def start(nestlocal, run):
         "-releases", "http://127.0.0.1:9/", "-update-store", path("update.json"),
         "-ha-store", path("ha.json"), "-sensors", path("sensors.json"),
         "-external-temperature-store", path("sensor.json"), "-time-zone-store", path("time-zone"),
+        "-temperature-rounding-store", path("temperature-rounding"),
     ]  # fmt: skip
     out = path("nestlocal.log")
     process = subprocess.Popen(args, stdout=open(out, "w"), stderr=subprocess.STDOUT)

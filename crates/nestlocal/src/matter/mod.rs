@@ -143,7 +143,7 @@ impl Nest {
 
     /// The stand-in sensor's reading while it is fresh.
     pub fn external_reading(&self) -> Option<f64> {
-        self.bridge.sensor.get().and_then(|sensor| sensor.reading())
+        self.bridge.external_temperature()
     }
 
     /// The sensor regulating, when the unit has the external one.
@@ -238,7 +238,7 @@ impl View {
     /// Whether the switch with this key is on.
     pub fn switch_on(&self, key: &str) -> bool {
         match key {
-            "schedule_enabled" | "hold" => self.state_flag(key),
+            "schedule_enabled" | "hold" | "stock_temperature_rounding" => self.state_flag(key),
             _ => bridge::switch_on(&self.dev, key),
         }
     }
@@ -370,6 +370,10 @@ fn watch_changes(bridge: &Bridge) -> Changes {
     }
     bridge.power.on_change(move || {
         let _ = powered.try_send(());
+    });
+    let rounding = changed.clone();
+    bridge.rounding.on_change(move || {
+        let _ = rounding.try_send(());
     });
     bridge.store.watch(move |_| {
         let _ = valued.try_send(());
@@ -1152,7 +1156,7 @@ impl desc::PartsMatcher for Parts {
         match parent {
             THERMOSTAT => matches!(endpoint,
                 BACKPLATE | FAN..=TEMPERATURE_SOURCE | PAIRED_SENSOR | SWITCHES..HOT_WATER_SWITCHES
-                | FAN_SCHEDULE..=HOLD_DURATION | MOTION..=MOTION_SENSOR | HEAT_BAND | COOL_BAND
+                | FAN_SCHEDULE..=HOLD_DURATION | MOTION..=MOTION_SENSOR | HEAT_BAND | COOL_BAND | STOCK_TEMPERATURE_ROUNDING
                 | TRUE_RADIANT | RADIANT_DURATION | LIVE_SUPPLY_LIMIT
             ),
             water_heater::WATER_HEATER => matches!(endpoint, HOT_WATER_SWITCHES..=HOT_WATER_BOOST | DHW_TARGET),
@@ -2194,7 +2198,7 @@ mod tests {
         };
         assert_eq!(
             ids(false, crate::fields! {}, crate::fields! {"can_heat" => true}),
-            [0, 1, 2, 10, 11, 12, 13, 14, 43, 44, 45, 46, 47, 48, 49, 56, 57, 58, 60]
+            [0, 1, 2, 10, 11, 12, 13, 14, 43, 44, 45, 46, 47, 48, 49, 56, 57, 58, 60, 63]
         );
         assert_eq!(
             ids(
@@ -2202,7 +2206,7 @@ mod tests {
                 crate::fields! {"has_humidifier" => true},
                 crate::fields! {"can_heat" => true, "can_cool" => true}
             ),
-            [0, 1, 2, 4, 5, 10, 11, 12, 13, 14, 15, 16, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 56, 57, 58, 60]
+            [0, 1, 2, 4, 5, 10, 11, 12, 13, 14, 15, 16, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 56, 57, 58, 60, 63]
         );
     }
 

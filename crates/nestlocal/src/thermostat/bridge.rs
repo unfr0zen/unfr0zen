@@ -59,6 +59,8 @@ pub struct Bridge {
     pub band: Arc<crate::nlclient::band::Watch>,
     /// Whether the unit has outside power (system/power.rs).
     pub power: Arc<crate::system::power::Watch>,
+    /// Whether temperatures go out as the screen shows them (rounding.rs).
+    pub rounding: Arc<crate::thermostat::rounding::Rounding>,
     pub(crate) mqtt: mqtt::State,
     /// Held while a command reads a bucket and writes its change, so two
     /// commands editing one bucket don't undo each other.
@@ -109,6 +111,7 @@ impl Bridge {
             brightness: Arc::new(crate::nlclient::brightness::Watch::default()),
             band: Arc::new(crate::nlclient::band::Watch::default()),
             power: Arc::new(crate::system::power::Watch::default()),
+            rounding: Arc::default(),
             mqtt: mqtt::State::new(prefix, discovery, serial, live),
             applying: Mutex::new(()),
             schedule_alarm: OnceLock::new(),
@@ -211,11 +214,31 @@ impl Bridge {
         self.regulating().map(|(source, _)| source)
     }
 
+    /// The external thermometer's reading while it counts: to the tenth, as
+    /// the unit hears it, or without the stock rounding as it was given.
+    pub fn external_temperature(&self) -> Option<f64> {
+        let sensor = self.sensor.get()?;
+        if self.rounding.rounded() {
+            sensor.reading()
+        } else {
+            sensor.given()
+        }
+    }
+
     /// What the entities show, from the device and shared buckets, with the
-    /// stand-in sensor's reading as the current temperature while it
-    /// regulates: nlclient updates shared's only in steps of half a degree.
+    /// regulating sensor's reading as the current temperature while one other
+    /// than the backplate regulates: nlclient updates shared's only in steps
+    /// of half a degree. Without the stock rounding, the room and backplate
+    /// temperatures are the buckets' own, to the hundredth.
     pub fn state(&self, dev: &Fields, sh: &Fields) -> Fields {
         let mut s = state(dev, sh);
+        let rounded = self.rounding.rounded();
+        s.insert("stock_temperature_rounding".into(), rounded.into());
+        if !rounded {
+            for (key, bucket) in [("current_temperature", sh), ("backplate_temperature", dev)] {
+                s.insert(key.into(), shown(bucket.get(key)));
+            }
+        }
         // The boiler's controls, each only while it can be used.
         let boiler = self.opentherm.snapshot();
         let radiant = boiler.true_radiant(dev);
@@ -240,13 +263,18 @@ impl Bridge {
         s.insert("setpoint_change_source".into(), change.map_or(Value::Null, |c| c.source.name().into()));
         s.insert("setpoint_change_amount".into(), change.map_or(Value::Null, |c| (f64::from(c.amount) / 100.0).into()));
         s.insert("setpoint_change_time".into(), change.map_or(Value::Null, |c| c.at.into()));
+        // Another sensor's reading to the tenth; without the stock rounding,
+        // the external thermometer's as it was given.
+        let other = |v: Option<&Value>| if rounded { tenth(v) } else { shown(v) };
         match self.regulating() {
             None | Some(("backplate", _)) => {}
-            Some((_, Some(reading))) => {
-                s.insert("current_temperature".into(), tenth(Some(&reading.into())));
+            Some((source, Some(reading))) => {
+                let reading =
+                    if source == "external" { self.external_temperature().unwrap_or(reading) } else { reading };
+                s.insert("current_temperature".into(), other(Some(&reading.into())));
             }
             Some((_, None)) => {
-                s.insert("current_temperature".into(), tenth(sh.get("current_temperature")));
+                s.insert("current_temperature".into(), other(sh.get("current_temperature")));
             }
         }
         s
@@ -760,6 +788,22 @@ pub mod tests {
     }
 
     #[test]
+    fn without_rounding_the_room_and_backplate_temperatures_are_the_buckets_to_the_hundredth() {
+        let bridge = test_bridge();
+        let dev = fields! {"temperature_scale" => "F", "backplate_temperature" => 22.137};
+        let sh = fields! {"current_temperature" => 18.20557, "target_temperature" => 21.38377};
+        let shown = |key: &str| bridge.state(&dev, &sh)[key].clone();
+        assert_eq!(shown("stock_temperature_rounding"), json!(true));
+        assert_eq!((shown("current_temperature"), shown("backplate_temperature")), (json!(18.33), json!(22.22)));
+        bridge.apply("mqtt", "stock_temperature_rounding", "OFF").unwrap();
+        assert_eq!(shown("stock_temperature_rounding"), json!(false));
+        assert_eq!((shown("current_temperature"), shown("backplate_temperature")), (json!(18.21), json!(22.14)));
+        assert_eq!(shown("target"), json!(21.11), "setpoints stay in the unit's steps");
+        assert!(bridge.apply("mqtt", "stock_temperature_rounding", "maybe").is_err());
+        assert_eq!(shown("stock_temperature_rounding"), json!(false));
+    }
+
+    #[test]
     fn a_sensor_selection_the_unit_lacks_leaves_the_source_as_it_was() {
         use crate::nlclient::eventlog::Reader;
         let bridge = test_bridge();
@@ -796,6 +840,11 @@ pub mod tests {
         assert_eq!(current(), json!(26.7));
         sensor.set(26.76).unwrap();
         assert_eq!(current(), json!(26.8), "another sensor's to the tenth");
+        assert_eq!(b.external_temperature(), Some(26.8));
+        b.apply("mqtt", "stock_temperature_rounding", "OFF").unwrap();
+        assert_eq!(current(), json!(26.76), "without rounding, the reading as given");
+        assert_eq!(b.external_temperature(), Some(26.76), "external_temperature too");
+        b.apply("mqtt", "stock_temperature_rounding", "ON").unwrap();
         b.store.merge("rcs_settings.S", &fields! {"active_rcs_sensors" => Vec::<Value>::new()}, 0, 0, true);
         assert_eq!(current(), json!(26.5), "the backplate chosen on the screen");
     }

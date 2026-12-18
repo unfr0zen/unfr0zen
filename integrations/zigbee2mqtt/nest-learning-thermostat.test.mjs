@@ -773,3 +773,15 @@ test("a message setting several values of one converter writes each", async () =
     [50, "genAnalogOutput", { presentValue: 2 }],
   ]);
 });
+
+test("stock temperature rounding is a switch on endpoint 64", async () => {
+  const written = [];
+  const meta = {
+    device: { getEndpoint: (id) => ({ write: async (cluster, values) => written.push([id, cluster, { ...values }]) }) },
+  };
+  await writer("stock_temperature_rounding").convertSet(null, "stock_temperature_rounding", "OFF", meta);
+  assert.deepEqual(written, [[64, "genBinaryOutput", { presentValue: false }]]);
+  const switches = definition.fromZigbee.find((c) => c?.cluster === "genBinaryOutput");
+  const message = { endpoint: { ID: 64 }, data: { presentValue: 1 } };
+  assert.equal(switches.convert(null, message).stock_temperature_rounding, "ON");
+});

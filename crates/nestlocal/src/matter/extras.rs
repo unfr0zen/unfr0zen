@@ -86,6 +86,9 @@ pub const LIGHT_SENSOR: u16 = 60;
 /// setup set nlclient up to take it: heating's, then cooling's.
 pub const HEAT_BAND: u16 = 61;
 pub const COOL_BAND: u16 = 62;
+/// Whether the room and backplate temperatures are rounded as the screen
+/// shows them (thermostat/rounding.rs).
+pub const STOCK_TEMPERATURE_ROUNDING: u16 = 63;
 
 /// The screen timeout's choices, seconds: presets of MQTT's number.
 const SCREEN_SECONDS: [i64; 8] = [10, 15, 30, 45, 60, 120, 300, 600];
@@ -148,6 +151,11 @@ pub fn switches(nest: &Nest) -> Vec<Switch> {
         Switch { endpoint: HOLD, key: "hold", name: "Hold" },
         Switch { endpoint: SCREEN_ALWAYS_ON, key: "screen_always_on", name: "Screen always on" },
         Switch { endpoint: SCREEN_BRIGHTNESS_AUTO, key: "screen_brightness_auto", name: "Screen brightness auto" },
+        Switch {
+            endpoint: STOCK_TEMPERATURE_ROUNDING,
+            key: "stock_temperature_rounding",
+            name: "Stock temperature rounding",
+        },
     ]);
     // Reads off: turning it on reports motion to the unit (thermostat/motion.rs).
     if nest.bridge.motion.get().is_some() {
@@ -1891,14 +1899,35 @@ mod tests {
     }
 
     #[test]
+    fn stock_temperature_rounding_is_a_switch_that_unrounds_the_local_and_backplate_temperatures() {
+        let unit = nest(
+            crate::fields! {"backplate_temperature" => 22.137},
+            crate::fields! {"can_heat" => true, "current_temperature" => 18.20557},
+        );
+        let switches = Switches { all: switches(&unit), nest: unit.clone() };
+        let centi = |key| unit.view().shown_centi(key);
+        assert!(switches.on(STOCK_TEMPERATURE_ROUNDING).unwrap());
+        assert_eq!((centi("current_temperature"), centi("backplate_temperature")), (Some(1800), Some(2200)));
+        switches.set(STOCK_TEMPERATURE_ROUNDING, Some(false)).unwrap();
+        assert!(!switches.on(STOCK_TEMPERATURE_ROUNDING).unwrap());
+        assert_eq!((centi("current_temperature"), centi("backplate_temperature")), (Some(1821), Some(2214)));
+    }
+
+    #[test]
     fn switches_follow_the_equipment_on_consecutive_endpoints_but_hot_waters() {
         let keys = |dev: Fields, sh: Fields| {
             let all = switches(&nest(dev, sh));
             assert_eq!(
-                all[all.len() - 4..].iter().map(|s| (s.endpoint, s.key)).collect::<Vec<_>>(),
-                [(43, "schedule_enabled"), (44, "hold"), (46, "screen_always_on"), (47, "screen_brightness_auto")]
+                all[all.len() - 5..].iter().map(|s| (s.endpoint, s.key)).collect::<Vec<_>>(),
+                [
+                    (43, "schedule_enabled"),
+                    (44, "hold"),
+                    (46, "screen_always_on"),
+                    (47, "screen_brightness_auto"),
+                    (63, "stock_temperature_rounding")
+                ]
             );
-            all[..all.len() - 4].iter().map(|s| (s.endpoint, s.key)).collect::<Vec<_>>()
+            all[..all.len() - 5].iter().map(|s| (s.endpoint, s.key)).collect::<Vec<_>>()
         };
         let common = [
             (10, "learning_mode"),

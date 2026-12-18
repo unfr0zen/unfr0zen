@@ -77,7 +77,7 @@ fn discovery_follows_the_equipment() {
     let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
     let climate: Value = serde_json::from_str(&configs["homeassistant/climate/nestlocal_s/thermostat/config"]).unwrap();
     assert_eq!(climate["modes"], json!(["off", "heat"]));
-    assert_eq!(climate["precision"], json!(0.1));
+    assert_eq!(climate["precision"], json!(1), "the stock rounding, a whole °F");
     assert_eq!(climate["temp_step"], json!(1));
     assert_eq!(climate["name"], Value::Null);
     assert!(climate.get("state_topic").is_none() && climate.get("temperature_low_command_topic").is_none());
@@ -92,6 +92,16 @@ fn discovery_follows_the_equipment() {
         "Home Assistant shows it in its own unit"
     );
     assert_eq!(eco["step"], json!(1), "Home Assistant takes the step in its own unit");
+    let precision = |dev: &Fields| {
+        b.announce(dev, &sh);
+        let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
+        let climate: Value =
+            serde_json::from_str(&configs["homeassistant/climate/nestlocal_s/thermostat/config"]).unwrap();
+        climate["precision"].clone()
+    };
+    assert_eq!(precision(&obj(json!({"temperature_scale": "C"}))), json!(0.5), "the stock rounding, half a °C");
+    b.apply("mqtt", "stock_temperature_rounding", "OFF").unwrap();
+    assert_eq!(precision(&dev), json!(0.1), "without it, Home Assistant's finest");
 }
 
 #[test]
@@ -401,7 +411,7 @@ fn every_entity_reads_the_state_and_commands_what_commands_take() {
                     }
                     _ => "ON",
                 };
-                if matches!(name, "hold" | "hold_duration" | "schedule_enabled") {
+                if matches!(name, "hold" | "hold_duration" | "schedule_enabled" | "stock_temperature_rounding") {
                     let arg = c.get("payload_press").and_then(Value::as_str).unwrap_or(arg);
                     assert!(b.apply("test", name, arg).is_ok(), "{topic}: {name} {arg}");
                 } else {

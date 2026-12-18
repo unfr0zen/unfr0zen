@@ -190,6 +190,11 @@ impl Bridge {
         if name == "paired_sensor" {
             return self.select_paired(arg).inspect_err(|e| logf!("{from}: paired_sensor: {e}"));
         }
+        if name == "stock_temperature_rounding" {
+            return on_off(arg)
+                .and_then(|rounded| self.rounding.set(rounded))
+                .inspect_err(|e| logf!("{from}: stock_temperature_rounding {arg:?}: {e}"));
+        }
         if name == "theme" {
             let themes = self.themes().ok_or("themes are not installed (-themes)")?;
             return themes.pick(arg).inspect_err(|e| logf!("{from}: theme: {e}"));

@@ -244,6 +244,7 @@ const SWITCHES: &[(u8, &str, &str)] = &[
     (53, "emer_heat_enable", "Emergency heat mode"),
     (61, "heat_band_auto", "Heating band auto"), // to heat
     (63, "cool_band_auto", "Cooling band auto"), // to cool
+    (64, "stock_temperature_rounding", "Stock temperature rounding"),
 ];
 
 /// The states, by endpoint: their bucket field, description and, past the
@@ -1204,8 +1205,7 @@ impl Nest {
     /// A Weather attribute: as written, or none.
     fn weather(&self, attribute: u16) -> Option<Value> {
         if attribute == EXTERNAL_TEMPERATURE {
-            let reading = self.bridge.sensor.get().and_then(|sensor| sensor.reading());
-            return Some(Value::I16(reading.map_or(NONE, centi)));
+            return Some(Value::I16(self.bridge.external_temperature().map_or(NONE, centi)));
         }
         if attribute == MOTION {
             return Some(Value::Bool(false));
@@ -1465,7 +1465,7 @@ impl Clusters for Nest {
                         let side = if key == "heat_band_auto" { band::Side::Heat } else { band::Side::Cool };
                         band::reported(&self.view().dev, side, self.bridge.band.shown()).1
                     }
-                    "schedule_enabled" | "hold" => truthy(self.view().state.get(key)),
+                    "schedule_enabled" | "hold" | "stock_temperature_rounding" => truthy(self.view().state.get(key)),
                     _ => bridge::switch_on(&self.view().dev, key),
                 })
             }),
@@ -1668,7 +1668,10 @@ mod tests {
     fn endpoints_follow_the_equipment() {
         let ids = |n: &Nest| n.endpoints.iter().map(|e| e.id).collect::<Vec<_>>();
         let n = nest(fields! {}, fields! {"can_heat" => true});
-        assert_eq!(ids(&n), [1, 2, 5, 40, 42, 47, 54, 55, 10, 11, 12, 13, 14, 41, 43, 45, 46, 20, 21, 22, 23, 57, 58]);
+        assert_eq!(
+            ids(&n),
+            [1, 2, 5, 40, 42, 47, 54, 55, 10, 11, 12, 13, 14, 41, 43, 45, 46, 64, 20, 21, 22, 23, 57, 58]
+        );
         assert!(!n.has(1, FAN));
         let n = nest(
             fields! {"has_fan" => true, "has_humidifier" => true, "has_air_filter" => true},
@@ -1677,8 +1680,8 @@ mod tests {
         assert_eq!(
             ids(&n),
             [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 40, 42, 47, 54, 55, 10, 11, 12, 13, 14, 15, 16, 19, 29, 41, 43, 45, 46, 20,
-                21, 22, 23, 24, 26, 57, 58
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 40, 42, 47, 54, 55, 10, 11, 12, 13, 14, 15, 16, 19, 29, 41, 43, 45, 46, 64,
+                20, 21, 22, 23, 24, 26, 57, 58
             ]
         );
         assert!(n.has(1, FAN));
@@ -1813,6 +1816,23 @@ mod tests {
         assert_eq!(n.write(46, BINARY_OUTPUT, 0x0055, Value::Bool(false)), status::SUCCESS);
         assert_eq!(n.read(45, BINARY_OUTPUT, 0x0055), Some(Value::Bool(true)));
         assert_eq!(n.read(46, BINARY_OUTPUT, 0x0055), Some(Value::Bool(false)));
+    }
+
+    #[test]
+    fn stock_temperature_rounding_is_a_reported_output_that_unrounds_the_local_and_backplate_temperatures() {
+        let n = nest(
+            fields! {"backplate_temperature" => 22.137},
+            fields! {"can_heat" => true, "current_temperature" => 18.20557},
+        );
+        assert!(n.has(64, BINARY_OUTPUT));
+        assert!(n.reported().contains(&(64, BINARY_OUTPUT, &[0x0055][..])));
+        assert_eq!(n.read(64, BINARY_OUTPUT, 0x0055), Some(Value::Bool(true)));
+        assert_eq!(n.read(1, THERMOSTAT, 0x0000), Some(Value::I16(1800)));
+        assert_eq!(n.read(2, TEMPERATURE, 0x0000), Some(Value::I16(2200)));
+        assert_eq!(n.write(64, BINARY_OUTPUT, 0x0055, Value::Bool(false)), status::SUCCESS);
+        assert_eq!(n.read(64, BINARY_OUTPUT, 0x0055), Some(Value::Bool(false)));
+        assert_eq!(n.read(1, THERMOSTAT, 0x0000), Some(Value::I16(1821)));
+        assert_eq!(n.read(2, TEMPERATURE, 0x0000), Some(Value::I16(2214)));
     }
 
     #[test]
