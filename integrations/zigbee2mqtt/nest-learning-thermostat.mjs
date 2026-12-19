@@ -573,6 +573,9 @@ function number(value) {
   return typeof n === "number" && Number.isFinite(n) ? n : undefined;
 }
 
+/** A value to the hundredth. */
+const hundredths = (value) => Math.round(value * 100) / 100;
+
 // Weather attribute values: ZCL's none when there is no number or time.
 const int16 = (celsius) => ({
   type: INT16,
@@ -941,7 +944,7 @@ const nest = {
     convert: (model, msg) => {
       const name = byEndpoint(LOCK_RANGE, msg.endpoint.ID);
       if (name && msg.data.presentValue !== undefined) {
-        return { [name]: Math.round(msg.data.presentValue * 100) / 100 };
+        return { [name]: hundredths(msg.data.presentValue) };
       }
     },
   },
@@ -951,7 +954,7 @@ const nest = {
     convert: (model, msg) => {
       const name = byEndpoint(BANDS, msg.endpoint.ID);
       if (name && msg.data.presentValue !== undefined) {
-        return { [name]: Math.round(msg.data.presentValue * 100) / 100 };
+        return { [name]: hundredths(msg.data.presentValue) };
       }
     },
   },
@@ -977,7 +980,7 @@ const nest = {
       }
       const name = byEndpoint(LOCKOUTS, msg.endpoint.ID);
       if (name) {
-        return { [name]: Math.round(value * 100) / 100 };
+        return { [name]: hundredths(value) };
       }
     },
   },
@@ -1255,7 +1258,7 @@ const set = {
     convertSet: async (entity, key, value, meta) => {
       const state = {};
       for (const [name, wanted] of given(Object.keys(BANDS), key, value, meta)) {
-        const band = Math.round(Number(wanted) * 100) / 100;
+        const band = hundredths(Number(wanted));
         if (!Number.isFinite(band)) {
           throw new Error(`${name}: expected a band, °C`);
         }
