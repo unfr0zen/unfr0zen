@@ -311,9 +311,8 @@ impl temperature_measurement::ClusterHandler for Backplate {
                 .values
                 .get(key)
                 .and_then(|v| v.as_f64())
-                .map(|c| (c * 100.0).round())
-                .filter(|v| (-27315.0..=32767.0).contains(v));
-            return Ok(Nullable::new(value.map(|v| v as i16)));
+                .and_then(crate::units::measured_centi);
+            return Ok(Nullable::new(value));
         }
         Ok(Nullable::new(self.nest.view().shown_centi("backplate_temperature")))
     }
@@ -1404,7 +1403,7 @@ impl HeatPumpSettings {
         let mut labels = vec!["No lockout".to_string()];
         labels.extend(degrees.clone().map(|c| format!("{c} °C")));
         let current = if view.state_flag(&format!("{key}_enabled")) {
-            let celsius = view.shown_centi(key).map_or(0.0, |c| f64::from(c) / 100.0);
+            let celsius = view.shown_centi(key).map_or(0.0, crate::units::from_centi);
             let nearest = (celsius.round() as i16).clamp(*degrees.start(), *degrees.end());
             usize::try_from(nearest - degrees.start()).unwrap_or(0) + 1
         } else {
@@ -1511,7 +1510,7 @@ impl LockRange {
     fn current(&self, endpoint: u16) -> Result<u8, Error> {
         let (_, state, _) = Self::command(endpoint)?;
         let degrees = lock_degrees();
-        let celsius = self.nest.view().shown_centi(state).map_or(f64::from(*degrees.start()), |c| f64::from(c) / 100.0);
+        let celsius = self.nest.view().shown_centi(state).map_or(f64::from(*degrees.start()), crate::units::from_centi);
         let nearest = (celsius.round() as i16).clamp(*degrees.start(), *degrees.end());
         Ok(u8::try_from(nearest - degrees.start()).unwrap_or(0))
     }

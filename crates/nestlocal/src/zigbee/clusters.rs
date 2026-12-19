@@ -87,6 +87,7 @@ use super::zcl::{status, Answer, Clusters, Value, HOLD_EXPIRY};
 use crate::thermostat::hotwater;
 use crate::thermostat::schedule::{self, Kind};
 use crate::thermostat::setpoint_change::Source;
+use crate::units::{centi, degrees, from_centi};
 
 pub const BASIC: u16 = 0x0000;
 pub const POWER: u16 = 0x0001;
@@ -372,16 +373,6 @@ impl View {
     fn shown(&self, key: &str) -> Option<i16> {
         number(self.state.get(key)).map(centi)
     }
-}
-
-/// °C as ZCL's hundredths of a degree.
-fn centi(celsius: f64) -> i16 {
-    (celsius * 100.0).round() as i16
-}
-
-/// A ZCL temperature as the °C argument the commands take.
-fn degrees(centi: i16) -> String {
-    format!("{}", f64::from(centi) / 100.0)
 }
 
 /// Lux as Illuminance Measurement's MeasuredValue; 0xFFFF is none.
@@ -737,11 +728,11 @@ impl Nest {
             // thermostat or MQTT set outside these narrower limits too.
             let echoed = held.iter().all(|day| day.iter().any(|(m, s)| (*m, s) == (minutes, &taken)));
             if (!echoed && taken.iter().any(|s| !(MIN..=MAX).contains(s)))
-                || (want == HEAT_SETPOINTS | COOL_SETPOINTS && f64::from(cool - heat) / 100.0 < schedule::RANGE_GAP)
+                || (want == HEAT_SETPOINTS | COOL_SETPOINTS && from_centi(cool - heat) < schedule::RANGE_GAP)
             {
                 return status::INVALID_VALUE;
             }
-            points.push((minutes, f64::from(heat) / 100.0, f64::from(cool) / 100.0));
+            points.push((minutes, from_centi(heat), from_centi(cool)));
         }
         let days = days.into_iter();
         let command = if want == HEAT_SETPOINTS | COOL_SETPOINTS {
@@ -1241,7 +1232,7 @@ impl Nest {
             let Value::I16(t) = value else {
                 return status::INVALID_VALUE;
             };
-            return self.apply("external_temperature", &(f64::from(t) / 100.0).to_string());
+            return self.apply("external_temperature", &degrees(t));
         }
         if attribute == MOTION {
             return match value {
@@ -1299,7 +1290,7 @@ impl Nest {
 /// A written Weather temperature, °C.
 fn temperature(weather: &BTreeMap<u16, Value>, attribute: u16) -> Option<f64> {
     match weather.get(&attribute) {
-        Some(Value::I16(t)) if *t != NONE => Some(f64::from(*t) / 100.0),
+        Some(Value::I16(t)) if *t != NONE => Some(from_centi(*t)),
         _ => None,
     }
 }

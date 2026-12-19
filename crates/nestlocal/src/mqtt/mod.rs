@@ -50,6 +50,7 @@ use crate::logf;
 use crate::system::clock;
 use crate::thermostat::bridge::{eco_targets, hot_water_boost, hot_water_boost_step, Bridge};
 use crate::thermostat::commands::LOCK_PIN_HASH;
+use crate::units::{hundredths, tenths};
 
 /// A paired sensor's state topic: nulls while it has no fresh reading.
 fn sensor_state(sensor: &crate::thermostat::bridge::PairedSensor) -> String {
@@ -672,7 +673,7 @@ impl Bridge {
         }
         if crate::device::current().light {
             let lux = sensed.light.and_then(|reading| crate::thermostat::light::lux(dev, reading));
-            shown.insert("illuminance".into(), lux.map_or(Value::Null, |lux| ((lux * 100.0).round() / 100.0).into()));
+            shown.insert("illuminance".into(), lux.map_or(Value::Null, |lux| hundredths(lux).into()));
         }
         let (brightness, automatic) = crate::nlclient::brightness::reported(dev, self.brightness.shown());
         shown.insert("screen_brightness".into(), brightness.map_or(Value::Null, Value::from));
@@ -707,7 +708,7 @@ impl Bridge {
         shown.insert("mqtt_reconnects".into(), reconnects.into());
         shown.insert("mqtt_last_disconnect".into(), last_end.map_or(Value::Null, Value::from));
         shown.insert("wakes".into(), self.mqtt.wakes.load(Ordering::Relaxed).into());
-        let asleep = crate::system::wake::asleep_percent().map(|p| (p * 10.0).round() / 10.0);
+        let asleep = crate::system::wake::asleep_percent().map(tenths);
         shown.insert("asleep".into(), asleep.map_or(Value::Null, Value::from));
         shown
     }

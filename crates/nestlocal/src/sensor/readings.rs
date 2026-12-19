@@ -34,7 +34,7 @@ fn sample(line: &str) -> Option<(&str, Sample)> {
     let at = NaiveDateTime::parse_from_str(time, "%Y-%m-%dT%H:%M:%S").ok()?.and_utc().timestamp();
     let fields: Vec<&str> = fields.split_ascii_whitespace().collect();
     let temperature = fields.first()?.parse::<f64>().ok().filter(|t| t.is_finite())?;
-    let temperature = (temperature * 10.0).round() / 10.0;
+    let temperature = crate::units::tenths(temperature);
     let integer = |at: usize| fields.get(at)?.parse::<i64>().ok();
     Some((bucket, Sample { at, temperature, battery: integer(5), rssi: integer(7) }))
 }

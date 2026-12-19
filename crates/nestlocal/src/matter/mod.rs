@@ -97,6 +97,7 @@ use serde_json::Value;
 use crate::cloud::json::{number, sprint, truthy, Fields};
 use crate::logf;
 use crate::thermostat::bridge::{self, Bridge};
+use crate::units::centi;
 
 use extras::{
     Approach, Backplate, Battery, Display, ExternalTemperature, Fan, FanSchedule, FanTimer, HeatPump, HeatPumpSettings,
@@ -246,11 +247,6 @@ impl View {
     pub fn device_number(&self, key: &str) -> Option<f64> {
         number(self.dev.get(key))
     }
-}
-
-/// °C as Matter's hundredths of a degree.
-pub fn centi(celsius: f64) -> i16 {
-    (celsius * 100.0).round() as i16
 }
 
 /// A command the unit's buckets refused, as a Matter status.
