@@ -23,8 +23,9 @@ const NTP_LINES: [(&str, &str); 2] = [("etc/ntp.conf", "server "), ("etc/connman
 /// nlclient's backplate simulator: run it as 1H1C with made-up temperature and humidity.
 const BACKPLATE_SIM: [&str; 3] =
     ["backplatesimulationrun", "backplatesimulationhvactype", "backplatesimulatetempandhum"];
-/// A Heat Link model (Display-3.x, Display-5.x) whose radio nestlocal holds
-/// has no wireless Heat Link any more: nlclient would block on its loss. Asked for,
+/// A Heat Link model (Display-3.x, Display-5.x) run without a Heat Link, or
+/// whose radio nestlocal holds, has no wireless Heat Link: nlclient would
+/// block on its loss. Asked for,
 /// rcS sets using_wwn_boiler in nlclient's settings before it starts, so it
 /// runs as heating a Works With Nest boiler through W1 instead: on, every
 /// boot; off, once, if the marker says an earlier run set it. nlclient keeps
@@ -567,8 +568,8 @@ pub struct Options {
     /// nestlocal joins a Zigbee network through the unit's radio, which it
     /// then has: wpantund stays down.
     pub zigbee: bool,
-    /// Run a Heat Link model as heating a Works With Nest boiler through W1,
-    /// for a radio nestlocal holds.
+    /// Run without a Heat Link: nlclient skips its Heat Link errors, and a
+    /// gen 3 heats as for a Works With Nest boiler through W1.
     pub wwn_boiler: bool,
     /// Doom's files: the DOOM settings entry offers it and nestlocal launches it.
     pub doom: Option<Overlay>,
@@ -692,10 +693,17 @@ fn installs_nestlocal(volume: &mut impl Volume, settings: &crate::bundle::Settin
 
 /// Whether the setup makes nlclient skip its Heat Link wiring errors
 /// (nlclient::heat_link): a Heat Link model whose radio nestlocal holds for
-/// Zigbee or Thread never reaches a wireless Heat Link, and they (H71 on) would stop it.
-/// nlclient's WPAN sleep controller then answers for the stopped wpantund too (nlclient::wpan_sleep).
+/// Zigbee or Thread never reaches a wireless Heat Link, and one run without a
+/// Heat Link (wwn_boiler) has none to reach; they (H1, H71 on) would stop it.
 pub fn silences_heat_link(target: Device, settings: &crate::bundle::Settings) -> bool {
-    matches!(target, Device::J49 | Device::Diamond3 | Device::Onyx) && (settings.zigbee || settings.thread)
+    matches!(target, Device::J49 | Device::Diamond3 | Device::Onyx)
+        && (settings.zigbee || settings.thread || settings.wwn_boiler)
+}
+
+/// Whether nlclient's WPAN sleep controller answers for wpantund, which a
+/// radio nestlocal holds keeps stopped (nlclient::wpan_sleep).
+fn answers_for_wpantund(target: Device, settings: &crate::bundle::Settings) -> bool {
+    silences_heat_link(target, settings) && (settings.zigbee || settings.thread)
 }
 
 /// Reads the installed screen and its backup and prepares the journal, bindings and artwork.
@@ -730,6 +738,7 @@ pub fn prepare_screen(
     let external_temperature = matches!(target, Device::Diamond | Device::J49) && settings.external_temperature;
     let dark_theme = matches!(target, Device::Diamond | Device::J49) && settings.dark_theme;
     let heat_link = silences_heat_link(target, settings);
+    let wpan_sleep = answers_for_wpantund(target, settings);
     let block_cloud = settings.block_cloud;
     let stock = settings.stock_nlclient;
     let build_screen = &|source: &[u8]| -> Result<Vec<u8>> {
@@ -750,6 +759,8 @@ pub fn prepare_screen(
         }
         if heat_link {
             crate::nlclient::heat_link::patch(source, &mut output)?;
+        }
+        if wpan_sleep {
             crate::nlclient::wpan_sleep::patch(source, &mut output)?;
         }
         if block_cloud {
@@ -2790,7 +2801,7 @@ esac
     }
 
     #[test]
-    fn a_radio_nestlocal_holds_silences_heat_link_errors_until_it_is_given_back() {
+    fn a_held_radio_or_no_heat_link_silences_heat_link_errors_until_given_back() {
         let root = std::path::Path::new(env!("UNFR0ZEN_ROOT"));
         let firmware = std::env::var_os("NLCLIENT_FIRMWARE_DIR")
             .map(std::path::PathBuf::from)
@@ -2839,11 +2850,13 @@ esac
             Options { zigbee: true, ..off.clone() },
             Options { matter, thread: Some(thread), ..off.clone() },
             Options { matter, ..off.clone() },
+            Options { wwn_boiler: true, ..off.clone() },
         ] {
             run(&mut volume, &on);
             let output = &volume.files[crate::nlclient::BINARY].2;
             let taken = on.zigbee || on.thread.is_some();
-            assert_eq!(output[at..at + 4] == ret.to_le_bytes(), taken);
+            // Without a Heat Link the check goes on Nest's radio too, wpantund still answering.
+            assert_eq!(output[at..at + 4] == ret.to_le_bytes(), taken || on.wwn_boiler);
             for &i in &stubs {
                 assert_eq!(output[i..i + 4] == answered[i..i + 4], taken);
             }
@@ -3151,9 +3164,12 @@ esac
         .unwrap();
         let without = volume.text("etc/init.d/rcS");
         assert!(!without.contains(WWN_BEGIN));
-        // Zigbee alone does not ask for it.
+        // Zigbee alone does not ask for it; on Nest's radio it can be asked for.
         set_up(&mut volume, &Options { zigbee: true, ..options() }, false).unwrap();
         assert!(!volume.text("etc/init.d/rcS").contains(WWN_BEGIN));
+        set_up(&mut volume, &Options { wwn_boiler: true, ..options() }, false).unwrap();
+        assert!(volume.text("etc/init.d/rcS").contains(r#"<s key="using_wwn_boiler" value="1"/>"#));
+        set_up(&mut volume, &Options { zigbee: true, ..options() }, false).unwrap();
         set_up(&mut volume, &Options { zigbee: true, wwn_boiler: true, ..options() }, false).unwrap();
         let rcs = volume.text("etc/init.d/rcS");
         let block = &rcs[rcs.find(WWN_BEGIN).unwrap()..rcs.find(WWN_END).unwrap() + WWN_END.len()];

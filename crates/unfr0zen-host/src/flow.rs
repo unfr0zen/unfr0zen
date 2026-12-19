@@ -56,7 +56,8 @@ pub struct SetupInputs {
     pub matter_code: Option<String>,
     /// Join a Zigbee network through the unit's radio, as a thermostat.
     pub zigbee: bool,
-    /// Run a Heat Link model as heating a Works With Nest boiler through W1.
+    /// Run without a Heat Link: no Heat Link errors, and a gen 3 Heat Link
+    /// model heats as for a Works With Nest boiler through W1.
     pub wwn_boiler: bool,
     /// Doom, launched from the DOOM settings entry (through nestlocal).
     pub doom: bool,
@@ -162,9 +163,6 @@ impl SetupInputs {
         }
         if self.matter_thread && (!matter || self.zigbee) {
             return Err(failure("Matter over Thread requires Matter and cannot share the radio with Zigbee"));
-        }
-        if self.wwn_boiler && !self.zigbee && !self.matter_thread {
-            return Err(failure("--wwn-boiler is for a radio nestlocal holds: it needs --zigbee or --matter-thread"));
         }
         if self.external_temperature && self.mqtt.is_none() && !matter && !self.zigbee {
             return Err(failure("--external-temperature takes its readings over --mqtt, --matter or --zigbee"));
@@ -434,16 +432,14 @@ mod describe_tests {
     }
 
     #[test]
-    fn the_boiler_option_needs_a_radio_nestlocal_holds() {
+    fn the_boiler_option_goes_with_any_radio() {
         let alone = SetupInputs { wwn_boiler: true, ..SetupInputs::default() };
-        assert!(alone.build().err().unwrap().to_string().contains("--wwn-boiler"));
+        assert!(alone.build().unwrap().wwn_boiler);
         let mqtt = SetupInputs { mqtt: Some("broker".into()), ..alone.clone() };
-        assert!(mqtt.build().is_err(), "MQTT leaves the radio to Nest");
-        let zigbee = SetupInputs { zigbee: true, ..alone.clone() };
+        assert!(mqtt.build().unwrap().wwn_boiler, "Nest's radio, no Heat Link");
+        let zigbee = SetupInputs { zigbee: true, ..alone };
         assert!(zigbee.build().unwrap().wwn_boiler);
         assert_eq!(zigbee.describe(), "--zigbee --wwn-boiler");
-        let thread = SetupInputs { matter: true, matter_thread: true, ..alone };
-        assert!(thread.build().unwrap().wwn_boiler);
         assert!(
             !SetupInputs { zigbee: true, ..SetupInputs::default() }.build().unwrap().wwn_boiler,
             "off unless asked"

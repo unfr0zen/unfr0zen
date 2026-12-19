@@ -167,7 +167,11 @@ struct Remembered {
     matter: bool,
     matter_thread: bool,
     zigbee: bool,
+    /// Heat without the Heat Link, as set for a radio nestlocal holds.
     wwn_boiler: bool,
+    /// As set on Nest's radio. Older apps kept the switch on there when the
+    /// radio went back to Nest: their files lack this, and it reads off.
+    wwn_boiler_nest_radio: bool,
     ssh: bool,
     ssh_password_login: bool,
     ssh_key: Option<PathBuf>,
@@ -207,6 +211,7 @@ impl Form {
             matter_thread: self.radio == Radio::Thread,
             zigbee: self.radio == Radio::Zigbee,
             wwn_boiler: self.wwn_boiler,
+            wwn_boiler_nest_radio: self.wwn_boiler && !self.holds_radio(),
             ssh: self.ssh,
             ssh_password_login: self.ssh_password_login,
             ssh_key: self.ssh_key.path.clone(),
@@ -242,7 +247,7 @@ impl Form {
             (false, true) => Radio::Thread,
             _ => Radio::Nest,
         };
-        form.wwn_boiler = r.wwn_boiler;
+        form.wwn_boiler = if form.holds_radio() { r.wwn_boiler } else { r.wwn_boiler_nest_radio };
         form.ssh = r.ssh;
         form.ssh_password_login = r.ssh_password_login;
         form.ssh_key.path = r.ssh_key;
@@ -287,11 +292,11 @@ impl Form {
         self.radio == Radio::Zigbee || (self.matter.on && self.radio == Radio::Thread)
     }
 
-    /// Whether the Heat Link switch is offered: for a gen 3, the one
-    /// generation whose Heat Link models can heat without it, once nestlocal
-    /// takes its radio. The unit's rcS checks its model.
+    /// Whether the Heat Link switch is offered: for the generations with
+    /// Heat Link models, whatever the radio. The unit's rcS checks its model
+    /// before setting it up as heating through W1.
     fn offers_wwn_boiler(&self) -> bool {
-        self.holds_radio() && self.unit() == Some(Device::Diamond3)
+        matches!(self.unit(), Some(Device::J49 | Device::Diamond3 | Device::Onyx))
     }
 
     /// What the run is given: each option as its switch stands, and off
@@ -426,9 +431,10 @@ impl Form {
     fn matter_and_radio_ui(&mut self, ui: &mut egui::Ui) {
         let held = self.holds_radio();
         self.radio_ui(ui);
-        // Taking the radio leaves a model on a wireless Heat Link no other way to heat.
-        if !held && self.holds_radio() {
-            self.wwn_boiler = true;
+        // Taking the radio leaves a model on a wireless Heat Link no other way
+        // to heat; giving it back lets the Heat Link connect again.
+        if held != self.holds_radio() {
+            self.wwn_boiler = !held;
         }
     }
 
@@ -683,7 +689,7 @@ impl Form {
             });
         }
 
-        // A Heat Link model whose radio nestlocal takes heats through W1.
+        // A Heat Link model run without its Heat Link.
         if self.offers_wwn_boiler() {
             crate::group(ui, crate::tr!("setup.group.heating"));
             crate::toggle_card(
@@ -1084,6 +1090,12 @@ mod tests {
             assert!(form.inputs().zigbee && !form.inputs().matter);
             form.matter.on = true;
             click_choice(&mut form, "Thread");
+            form.wwn_boiler = true;
+            click_choice(&mut form, crate::tr!("form.radio.nest"));
+            assert!(form.radio == Radio::Nest && !form.inputs().wwn_boiler, "giving the radio back turns it off");
+            form.wwn_boiler = true;
+            frame(&mut form, vec![]);
+            assert!(form.inputs().wwn_boiler, "on Nest's radio it is the user's choice");
             form.matter.on = false;
             frame(&mut form, vec![]);
             assert!(form.radio == Radio::Nest && !form.any_integration());
@@ -1446,6 +1458,22 @@ mod tests {
         std::fs::write(&path, r#"{"zigbee": true}"#).unwrap();
         let old = Form::recalled(&path);
         assert!(old.radio == Radio::Zigbee && old.backup_first && !old.mqtt.on);
+        // Heat without the Heat Link: an older app's on with Nest's radio is
+        // stale; this app's comes back with either radio.
+        for (text, on) in [
+            (r#"{"wwn_boiler": true}"#, false),
+            (r#"{"wwn_boiler": true, "zigbee": true}"#, true),
+            (r#"{"wwn_boiler": true, "matter": true, "matter_thread": true}"#, true),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(Form::recalled(&path).wwn_boiler, on, "{text}");
+        }
+        for radio in [Radio::Nest, Radio::Zigbee] {
+            for on in [false, true] {
+                Form { radio, wwn_boiler: on, ..Form::new() }.remember(&path).unwrap();
+                assert_eq!(Form::recalled(&path).wwn_boiler, on, "{on}");
+            }
+        }
         // Unreadable: a new form.
         std::fs::write(&path, "not json").unwrap();
         assert!(Form::recalled(&path).radio == Radio::Nest);
@@ -1487,17 +1515,21 @@ mod tests {
     }
 
     #[test]
-    fn the_boiler_is_a_feature_offered_with_the_radio() {
+    fn the_boiler_is_a_feature_of_heat_link_generations() {
         use crate::setup::Step;
         let boiler =
             |form: &Form| form.summary().into_iter().find(|(label, _, _)| *label == crate::tr!("form.wwn_boiler"));
-        let mut form = Form { wwn_boiler: true, last_device: Some(Device::Diamond3), ..Form::default() };
-        assert!(boiler(&form).is_none(), "not offered without a radio nestlocal holds");
-        form.radio = Radio::Zigbee;
-        for other in [None, Some(Device::J49), Some(Device::Onyx)] {
-            let form = Form { last_device: other, radio: Radio::Zigbee, wwn_boiler: true, ..Form::default() };
-            assert!(boiler(&form).is_none() && !form.inputs().wwn_boiler, "only for a gen 3");
+        for unit in [Device::J49, Device::Diamond3, Device::Onyx] {
+            for radio in [Radio::Nest, Radio::Zigbee] {
+                let form = Form { last_device: Some(unit), radio, wwn_boiler: true, ..Form::default() };
+                assert!(boiler(&form).is_some() && form.inputs().wwn_boiler, "{unit:?}");
+            }
         }
+        for other in [None, Some(Device::Diamond)] {
+            let form = Form { last_device: other, wwn_boiler: true, ..Form::default() };
+            assert!(boiler(&form).is_none() && !form.inputs().wwn_boiler, "no Heat Link model");
+        }
+        let form = Form { wwn_boiler: true, last_device: Some(Device::Diamond3), ..Form::default() };
         let (_, value, step) = boiler(&form).unwrap();
         assert_eq!((value.as_str(), step), (crate::tr!("setup.on"), Step::Features));
         assert!(
@@ -1527,12 +1559,9 @@ mod tests {
         assert_eq!(form.inputs().ssh_public_key.as_deref(), Some(std::path::Path::new("key.pub")));
         form.wwn_boiler = true;
         form.last_device = Some(Device::Diamond3);
-        assert!(!form.inputs().wwn_boiler, "only for a radio nestlocal holds");
-        form.radio = Radio::Zigbee;
-        assert!(form.inputs().wwn_boiler);
+        assert!(form.inputs().wwn_boiler, "on Nest's radio too");
         form.ssh = false;
         assert!(form.config().unwrap().options.wwn_boiler);
-        form.radio = Radio::Nest;
         form.wwn_boiler = false;
         form.last_device = Some(Device::J49);
         form.dark_theme = true;
