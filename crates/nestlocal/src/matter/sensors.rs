@@ -126,8 +126,7 @@ impl temperature_measurement::ClusterHandler for Temperature {
 
     fn measured_value(&self, ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {
         let reading = sensor(&self.nest, ctx.attr().endpoint_id).and_then(|s| s.reading);
-        let centi = reading.map(|r| (r.temperature * 100.0).round()).filter(|v| (-27315.0..=32767.0).contains(v));
-        Ok(Nullable::new(centi.map(|v| v as i16)))
+        Ok(Nullable::new(reading.and_then(|r| crate::units::measured_centi(r.temperature))))
     }
 
     fn min_measured_value(&self, _ctx: impl ReadContext) -> Result<Nullable<i16>, Error> {

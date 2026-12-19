@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use crate::cloud::json::{number, truthy, Fields};
 use crate::cloud::store::Store;
+use crate::units::{hundredths, tenths};
 
 /// The bands that may be set, °C: from the narrowest the unit learns, 0.3 °F,
 /// to 1.5 °F, the widest Google's own app offers. nlclient refuses others.
@@ -35,7 +36,7 @@ pub const PRESETS_FAHRENHEIT: [f64; 5] = [0.17, 0.28, 0.39, 0.56, 0.83];
 /// A preset's label in the unit's scale, to the tenth: 0.56 °C reads 1 °F.
 pub fn preset_label(celsius: f64, fahrenheit: bool) -> String {
     let (value, unit) = if fahrenheit { (celsius * 1.8, "°F") } else { (celsius, "°C") };
-    format!("{} {unit}", (value * 10.0).round() / 10.0)
+    format!("{} {unit}", tenths(value))
 }
 /// The band a side takes when it stops being auto with none set or known.
 pub const DEFAULT: f64 = 0.39;
@@ -116,11 +117,6 @@ pub fn parse_state(text: &str) -> Option<Shown> {
     let [_, _, _, heat, cool] = numbers[..] else { return None };
     let band = |h: u32| (h != 0).then(|| f64::from(h) / 100.0);
     Some(Shown { heat: band(heat), cool: band(cool) })
-}
-
-/// °C to the hundredth.
-fn hundredths(celsius: f64) -> f64 {
-    (celsius * 100.0).round() / 100.0
 }
 
 /// A side's band set, °C, if one is stored within the range.

@@ -158,7 +158,7 @@ pub struct NativeState {
 }
 impl NativeState {
     fn apply(&self, ui: &mut Ui) -> f32 {
-        let shown = |v: f32| if self.unit != 0 { v * 1.8 + 32.0 } else { v };
+        let shown = |v: f32| if self.unit != 0 { to_fahrenheit(f64::from(v)) as f32 } else { v };
         let t = &mut ui.thermostat;
         t.unit = if self.unit != 0 { "F" } else { "C" };
         t.current = shown(self.current);
@@ -286,13 +286,18 @@ fn view(value: &Rc<Value>, now: f64, changed: f64, design: f32) -> Ui {
     )
 }
 
+/// °C as °F.
+fn to_fahrenheit(celsius: f64) -> f64 {
+    celsius * 1.8 + 32.0
+}
+
 fn view_at(value: &Rc<Value>, now: f64, changed: f64, design: f32, clock: Clock) -> Ui {
     let dev = &value["dev"];
     let sh = &value["shared"];
     let weather = &value["weather"];
     let epoch = clock.epoch;
     let fahrenheit = dev["temperature_scale"] == "F";
-    let shown = |v: f64| if fahrenheit { (v * 1.8 + 32.0) as f32 } else { v as f32 };
+    let shown = |v: f64| if fahrenheit { to_fahrenheit(v) as f32 } else { v as f32 };
     let temperature = |key: &str| sh[key].as_f64().map(shown).unwrap_or(0.0);
     let mode = sh["target_temperature_type"].as_str().unwrap_or("off");
     let heat = [

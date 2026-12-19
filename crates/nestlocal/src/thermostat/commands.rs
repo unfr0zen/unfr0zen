@@ -8,6 +8,7 @@ use crate::cloud::weather::HAWeather;
 use crate::fields;
 use crate::logf;
 use crate::thermostat::bridge::Bridge;
+use crate::units::{to_celsius, to_fahrenheit};
 
 /// Marks a change as made by the unit's own owner, as the Nest app's
 /// changes were (eco.touched_by and friends).
@@ -55,13 +56,12 @@ fn float(arg: &str) -> Option<f64> {
 
 fn round_temperature_step(c: f64, limits: Option<(f64, f64)>, fahrenheit: bool) -> f64 {
     if fahrenheit {
-        let f = |c: f64| c * 1.8 + 32.0;
-        let degrees = f(c).round();
+        let degrees = to_fahrenheit(c).round();
         let degrees = match limits {
-            Some((low, high)) => degrees.clamp(f(low).ceil(), f(high).floor()),
+            Some((low, high)) => degrees.clamp(to_fahrenheit(low).ceil(), to_fahrenheit(high).floor()),
             None => degrees,
         };
-        (((degrees - 32.0) / 1.8) * 100_000.0).round() / 100_000.0
+        (to_celsius(degrees) * 100_000.0).round() / 100_000.0
     } else {
         let halves = (c * 2.0).round();
         let halves = match limits {

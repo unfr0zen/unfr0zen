@@ -39,8 +39,9 @@ use rs_matter::tlv::{Nullable, NullableBuilder, Octets, OctetsBuilder, TLVArray,
 use rs_matter::{with, Matter};
 
 use super::schedules::{self as msch, day_bit, Pending, Schedules, Transition, Writer, SCHEDULES};
-use super::{centi, failed, Nest, View};
+use super::{failed, Nest, View};
 use crate::thermostat::schedule::{self, Kind};
+use crate::units::{centi, degrees, from_centi};
 
 /// The unit's setpoint range, as the MQTT climate entity has it.
 const MIN: i16 = 900;
@@ -472,8 +473,7 @@ impl<'a> Thermostat<'a> {
             let reported = current
                 .iter()
                 .any(|old| t.days & !old.days == 0 && (t.minutes, t.heat, t.cool) == (old.minutes, old.heat, old.cool));
-            let within =
-                |s: Option<i16>| s.filter(|s| reported || (MIN..=MAX).contains(s)).map(|s| f64::from(s) / 100.0);
+            let within = |s: Option<i16>| s.filter(|s| reported || (MIN..=MAX).contains(s)).map(from_centi);
             let setpoints = match mode {
                 SystemModeEnum::Heat if t.cool.is_none() => within(t.heat).map(|c| (c, c)),
                 SystemModeEnum::Cool if t.heat.is_none() => within(t.cool).map(|c| (c, c)),
@@ -1196,12 +1196,7 @@ impl ClusterHandler for Thermostat<'_> {
 
 /// A Matter temperature to the unit's steps, as the commands round it.
 fn step_centi(centi: i16, fahrenheit: bool) -> i16 {
-    (crate::thermostat::commands::round_temperature(f64::from(centi) / 100.0, fahrenheit) * 100.0).round() as i16
-}
-
-/// A Matter temperature as the °C argument the commands take.
-fn degrees(centi: i16) -> String {
-    format!("{}", f64::from(centi) / 100.0)
+    crate::units::centi(crate::thermostat::commands::round_temperature(from_centi(centi), fahrenheit))
 }
 
 #[cfg(test)]

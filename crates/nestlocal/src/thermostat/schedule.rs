@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 
 use crate::cloud::json::{num, number, sprint, Fields};
 use crate::fields;
+use crate::units::hundredths;
 
 /// Matter schedule handles and the raw weeks kept alongside the device bucket.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -168,14 +169,9 @@ fn hhmm(minutes: u16) -> String {
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
-/// °C to the hundredth, as heating_times shows it.
-fn hundredth(c: f64) -> f64 {
-    (c * 100.0).round() / 100.0
-}
-
 /// The schedule as <base>/heating_times has it: {"mode": "heat", "days":
 /// {"mon": [{"time": "06:00", "temp": 20.5}, ...], ...}}, every day named,
-/// °C to the hundredth; a range schedule's setpoints are {"time", "low",
+/// °C to the hundredths; a range schedule's setpoints are {"time", "low",
 /// "high"}.
 pub fn shown(bucket: &Fields) -> Value {
     let kind = kind(bucket);
@@ -187,12 +183,12 @@ pub fn shown(bucket: &Fields) -> Value {
                 Some(Kind::Range) => range_day(bucket, d)
                     .into_iter()
                     .map(|(m, low, high)| {
-                        serde_json::json!({"time": hhmm(m), "low": num(hundredth(low)), "high": num(hundredth(high))})
+                        serde_json::json!({"time": hhmm(m), "low": num(hundredths(low)), "high": num(hundredths(high))})
                     })
                     .collect(),
                 Some(_) => day(bucket, d)
                     .into_iter()
-                    .map(|(m, c)| serde_json::json!({"time": hhmm(m), "temp": num(hundredth(c))}))
+                    .map(|(m, c)| serde_json::json!({"time": hhmm(m), "temp": num(hundredths(c))}))
                     .collect(),
                 None => Vec::new(),
             };
@@ -220,7 +216,7 @@ pub fn schedule_json(bucket: &Fields, times: &Value) -> Value {
             let mut points = times["days"][*day].as_array().cloned().unwrap_or_default();
             if !points.iter().any(|p| p["time"] == "00:00") {
                 if let Some(carry) = entries(bucket, index).iter().find(|e| midnight_carry(e)).and_then(Temps::of) {
-                    let point = match carry.map(hundredth) {
+                    let point = match carry.map(hundredths) {
                         Temps::One(c) => serde_json::json!({"time":"00:00","temp":num(c)}),
                         Temps::Range(low, high) => serde_json::json!({"time":"00:00","low":num(low),"high":num(high)}),
                     };
@@ -262,7 +258,7 @@ pub fn schedule_days(arg: &str, mode: &str, bucket: &Fields) -> Result<String, S
         }
         // The alias includes the inherited target. Echoing it does not program a new midnight change.
         let existing = entries(bucket, index);
-        let carry = existing.iter().find(|e| midnight_carry(e)).and_then(Temps::of).map(|t| t.map(hundredth));
+        let carry = existing.iter().find(|e| midnight_carry(e)).and_then(Temps::of).map(|t| t.map(hundredths));
         if let Some(carry) = carry.filter(|_| existing.iter().any(is_setpoint)) {
             if points.iter().filter(|p| p["time"] == "00:00").count() == 1
                 && !existing.iter().any(|e| is_setpoint(e) && number(e.get("time")) == Some(0.0))
@@ -451,7 +447,7 @@ pub fn write(bucket: &Fields, arg: &str, now: i64, fahrenheit: bool, limits: (f6
             // An echoed midnight carry stays a carry, including on stock weeks.
             if let Some(e) = old.iter().find(|e| {
                 number(e.get("time")).is_some_and(|s| (s / 60.0).round() == f64::from(m))
-                    && Temps::of(e).is_some_and(|old| old.map(hundredth) == temps || old == temps.map(stored))
+                    && Temps::of(e).is_some_and(|old| old.map(hundredths) == temps || old == temps.map(stored))
                     && (is_setpoint(e)
                         || (m == 0 && week[d].is_empty() && sprint(e.get("entry_type")) == "continuation"))
             }) {

@@ -12,6 +12,7 @@ mod nlclient;
 mod sensor;
 mod system;
 mod thermostat;
+mod units;
 mod update;
 mod zigbee;
 

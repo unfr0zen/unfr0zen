@@ -10,6 +10,7 @@ mod live;
 
 use crate::cloud::json::{num, Fields};
 use crate::nlclient::eventlog::Reader;
+use crate::units::hundredths;
 
 const STALE: i64 = 15 * 60;
 const FUTURE: i64 = 30;
@@ -249,9 +250,7 @@ fn decode(metric: Metric, layout: &Layout, words: &[&str]) -> Value {
             "1" | "true" => true.into(),
             _ => Value::Null,
         },
-        Kind::Decimal => {
-            raw.parse::<f64>().ok().filter(|v| v.is_finite()).map_or(Value::Null, |v| num((v * 100.0).round() / 100.0))
-        }
+        Kind::Decimal => raw.parse::<f64>().ok().filter(|v| v.is_finite()).map_or(Value::Null, |v| num(hundredths(v))),
         Kind::Integer => raw
             .parse::<i64>()
             .ok()
@@ -333,7 +332,7 @@ impl Samples {
                     let flow = values["flow_temperature"].as_f64();
                     let back = values["return_temperature"].as_f64();
                     let difference = match (flow, back) {
-                        (Some(flow), Some(back)) => num(((flow - back) * 100.0).round() / 100.0),
+                        (Some(flow), Some(back)) => num(hundredths(flow - back)),
                         _ => Value::Null,
                     };
                     values.insert("temperature_difference".into(), difference);

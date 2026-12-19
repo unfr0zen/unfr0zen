@@ -17,6 +17,7 @@ use crate::thermostat::commands::{
 };
 use crate::thermostat::naming::Naming;
 use crate::thermostat::occupancy::Occupancy;
+use crate::units::{from_centi, hundredths, tenths};
 
 /// A Nest Temperature Sensor the unit regulates with.
 #[derive(Clone, Debug, PartialEq)]
@@ -261,7 +262,7 @@ impl Bridge {
         s.insert("hold_until".into(), schedule.hold_until.map_or(Value::Null, Value::from));
         let change = self.setpoint_change();
         s.insert("setpoint_change_source".into(), change.map_or(Value::Null, |c| c.source.name().into()));
-        s.insert("setpoint_change_amount".into(), change.map_or(Value::Null, |c| (f64::from(c.amount) / 100.0).into()));
+        s.insert("setpoint_change_amount".into(), change.map_or(Value::Null, |c| from_centi(c.amount).into()));
         s.insert("setpoint_change_time".into(), change.map_or(Value::Null, |c| c.at.into()));
         // Another sensor's reading to the tenth; without the stock rounding,
         // the external thermometer's as it was given.
@@ -506,12 +507,12 @@ pub fn shown(v: Option<&Value>) -> Value {
     let Some(c) = number(v) else {
         return v.cloned().unwrap_or(Value::Null);
     };
-    num((c * 100.0).round() / 100.0)
+    num(hundredths(c))
 }
 
 /// A temperature (°C) to the tenth of a degree.
 fn tenth(v: Option<&Value>) -> Value {
-    number(v).map_or_else(|| shown(v), |c| num((c * 10.0).round() / 10.0))
+    number(v).map_or_else(|| shown(v), |c| num(tenths(c)))
 }
 
 /// A temperature as `shown`, within the range its number entity offers.
@@ -565,7 +566,7 @@ pub(crate) fn backplate_temperature(dev: &Fields) -> Option<f64> {
 /// the whole degree in °F, given in °C to the hundredth.
 pub(crate) fn on_screen(dev: &Fields, v: Option<&Value>) -> Option<f64> {
     let shown = crate::thermostat::commands::round_temperature(number(v)?, sprint(dev.get("temperature_scale")) == "F");
-    Some((shown * 100.0).round() / 100.0)
+    Some(hundredths(shown))
 }
 
 /// What the entities show, from the device and shared buckets.
@@ -927,7 +928,6 @@ pub mod tests {
 
     #[test]
     fn eco_state_stays_within_its_number_entities() {
-        let degrees = |f: f64| (f - 32.0) * 5.0 / 9.0;
         for (key, fahrenheit, want) in [
             ("away_temperature_low", 40.0, ECO_LOW.0),
             ("away_temperature_low", 41.0, 5.0),
@@ -935,7 +935,10 @@ pub mod tests {
             ("away_temperature_high", 76.0, 24.44),
             ("away_temperature_high", 90.0, ECO_HIGH.1),
         ] {
-            let s = state(&obj(json!({"temperature_scale": "F", key: degrees(fahrenheit)})), &obj(json!({})));
+            let s = state(
+                &obj(json!({"temperature_scale": "F", key: crate::units::to_celsius(fahrenheit)})),
+                &obj(json!({})),
+            );
             assert_eq!(s[key], num(want), "{key} at {fahrenheit} °F");
         }
         let s = state(&obj(json!({"temperature_scale": "F"})), &obj(json!({})));
