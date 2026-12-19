@@ -157,6 +157,46 @@ import { isDummyDevice } from "zigbee-herdsman-converters/lib/utils";
 const e = exposes.presets;
 const ea = exposes.access;
 
+// Zigbee2MQTT resolves every device before it loads external converters, so
+// each start first generates a definition for the unit, reading every
+// attribute below it has no cached value for. The unit has none of them, so
+// nothing gets cached and every start reads them again; with the unit offline
+// each read times out and Zigbee2MQTT starts minutes late. Zigbee2MQTT 2.15
+// skips attributes the unit's discovery left out; for older versions, cache a
+// placeholder the generator treats as absent: an application type and unit
+// outside its tables, and a non-numeric range it drops.
+const ANALOG_PLACEHOLDERS = {
+  description: "",
+  applicationType: 0xff0000,
+  engineeringUnits: 0xffff,
+  minPresentValue: "none",
+  maxPresentValue: "none",
+  resolution: 0,
+};
+const GENERATED_DEFINITION_PLACEHOLDERS = {
+  genAnalogInput: ANALOG_PLACEHOLDERS,
+  genAnalogOutput: ANALOG_PLACEHOLDERS,
+  genBinaryInput: { description: "" },
+  genBinaryOutput: { description: "" },
+};
+
+function cacheGeneratedDefinitionPlaceholders(device) {
+  let changed = false;
+  for (const endpoint of device.endpoints) {
+    for (const [cluster, placeholders] of Object.entries(GENERATED_DEFINITION_PLACEHOLDERS)) {
+      if (!endpoint.supportsInputCluster(cluster)) continue;
+      const missing = Object.fromEntries(
+        Object.entries(placeholders).filter(([key]) => endpoint.getClusterAttributeValue(cluster, key) == null),
+      );
+      if (Object.keys(missing).length > 0) {
+        endpoint.saveClusterAttributeKeyValue(cluster, missing);
+        changed = true;
+      }
+    }
+  }
+  if (changed) device.save();
+}
+
 const THERMOSTAT = 1;
 const BACKPLATE = 2;
 const OUTPUTS = {
@@ -2185,6 +2225,9 @@ const definition = {
   // when Zigbee2MQTT starts or meets the thermostat without one, so Home
   // Assistant's number never shows unknown.
   onEvent: async (event) => {
+    if (event.type === "start" && event.data.device && !isDummyDevice(event.data.device)) {
+      cacheGeneratedDefinitionPlaceholders(event.data.device);
+    }
     const start = ["start", "deviceAnnounce"].includes(event.type);
     const interviewed = event.type === "deviceInterview" && event.data.status === "successful";
     const thermostat = event.data.device?.getEndpoint?.(THERMOSTAT);
