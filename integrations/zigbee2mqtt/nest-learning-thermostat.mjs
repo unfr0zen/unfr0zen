@@ -195,6 +195,7 @@ const SWITCHES = {
   emergency_heat_mode: 53,
   heat_band_auto: 61,
   cool_band_auto: 63,
+  stock_temperature_rounding: 64,
 };
 // A heat pump's outdoor lockouts, °C, and Heat Pump Balance.
 const LOCKOUTS = { aux_heat_lockout_temperature: 48, compressor_lockout_temperature: 49 };
@@ -252,6 +253,11 @@ const SWITCH_LABELS = {
     "Cooling band auto",
     "mdi:auto-mode",
     "The unit picks the band itself, learned on firmware 6.2 and later; off keeps cool_band",
+  ],
+  stock_temperature_rounding: [
+    "Stock temperature rounding",
+    "mdi:decimal-decrease",
+    "The room and backplate temperatures as the screen shows them; off: as measured, to the hundredth",
   ],
 };
 const STATES = {

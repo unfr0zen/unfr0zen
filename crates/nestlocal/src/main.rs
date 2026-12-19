@@ -361,6 +361,9 @@ async fn run(config: flags::Config) {
             names,
         )
     });
+    if let Some(bridge) = &bridge {
+        bridge.rounding.keep(std::path::Path::new(&config.temperature_rounding_store));
+    }
     let integration = bridge.clone().filter(|_| integrated);
     if let (Some(bridge), Some(sensor)) = (&integration, &sensor) {
         bridge.attach_sensor(sensor.clone());

@@ -55,7 +55,7 @@ pub const CLUSTER: Cluster<'static> = on_off::FULL_CLUSTER
 /// Where each switch's handler keeps its OnOff and StartUpOnOff, in the
 /// vendor's keys: by its setting rather than its endpoint, which moves with
 /// the equipment. Append only.
-const SETTINGS: [&str; 19] = [
+const SETTINGS: [&str; 20] = [
     "learning_mode",
     "auto_away_enable",
     "sunlight_correction_enabled",
@@ -75,6 +75,7 @@ const SETTINGS: [&str; 19] = [
     "motion",
     "emer_heat_enable",
     "radiant_control_enabled",
+    "stock_temperature_rounding",
 ];
 
 fn kv_key(setting: &str) -> u16 {

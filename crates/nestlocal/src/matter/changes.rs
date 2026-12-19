@@ -62,7 +62,7 @@ pub enum Changed {
 }
 
 /// A device bucket field the unit changes on its own, and what reads it:
-/// the backplate's reading is read rounded, through the state.
+/// the backplate's reading is read through the state.
 fn device_field(field: &str) -> Option<Vec<Path>> {
     Some(match field {
         "current_humidity" => vec![Path::Cluster(THERMOSTAT, Humidity::CLUSTER.id)],
@@ -105,7 +105,7 @@ struct Sensed {
 
 /// A state field, and what reads it. The state copies the device fields
 /// above under their own names (no cluster reads those copies but the
-/// rounded backplate_temperature), and shows the regulating sensor's
+/// backplate_temperature), and shows the regulating sensor's
 /// temperature as current_temperature.
 fn state_field(field: &str) -> Option<Vec<Path>> {
     use thermostat_cluster::AttributeId::{OccupiedCoolingSetpoint, OccupiedHeatingSetpoint, ThermostatRunningState};

@@ -203,6 +203,12 @@ impl Bridge {
                 bridge.publish_state();
             }
         });
+        let bridge = Arc::downgrade(self);
+        self.rounding.on_change(move || {
+            if let Some(bridge) = bridge.upgrade() {
+                bridge.publish_state();
+            }
+        });
         if let Some(live) = &self.mqtt.live {
             let bridge = self.clone();
             live.on_change(move |alive| bridge.publish_availability(alive));
@@ -679,8 +685,8 @@ impl Bridge {
             }
         }
         shown.insert("external_power".into(), self.power.external().map_or(Value::Null, Value::from));
-        if let Some(sensor) = self.sensor.get() {
-            shown.insert("external_temperature".into(), sensor.reading().map_or(Value::Null, Value::from));
+        if self.sensor.get().is_some() {
+            shown.insert("external_temperature".into(), self.external_temperature().map_or(Value::Null, Value::from));
         }
         if let Some(source) = self.temperature_source() {
             shown.insert("temperature_source".into(), source.into());

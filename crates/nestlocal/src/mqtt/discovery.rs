@@ -109,13 +109,15 @@ impl Bridge {
             modes.push("heat_cool");
         }
         // The setpoint step the unit's screen takes; Home Assistant takes a
-        // step in its own unit, unconverted. Its finest precision is 0.1.
+        // step in its own unit, unconverted. Its precision, also in its own
+        // unit, is that step with the stock rounding, else its finest, 0.1.
         let step = if sprint(dev.get("temperature_scale")) == "F" { 1.0 } else { 0.5 };
+        let precision = if self.rounding.rounded() { step } else { 0.1 };
         let mut climate = fields! {
             "state_topic" => Value::Null,
             "modes" => modes,
             "temperature_unit" => "C",
-            "precision" => num(0.1),
+            "precision" => num(precision),
             "temp_step" => num(step),
             "min_temp" => 9,
             "max_temp" => 32,
@@ -623,6 +625,7 @@ impl Bridge {
             },
         );
         sw(&mut add, "screen_brightness_auto", "Screen brightness auto", "mdi:brightness-auto");
+        sw(&mut add, "stock_temperature_rounding", "Stock temperature rounding", "mdi:decimal-decrease");
         // The maintenance band, where the setup set nlclient up to take it:
         // each side's band, and whether it is the unit's own.
         if self.band.offered() {

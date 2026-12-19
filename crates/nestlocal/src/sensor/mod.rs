@@ -161,6 +161,8 @@ pub fn boot_time() -> Duration {
 struct State {
     /// The reading and when it came.
     reading: Option<(i16, Duration)>,
+    /// The reading as given, °C, before the beacon's tenths.
+    given: f64,
     /// A reading not yet sent.
     pending: bool,
     last_beacon: Option<Duration>,
@@ -207,6 +209,7 @@ impl Sensor {
             timeout,
             state: Mutex::new(State {
                 reading: None,
+                given: 0.0,
                 pending: false,
                 last_beacon: None,
                 sequence: identity.sequence.max(taken.map_or(0, |t| t.saturating_add(1))),
@@ -262,6 +265,7 @@ impl Sensor {
         {
             let mut state = self.state.lock().unwrap();
             state.reading = Some((tenths, boot_time()));
+            state.given = celsius;
             state.pending = true;
         }
         if let Some(notify) = self.notify.get() {
@@ -280,6 +284,13 @@ impl Sensor {
     pub fn reading(&self) -> Option<f64> {
         let state = self.state.lock().unwrap();
         self.fresh(&state, boot_time()).map(|tenths| f64::from(tenths) / 10.0)
+    }
+
+    /// The reading as given, °C, while it is fresh: finer than the tenths
+    /// nlclient hears.
+    pub fn given(&self) -> Option<f64> {
+        let state = self.state.lock().unwrap();
+        self.fresh(&state, boot_time()).map(|_| state.given)
     }
 
     fn fresh(&self, state: &State, now: Duration) -> Option<i16> {
