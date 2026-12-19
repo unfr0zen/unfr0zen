@@ -100,7 +100,7 @@ struct Args {
     /// join a Zigbee network through the unit's radio, as a thermostat (replaces the wireless Heat Link); pair by permitting joins on the coordinator
     #[arg(long, help_heading = "Root filesystem options")]
     zigbee: bool,
-    /// run a Heat Link model (Display-3.x, Display-5.x) as heating a Works With Nest boiler through W1; without it firmware 6.4-8 can stop on H71 with no wireless Heat Link (needs --zigbee or --matter-thread)
+    /// run without a Heat Link (gen 2, gen 3, Thermostat E): skip the Heat Link errors (H1, H71, H74), and on a gen 3 up to firmware 6.4-8 heat as for a Works With Nest boiler through W1
     #[arg(long, help_heading = "Root filesystem options")]
     wwn_boiler: bool,
     /// install Doom (shareware episode), launched from the DOOM settings entry; hold the button 3 s to quit
