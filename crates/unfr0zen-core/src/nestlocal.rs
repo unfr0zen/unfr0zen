@@ -350,9 +350,10 @@ pub fn edit_networking_defines(text: &str, zigbee: bool) -> Result<String> {
     Ok(text.replace(from, to))
 }
 
-/// usephoenix 1 (6.4-8) moves the unit to Nest's newer service, which
-/// nestlocal does not speak; 0 keeps it on the one it does. Earlier firmware
-/// has no Phoenix setting and already speaks the older service.
+/// usephoenix 1 (Thermostat E 6.1-9 and 6.5-14, gen 3 6.4-8) moves the unit
+/// to Nest's newer service, which nestlocal does not speak; 0 keeps it on the
+/// one it does, but for a Display-5.x Thermostat E (nlclient::phoenix).
+/// Firmware without the setting already speaks the older service.
 pub fn edit_product_config(text: &str) -> Result<String> {
     static USEPHOENIX: LazyLock<Regex> = LazyLock::new(|| regex(r#"(<a key="usephoenix" value=")([^"]*)("/>)"#));
     if !text.contains("usephoenix") && text.contains("<config>") && text.contains("</config>") {

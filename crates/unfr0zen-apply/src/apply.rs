@@ -403,6 +403,8 @@ fn run(
     ];
     script(&bundle, bundle::PRE_SETUP, out, &env)?;
 
+    let mut volume = if live { LocalVolume::live(root) } else { LocalVolume::new(root) };
+    let phoenix = setup::keeps_off_phoenix(target, &mut volume, &settings)?;
     let screen = bundle.take(bundle::SCREEN).ok_or_else(|| failure(format!("bundle: no {}", bundle::SCREEN)))?;
     let screen_legacy = bundle.take(bundle::SCREEN_LEGACY);
     let manifest = RefCell::new(serde_json::Value::Null);
@@ -417,6 +419,10 @@ fn run(
             // refuses fails here, where its stock executable is saved.
             if heat_link {
                 nlclient::heat_link::site(source)?;
+            }
+            // So is the Display-5 switch to Phoenix.
+            if phoenix {
+                nlclient::phoenix::site(source)?;
             }
             log::info!("Discovering nlclient ABI and linking unfr0zen's settings screens");
             link_screen(source, &screen, screen_legacy.as_deref(), sections)
@@ -434,7 +440,6 @@ fn run(
             }
         }
     };
-    let mut volume = if live { LocalVolume::live(root) } else { LocalVolume::new(root) };
     let prepared = if split {
         log::info!("Preparing nlclient before loading installation files");
         let temperature = bundle.take(bundle::RCS_SCREEN).unwrap_or_default();
