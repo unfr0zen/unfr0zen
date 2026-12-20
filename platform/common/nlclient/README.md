@@ -191,6 +191,21 @@ controller's allow with `WpantundAllowsSleep` (0) in r1. Discovery finds them
 by the controller's give-up messages and the imports they call, in every build
 from 5.6-7 on.
 
+## The Display-5 switch to Phoenix
+
+Every start, right after it logs `client globals: Paired to Phoenix`, a
+Thermostat E's nlclient (6.1-9, 6.3-5, 6.5-14) checks whether the unit is a
+Display-5.x, the model sold with a Heat Link, and if so moves it to Nest's
+newer service, Phoenix, whatever `usephoenix` says: it then waits for
+Phoenix's Weave tunnel and never asks nestlocal's transport for its buckets.
+Where nestlocal serves nlclient's service, the setup makes that check never
+switch (`crates/unfr0zen-core/src/nlclient/phoenix.rs`): the check is
+`cmp r0, #0` on the model test, then `beq` past the switch (6.1-9), which
+becomes `b`, or `bne` to it (6.3-5, 6.5-14), which becomes a no-op; the
+switch is `mov r1, #1`, `mov r0, rN` and a call to the setter that loads
+`isonphoenix` at its start. Gen 3 builds from 6.0-6 test the same model,
+which a gen 3 never is, and are left as they are.
+
 ## Screen hand-over
 
 While the process whose pid is in `/var/run/unfr0zen/screen.owner` is alive,

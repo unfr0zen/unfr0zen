@@ -11,6 +11,7 @@ pub mod heat_link;
 pub mod linker;
 mod lock;
 pub mod menu;
+pub mod phoenix;
 pub mod theme;
 pub mod wpan_sleep;
 use crate::shell::sha256_hex;

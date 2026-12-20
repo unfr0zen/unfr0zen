@@ -691,6 +691,13 @@ fn installs_nestlocal(volume: &mut impl Volume, settings: &crate::bundle::Settin
         || volume.inspect(nestlocal::OPTIONS)?.is_some())
 }
 
+/// Whether the setup keeps a Display-5.x Thermostat E off Phoenix
+/// (nlclient::phoenix): nestlocal serves nlclient's service, which that
+/// model otherwise leaves at every start.
+pub fn keeps_off_phoenix(target: Device, volume: &mut impl Volume, settings: &crate::bundle::Settings) -> Result<bool> {
+    Ok(target == Device::Onyx && installs_nestlocal(volume, settings)?)
+}
+
 /// Whether the setup makes nlclient skip its Heat Link wiring errors
 /// (nlclient::heat_link): a Heat Link model whose radio nestlocal holds for
 /// Zigbee or Thread never reaches a wireless Heat Link, and one run without a
@@ -739,6 +746,7 @@ pub fn prepare_screen(
     let dark_theme = matches!(target, Device::Diamond | Device::J49) && settings.dark_theme;
     let heat_link = silences_heat_link(target, settings);
     let wpan_sleep = answers_for_wpantund(target, settings);
+    let local_service = keeps_off_phoenix(target, volume, settings)?;
     let block_cloud = settings.block_cloud;
     let stock = settings.stock_nlclient;
     let build_screen = &|source: &[u8]| -> Result<Vec<u8>> {
@@ -746,7 +754,7 @@ pub fn prepare_screen(
             return crate::nlclient::Patch::journal(source, source);
         }
         let journal = build_screen(source, &sections(source))?;
-        if !block_cloud && !external_temperature && !dark_theme && !heat_link {
+        if !block_cloud && !external_temperature && !dark_theme && !heat_link && !local_service {
             return Ok(journal);
         }
         log::info!("Patching nlclient in memory");
@@ -762,6 +770,9 @@ pub fn prepare_screen(
         }
         if wpan_sleep {
             crate::nlclient::wpan_sleep::patch(source, &mut output)?;
+        }
+        if local_service {
+            crate::nlclient::phoenix::patch(source, &mut output)?;
         }
         if block_cloud {
             patch_check_url(&mut output, crate::nlclient::BINARY, true)?;
@@ -2862,6 +2873,53 @@ esac
             }
             run(&mut volume, &off);
             assert_eq!(volume.files[crate::nlclient::BINARY].2, screen);
+        }
+    }
+
+    #[test]
+    fn a_thermostat_e_nestlocal_serves_stays_off_phoenix() {
+        let root = std::path::Path::new(env!("UNFR0ZEN_ROOT"));
+        let firmware = std::env::var_os("NLCLIENT_FIRMWARE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join(".work/firmware"));
+        let object = std::env::var_os("NLCLIENT_OBJECT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join("build/custom-screen.o"));
+        let samples = ["nlclient-genE-6.1-9", "nlclient-genE-6.3-5", "nlclient-genE-6.5-14"];
+        let (Ok(sources), Ok(object)) = (
+            samples.iter().map(|name| std::fs::read(firmware.join(name))).collect::<std::io::Result<Vec<_>>>(),
+            std::fs::read(object),
+        ) else {
+            assert!(
+                std::env::var_os("NLCLIENT_REQUIRE_FIRMWARE").is_none(),
+                "strict checks need the Thermostat E samples and screen object"
+            );
+            return;
+        };
+        let pki = nestlocal::generate_pki().unwrap();
+        for (name, source) in samples.iter().zip(sources) {
+            let (at, replacement) = crate::nlclient::phoenix::site(&source).unwrap().unwrap();
+            let run = |volume: &mut FakeVolume, options: &Options| {
+                set_up_on_device(volume, Device::Onyx, options, b"ARMV7", &mut no_pki, false, &|source, sections| {
+                    crate::nlclient::build(source, &object, sections)
+                })
+                .unwrap();
+                volume.files[crate::nlclient::BINARY].2.clone()
+            };
+            let with = |volume: FakeVolume| {
+                let mut volume = onyx(volume);
+                volume.files.insert(crate::nlclient::BINARY.into(), ("0:0".into(), 0o755, source.clone()));
+                volume
+            };
+            // Without nestlocal, nlclient's service stays Nest's and the check stock.
+            let mut plain = with(FakeVolume::new(stock()));
+            let output = run(&mut plain, &options());
+            assert_eq!(output[at..at + 4], source[at..at + 4], "{name}");
+            // Serving it, nestlocal keeps a Display-5.x off Phoenix.
+            let mut volume = with(nestlocal_unit(Some(&pki)));
+            let mqtt = Options { mqtt: Some(Mqtt { url: "broker".into(), ..Mqtt::default() }), ..options() };
+            let output = run(&mut volume, &mqtt);
+            assert_eq!(output[at..at + 4], replacement.to_le_bytes(), "{name}");
         }
     }
 
