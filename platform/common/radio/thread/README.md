@@ -1,6 +1,6 @@
 # Matter over Thread on EM3581 and EM357
 
-Experimental radio and Linux transport for the Nest gen3 and gen2. In the GUI, enable
+Experimental radio and Linux transport for the Nest gen3, Thermostat E (EM3581) and gen2. In the GUI, enable
 Matter and select **Thread support (replaces the wireless Heat Link)**, or pass
 `--matter-thread` with `--matter` to the command-line tool, to install the radio
 firmware, SPI bridge and OpenThread daemon. Thread and Zigbee disable each other's
@@ -64,7 +64,10 @@ it arms an EM3581 alarm 300 ms ahead of its next deadline and publishes an idle
 record only after the bridge acknowledges the SPI command. nestlocal declines
 sleep while the host is busy, the radio interrupt is low, or less than 200 ms
 remain before that alarm. This policy also applies when Matter uses Wi-Fi
-alongside `thread0`. The radio, bridge, daemon and nestlocal must all use matching
+alongside `thread0`. Before opening its PTY the bridge gives the RCP the
+board's transmit power mode with SPI command 7 (`tx_power_mode` in
+`crates/nestlocal/src/device/`): the gen3 and the Thermostat E share an image but
+not a front end. The radio, bridge, daemon and nestlocal must all use matching
 builds; the SPI handshake checks protocol version 2. `zbwake.ko` version 2
 (`2-onyx` for the Thermostat E) holds
 the CPU awake for 100 ms on each IRQ to protect SPI transfers during suspend
@@ -136,8 +139,8 @@ releases listed in `platform/onyx/zbwake/releases`.
 `SDK`, `GSDK`, `OT`, `OT_BUILD`, `OT_HOST_BUILD`, `NESTLOCAL_ZBWAKE` and
 `NESTLOCAL_RADIO` (`NESTLOCAL_RADIO_EM357` for the gen2's Zigbee image) can select existing checkouts, build directories and the
 radio image nestlocal carries. Pass these through Docker when overriding them.
-Outputs are `build/radio/radio.bin` and `radio.identity` (the gen3's radio
-image, from `../Makefile`), `build/radio-em357-zigbee` and
+Outputs are `build/radio/radio.bin` and `radio.identity` (the gen3's and
+Thermostat E's radio image, from `../Makefile`), `build/radio-em357-zigbee` and
 `build/radio-em357-thread` (the gen2's), and `build/thread/thread-rcp`, `ot-daemon`, `ot-ctl` and `nestlocal`.
 `radio.identity` contains the SHA-256 fingerprint of the compiled radio objects,
 stack libraries and linker inputs. It is embedded in the image and installed beside

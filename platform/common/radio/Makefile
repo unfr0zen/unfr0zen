@@ -20,7 +20,7 @@
 
 # The image's version: nestlocal installs its own image on a radio that runs
 # another (it reads it back with EZSP's getXncpInfo). Bump with every change.
-VERSION = 5
+VERSION = 6
 
 SDK   ?= $(error set SDK to a Gecko SDK 2.6 tree)
 GSDK  ?= $(error set GSDK to a gecko_sdk 4.5 tree)
@@ -43,17 +43,14 @@ ZB   = $(SDK)/protocol/zigbee
 
 ifeq ($(PART),em357)
 FAMILY = em35x
-# Nest's set-up (wpantund.conf, ConnectIP's mode 5): boost, the
-# bidirectional port into the board's amplifier, at most -10 dBm to spare the
-# WiFi front end.
-MICRO  = -DCORTEXM3_EM357 -DEZSP_SPI_PORT=2 -DRADIO_TX_POWER_MODE=EMBER_TX_POWER_MODE_BOOST -DRADIO_TX_POWER_MAX=-10
+# Nest's set-up (wpantund.conf): at most -10 dBm to spare the WiFi front end.
+MICRO  = -DCORTEXM3_EM357 -DEZSP_SPI_PORT=2 -DRADIO_TX_POWER_MAX=-10
 # The gen2's loader takes the image from 0x08002000, its address table first.
 PREFIX = 0
 SPI_PATCH = $(PART)/nest-spi.patch
 else
 FAMILY = em358x
-# Nest's set-up (wpantund.conf): the alternate port, into the amplifier.
-MICRO  = -DCORTEXM3_EM3581 -DEZSP_SPI_PORT=1 -DRADIO_TX_POWER_MODE=EMBER_TX_POWER_MODE_ALTERNATE
+MICRO  = -DCORTEXM3_EM3581 -DEZSP_SPI_PORT=1
 # The gen3's loader takes the image from 0x08002000; its bootloader keeps
 # 16 KiB, so 8 KiB of zeros come first, then the address table.
 PREFIX = 8192
