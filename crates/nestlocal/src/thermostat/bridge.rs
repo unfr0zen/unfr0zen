@@ -60,6 +60,8 @@ pub struct Bridge {
     pub band: Arc<crate::nlclient::band::Watch>,
     /// Whether the unit has outside power (system/power.rs).
     pub power: Arc<crate::system::power::Watch>,
+    /// The thermostat this one stands in for, with -remote (remote.rs).
+    pub remote: OnceLock<Arc<crate::thermostat::remote::Remote>>,
     /// Whether temperatures go out as the screen shows them (rounding.rs).
     pub rounding: Arc<crate::thermostat::rounding::Rounding>,
     pub(crate) mqtt: mqtt::State,
@@ -112,6 +114,7 @@ impl Bridge {
             brightness: Arc::new(crate::nlclient::brightness::Watch::default()),
             band: Arc::new(crate::nlclient::band::Watch::default()),
             power: Arc::new(crate::system::power::Watch::default()),
+            remote: OnceLock::new(),
             rounding: Arc::default(),
             mqtt: mqtt::State::new(prefix, discovery, serial, live),
             applying: Mutex::new(()),

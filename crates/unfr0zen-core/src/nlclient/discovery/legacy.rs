@@ -292,6 +292,8 @@ pub(super) fn survey(data: &[u8]) -> Result<Discovery> {
     for (name, address) in super::super::band::natives(band_fixed.as_ref(), unused) {
         api.insert(name.into(), address);
     }
+    let switches = super::super::remote::discover(&elf, &arm).ok();
+    api.insert("native_switch_set".into(), switches.as_ref().map_or(unused, |s| s.set));
     for (bucket, name) in [
         ("device", "16nlCZDeviceBucket"),
         ("shared", "16nlCZSharedBucket"),
@@ -323,6 +325,7 @@ pub(super) fn survey(data: &[u8]) -> Result<Discovery> {
             || name == "native_screen_vtable"
             || name.ends_with("_slot")
             || name.starts_with("native_band_")
+            || name == "native_switch_set"
         {
             continue;
         }
@@ -342,5 +345,6 @@ pub(super) fn survey(data: &[u8]) -> Result<Discovery> {
         dial: None,
         band: None,
         band_fixed,
+        switches,
     })
 }

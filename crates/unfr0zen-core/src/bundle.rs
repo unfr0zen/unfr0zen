@@ -395,6 +395,9 @@ pub struct Settings {
     pub wwn_boiler: bool,
     pub doom: bool,
     pub external_temperature: bool,
+    /// Stands in for another thermostat (setup::Options::remote).
+    #[serde(default)]
+    pub remote: bool,
     pub dark_theme: bool,
     pub ssh: bool,
     pub ssh_public_key: Option<String>,
@@ -463,6 +466,7 @@ impl Settings {
             wwn_boiler: options.wwn_boiler,
             doom: options.doom.is_some(),
             external_temperature: options.external_temperature,
+            remote: options.remote,
             dark_theme: options.dark_theme,
             ssh: options.ssh,
             ssh_public_key: options.ssh_public_key.clone(),
@@ -521,6 +525,7 @@ impl Settings {
             doom: self.doom.then(|| bundle.take_overlay(DOOM)).transpose()?,
             theme: Some(bundle.take_overlay(THEME)?),
             external_temperature: self.external_temperature,
+            remote: self.remote,
             // Only the gen 2's bundle has these: the gen 3 needs neither.
             external_temperature_screen: if self.external_temperature {
                 bundle.take(RCS_SCREEN).unwrap_or_default()

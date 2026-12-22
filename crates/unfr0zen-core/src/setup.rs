@@ -373,10 +373,12 @@ pub fn set_up_ntp(tree: &mut Tree, server: &str) -> Result<()> {
 
 /// Without the flag the simulator is set off, as in stock, so a run without
 /// it undoes an earlier one.
-pub fn set_up_backplate_sim(tree: &mut Tree, enabled: bool) -> Result<()> {
+pub fn set_up_backplate_sim(tree: &mut Tree, enabled: bool, remote: bool) -> Result<()> {
     let mut content = text(tree, "etc/nestlabs/client.config")?;
-    let value = if enabled { "1" } else { "0" };
     for key in BACKPLATE_SIM {
+        // nestlocal has a remote's nlclient read a config of its own (crates/nestlocal/src/thermostat/remote.rs);
+        // this one simulates the wiring too, for a start without that one.
+        let value = if enabled || (remote && key == "backplatesimulationhvactype") { "1" } else { "0" };
         let setting = regex(&format!(r#"<a key="{key}" value="[^"]*"/>"#));
         if setting.find_iter(&content).count() != 1 {
             return device(format!("expected one {key} setting in client.config"));
@@ -581,6 +583,8 @@ pub struct Options {
     /// Regulate from nestlocal's virtual sensor: BLE on gen 3, or the
     /// reviewed native RCS input and Sensors selector patch on gen 1 and gen 2.
     pub external_temperature: bool,
+    /// The unit stands in for another thermostat, switching no equipment.
+    pub remote: bool,
     /// The relocatable native Sensors view helper, linked only on gen 1 and gen 2.
     pub external_temperature_screen: Vec<u8>,
     /// The gen 1's and gen 2's settings screens in the gen 3's dark palette,
@@ -678,6 +682,9 @@ pub struct PreparedScreen {
     /// The screen takes nestlocal's maintenance band: this nlclient learns
     /// the band, or has fixed bands (nlclient::band).
     band: bool,
+    /// nlclient takes the external temperature: false only for a remote whose
+    /// firmware has no input for it, which is set up without.
+    external_temperature: bool,
 }
 
 /// Whether the setup installs nestlocal: for an integration, or again where
@@ -688,6 +695,7 @@ fn installs_nestlocal(volume: &mut impl Volume, settings: &crate::bundle::Settin
         || settings.zigbee
         || settings.doom
         || settings.external_temperature
+        || settings.remote
         || volume.inspect(nestlocal::OPTIONS)?.is_some())
 }
 
@@ -743,6 +751,8 @@ pub fn prepare_screen(
         .collect()
     };
     let external_temperature = matches!(target, Device::Diamond | Device::J49) && settings.external_temperature;
+    let takes_temperature =
+        |source: &[u8]| !settings.remote || crate::nlclient::external_temperature::check_stock(source).is_ok();
     let dark_theme = matches!(target, Device::Diamond | Device::J49) && settings.dark_theme;
     let heat_link = silences_heat_link(target, settings);
     let wpan_sleep = answers_for_wpantund(target, settings);
@@ -754,11 +764,15 @@ pub fn prepare_screen(
             return crate::nlclient::Patch::journal(source, source);
         }
         let journal = build_screen(source, &sections(source))?;
-        if !block_cloud && !external_temperature && !dark_theme && !heat_link && !local_service {
+        let external_temperature = external_temperature && takes_temperature(source);
+        if !settings.remote && !block_cloud && !external_temperature && !dark_theme && !heat_link && !local_service {
             return Ok(journal);
         }
         log::info!("Patching nlclient in memory");
         let mut output = crate::nlclient::Patch::parse(&journal)?.apply(source, false)?;
+        if settings.remote {
+            crate::nlclient::remote::check(source, &output)?;
+        }
         if external_temperature {
             crate::nlclient::external_temperature::patch(source, &mut output, temperature_screen)?;
         }
@@ -782,6 +796,9 @@ pub fn prepare_screen(
     };
     log::info!("Reading nlclient");
     let screen = volume.inspect(crate::nlclient::BINARY)?;
+    if settings.remote && (stock || screen.is_none()) {
+        return device("a remote thermostat requires nlclient, patched");
+    }
     if external_temperature && screen.is_none() {
         return device("the external temperature requires nlclient");
     }
@@ -797,6 +814,7 @@ pub fn prepare_screen(
         if originals.get(original_to).is_some_and(Option::is_some) { original_to } else { crate::nlclient::ORIGINAL };
     let mut screen_patch = None;
     let mut band = false;
+    let mut temperature = true;
     if let Some((owner, mode, sha)) = &screen {
         if !owner.starts_with("0:") || mode & 0o111 == 0 {
             return device("nlclient must be a root-owned executable");
@@ -847,6 +865,9 @@ pub fn prepare_screen(
                 return device("nlclient undo journal does not match the executable");
             }
         }
+        if settings.remote && !source.starts_with(b"\x7fELF") {
+            return device("a remote thermostat requires an ARM ELF nlclient");
+        }
         if external_temperature && !source.starts_with(b"\x7fELF") {
             return device("the external temperature requires an ARM ELF nlclient");
         }
@@ -866,6 +887,10 @@ pub fn prepare_screen(
                 None => build_screen(&source)?,
             };
             band = crate::nlclient::band::takes(&source);
+            temperature = !external_temperature || takes_temperature(&source);
+            if !temperature {
+                log::warn!("This firmware takes no external temperature: the remote shows its own");
+            }
             // The theme preload's bindings, for this stock nlclient; none
             // without themes, or for firmware it does not bind (5.6-7).
             fetch(volume, &mut tree, &mut originals, &[crate::nlclient::theme::BINDINGS], false, false)?;
@@ -919,7 +944,7 @@ pub fn prepare_screen(
         themes = false;
         log::warn!("Settings screens skipped: nlclient is absent");
     }
-    Ok(PreparedScreen { tree, originals, screen, patch: screen_patch, themes, band })
+    Ok(PreparedScreen { tree, originals, screen, patch: screen_patch, themes, band, external_temperature: temperature })
 }
 
 /// Sets up host copies of the device's files in patch_root0.py's order, with
@@ -1074,8 +1099,16 @@ pub fn set_up_with_screen<V: Volume>(
     if volume.shell_binary()? != "0 755" {
         return device("the mounted volume has no root-owned mode-755 bin/busybox or bin/toybox");
     }
-    let PreparedScreen { tree: screen_files, originals: inspected, screen, patch: screen_patch, themes, band } =
-        prepare(volume, &options)?;
+    let PreparedScreen {
+        tree: screen_files,
+        originals: inspected,
+        screen,
+        patch: screen_patch,
+        themes,
+        band,
+        external_temperature,
+    } = prepare(volume, &options)?;
+    options.external_temperature &= external_temperature;
     log::info!("Reading the root volume's files");
     if !themes {
         options.theme = None;
@@ -1199,6 +1232,12 @@ pub fn set_up_with_screen<V: Volume>(
                 *product = nestlocal::stock_ble_on(&String::from_utf8_lossy(product)).into_bytes();
             }
         }
+        if options.remote {
+            let overlay = overlay.as_mut().unwrap();
+            let (_, _, line) = overlay.files.iter_mut().find(|(name, _, _)| name == nestlocal::OPTIONS).unwrap();
+            line.pop();
+            line.extend_from_slice(b" -remote\n");
+        }
         if band {
             let overlay = overlay.as_mut().unwrap();
             let (_, _, line) = overlay.files.iter_mut().find(|(name, _, _)| name == nestlocal::OPTIONS).unwrap();
@@ -1249,7 +1288,7 @@ pub fn set_up_with_screen<V: Volume>(
             }
         }
     }
-    set_up_backplate_sim(&mut tree, options.backplate_sim)?;
+    set_up_backplate_sim(&mut tree, options.backplate_sim, options.remote)?;
     log::info!("Setting up hosts, profile and nlclient's cloud");
     fetch(volume, &mut tree, &mut originals, &["etc/hosts"], options.block_cloud, true)?;
     if tree.contains_key("etc/hosts") {
@@ -1429,10 +1468,13 @@ pub fn set_up_with_screen<V: Volume>(
             new: Some(screen_patch.as_ref().unwrap().output_sha.clone()),
         });
     }
-    // Match the write order: files, staged nlclient, then WRITTEN_LAST; the
+    // A remote's options follow the nlclient that switches nothing: a run cut
+    // short leaves no remote with one that does.
+    let last: Vec<&str> = options.remote.then_some(nestlocal::OPTIONS).into_iter().chain(WRITTEN_LAST).collect();
+    // Match the write order: files, staged nlclient, then `last`; the
     // root volume's and scratch's apart.
     let (mut sizes, mut scratch_sizes) = (Vec::new(), Vec::new());
-    for write in writes.iter().filter(|write| !WRITTEN_LAST.contains(&write.name.as_str())) {
+    for write in writes.iter().filter(|write| !last.contains(&write.name.as_str())) {
         let name = &write.name;
         let old = if originals.get(name).is_some_and(Option::is_some) { volume.file_size(name)? } else { 0 };
         if scratch::holds(name) { &mut scratch_sizes } else { &mut sizes }.push((write.len, old));
@@ -1441,7 +1483,7 @@ pub fn set_up_with_screen<V: Volume>(
         let patch = screen_patch.as_ref().unwrap();
         sizes.push((patch.stock_len.max(patch.output_len) as u64, patch.stock_len as u64));
     }
-    for write in WRITTEN_LAST.iter().flat_map(|last| writes.iter().filter(move |write| write.name == *last)) {
+    for write in last.iter().flat_map(|last| writes.iter().filter(move |write| write.name == *last)) {
         let old =
             if originals.get(&write.name).is_some_and(Option::is_some) { volume.file_size(&write.name)? } else { 0 };
         sizes.push((write.len, old));
@@ -1475,7 +1517,7 @@ pub fn set_up_with_screen<V: Volume>(
         }
     }
     log::info!("Writing {} files", writes.len());
-    for write in writes.iter_mut().filter(|write| !WRITTEN_LAST.contains(&write.name.as_str())) {
+    for write in writes.iter_mut().filter(|write| !last.contains(&write.name.as_str())) {
         let Write { name, data, sha, owner, mode, .. } = write;
         check_staging_space(volume, name, data.len() as u64)?;
         if scratch::theme_data(name) && updated_seeds.contains(name.as_str()) {
@@ -1509,7 +1551,7 @@ pub fn set_up_with_screen<V: Volume>(
         check_staging_space(volume, crate::nlclient::BINARY, patch.stock_len.max(patch.output_len) as u64)?;
         volume.patch_nlclient(patch)?;
     }
-    for last in WRITTEN_LAST {
+    for last in last {
         for write in writes.iter_mut().filter(|write| write.name == last) {
             check_staging_space(volume, &write.name, write.len)?;
             volume.write(&write.name, &write.data, &write.owner, write.mode)?;
@@ -2356,6 +2398,7 @@ esac
                         patch: None,
                         themes: options.theme.is_some(),
                         band: false,
+                        external_temperature: true,
                     })
                 },
             )
@@ -2460,6 +2503,7 @@ esac
                         patch: None,
                         themes: options.theme.is_some(),
                         band: false,
+                        external_temperature: true,
                     })
                 },
             )
@@ -2549,6 +2593,7 @@ esac
                         patch: None,
                         themes: false,
                         band,
+                        external_temperature: true,
                     })
                 },
             )
@@ -2709,6 +2754,31 @@ esac
     }
 
     #[test]
+    fn a_remote_thermostat_is_an_option_of_nestlocal() {
+        let pki = nestlocal::generate_pki().unwrap();
+        for (remote, takes) in [(true, true), (true, false), (false, true)] {
+            let mut unit = nestlocal_unit(Some(&pki));
+            let mqtt = Some(Mqtt { url: "broker".into(), ..Mqtt::default() });
+            let options = Options { remote, external_temperature: true, mqtt, ..options() };
+            set_up_with_screen(&mut unit, Device::Diamond3, options, b"ARMV7".to_vec(), &mut no_pki, false, |_, _| {
+                Ok(PreparedScreen {
+                    tree: Tree::new(),
+                    originals: Originals::new(),
+                    screen: None,
+                    patch: None,
+                    themes: false,
+                    band: false,
+                    external_temperature: takes,
+                })
+            })
+            .unwrap();
+            let line = unit.text(nestlocal::OPTIONS);
+            let has = |flag| line.split_whitespace().any(|f| f == flag);
+            assert_eq!((has("-remote"), has("-external-temperature")), (remote, takes));
+        }
+    }
+
+    #[test]
     fn the_external_temperature_is_an_option_of_nestlocal_with_nlclients_ble_on() {
         let pki = nestlocal::generate_pki().unwrap();
         let mut volume = nestlocal_unit(Some(&pki));
@@ -2746,6 +2816,108 @@ esac
             assert!(error.to_string().contains("the external temperature requires"), "{error}");
             assert_eq!(volume.files, before);
             assert!(volume.commands.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_remote_needs_an_nlclient_whose_switches_it_can_set() {
+        let pki = nestlocal::generate_pki().unwrap();
+        for binary in [None, Some(b"not an ELF".to_vec()), Some(b"\x7fELF unreviewed".to_vec())] {
+            let mut volume = nestlocal_unit(Some(&pki));
+            if let Some(binary) = binary {
+                volume.files.insert(crate::nlclient::BINARY.into(), ("0:0".into(), 0o755, binary));
+            }
+            let before = volume.files.clone();
+            let run = |volume: &mut FakeVolume, remote| {
+                let mqtt = Some(Mqtt { url: "broker".into(), ..Mqtt::default() });
+                let options = Options { remote, mqtt, ..options() };
+                set_up_on_device(volume, Device::Diamond3, &options, b"ARMV7", &mut no_pki, false, &|source, _| {
+                    crate::nlclient::Patch::journal(source, source)
+                })
+            };
+            run(&mut volume, true).unwrap_err();
+            assert_eq!(volume.files, before);
+            run(&mut volume, false).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_remotes_own_config_simulates_the_wiring_alone() {
+        for (sim, remote, wanted) in [(false, false, ["0"; 3]), (true, false, ["1"; 3]), (false, true, ["0", "1", "0"])]
+        {
+            let config: String = BACKPLATE_SIM.iter().map(|k| format!("<a key=\"{k}\" value=\"-1\"/>\n")).collect();
+            let mut tree = Tree::from([("etc/nestlabs/client.config".to_string(), (config.into_bytes(), 0o644))]);
+            set_up_backplate_sim(&mut tree, sim, remote).unwrap();
+            let expected: String = BACKPLATE_SIM
+                .iter()
+                .zip(wanted)
+                .map(|(k, value)| format!("<a key=\"{k}\" value=\"{value}\"/>\n"))
+                .collect();
+            assert_eq!(text(&tree, "etc/nestlabs/client.config").unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn a_remote_goes_without_the_temperature_and_only_a_remote_has_its_switches() {
+        let root = std::path::Path::new(env!("UNFR0ZEN_ROOT"));
+        let path = |name: &str, default: std::path::PathBuf| std::env::var_os(name).map_or(default, Into::into);
+        let firmware = path("NLCLIENT_FIRMWARE_DIR", root.join(".work/firmware"));
+        let object = path("NLCLIENT_OBJECT", root.join("build/custom-screen.o"));
+        let rcs = path("NLCLIENT_RCS_OBJECT", root.join("build/j49-rcs-screen.o"));
+        let (Ok(source), Ok(object), Ok(rcs)) =
+            (std::fs::read(firmware.join("nlclient-gen2-5.9.4-5")), std::fs::read(object), std::fs::read(rcs))
+        else {
+            assert!(std::env::var_os("NLCLIENT_REQUIRE_FIRMWARE").is_none(), "strict checks need the j49 sample");
+            return;
+        };
+        // The same build without the input the external temperature goes through.
+        let mut without = source.clone();
+        let command = b"Usage: nltestaccess kryptonitedata ";
+        let at = without.windows(command.len()).position(|w| w == command).unwrap();
+        without[at] = b'x';
+        let calls = |volume: &FakeVolume, stock: &[u8]| {
+            crate::nlclient::remote::changed_calls(stock, &volume.files[crate::nlclient::BINARY].2).unwrap()
+        };
+        let pki = nestlocal::generate_pki().unwrap();
+        for (stock, takes) in [(source, true), (without, false)] {
+            let mut volume = nestlocal_unit(Some(&pki));
+            volume.files.get_mut("etc/inittab").unwrap().2 = b"::sysinit:/etc/init.d/rcS\n".to_vec();
+            volume.files.insert(crate::nlclient::BINARY.into(), ("0:0".into(), 0o755, stock.clone()));
+            let run = |volume: &mut FakeVolume, remote: bool| {
+                let options = Options {
+                    remote,
+                    external_temperature: remote,
+                    external_temperature_screen: rcs.clone(),
+                    mqtt: Some(Mqtt { url: "broker".into(), ..Mqtt::default() }),
+                    ..options()
+                };
+                set_up_on_device(volume, Device::J49, &options, b"ARMV7", &mut no_pki, false, &|source, sections| {
+                    let build =
+                        if remote { crate::nlclient::builder::build_remote } else { crate::nlclient::builder::build };
+                    Ok(build(source, &object, sections)?.journal)
+                })
+            };
+            let options =
+                Options { remote: true, mqtt: Some(Mqtt { url: "broker".into(), ..Mqtt::default() }), ..options() };
+            let before = volume.files.clone();
+            set_up_on_device(&mut volume, Device::J49, &options, b"ARMV7", &mut no_pki, false, &|source, sections| {
+                crate::nlclient::build(source, &object, sections)
+            })
+            .unwrap_err();
+            assert_eq!(volume.files, before, "refused with its own control's switches");
+            volume.failing = Some(crate::nlclient::BINARY);
+            assert!(run(&mut volume, true).is_err());
+            assert!(!volume.files.contains_key(nestlocal::OPTIONS), "no remote before its nlclient");
+            volume.failing = None;
+            run(&mut volume, true).unwrap();
+            let flags = volume.text(nestlocal::OPTIONS);
+            assert!(flags.contains(" -remote"), "{flags}");
+            assert_eq!(flags.contains(" -external-temperature"), takes, "{flags}");
+            let (changed, all) = calls(&volume, &stock);
+            assert!(all >= 18 && changed == all, "{changed} of {all}");
+            run(&mut volume, false).unwrap();
+            assert!(!volume.text(nestlocal::OPTIONS).contains(" -remote"));
+            assert_eq!(calls(&volume, &stock), (0, all), "stock calls on any other unit");
         }
     }
 

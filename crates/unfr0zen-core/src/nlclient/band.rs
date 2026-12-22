@@ -91,7 +91,7 @@ fn literal(at: u32, w: u32) -> Option<u32> {
 }
 
 /// The target of `b` or `bl` at `at`, under any condition but 0xf.
-fn branch(at: u32, w: u32) -> Option<u32> {
+pub(super) fn branch(at: u32, w: u32) -> Option<u32> {
     if w >> 28 == 0xf || (w >> 25) & 7 != 5 {
         return None;
     }

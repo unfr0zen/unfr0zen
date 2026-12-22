@@ -62,11 +62,13 @@ const RH: usize = 10;
 
 /// The role the wiring nlclient saved in its settings file calls for: a
 /// sleepy end device on power stealing, else a router. With no wiring saved
-/// (a unit on a stand) a router; a Heat Link powers R and C, so a router.
+/// (a unit on a stand) a router; a Heat Link powers R and C, so a router. A
+/// remote thermostat's saved wiring is simulated: its base's own decides.
 pub fn wanted(settings: &Path) -> Role {
-    let wires = std::fs::read(settings)
-        .ok()
-        .and_then(|file| nlsettings::value(&file, HVAC_WIRES).map(|value| String::from_utf8_lossy(value).into_owned()));
+    let wires = crate::thermostat::remote::own_wires(settings).or_else(|| {
+        let file = std::fs::read(settings).ok()?;
+        nlsettings::value(&file, HVAC_WIRES).map(|value| String::from_utf8_lossy(value).into_owned())
+    });
     match wires {
         Some(wires) if power_stealing(&wires) => Role::SleepyEndDevice,
         _ => Role::Router,

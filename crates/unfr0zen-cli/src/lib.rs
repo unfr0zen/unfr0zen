@@ -109,6 +109,9 @@ struct Args {
     /// regulate from temperatures sent over MQTT, Zigbee or Matter, using one sensor named after the thermostat's room; gen 1 and gen 2 need an nlclient whose RCS input setup finds (5.9.1-6, 5.9.4-5); paired Nest sensors keep working alongside it on gen 3 and Thermostat E; needs --mqtt, --matter or --zigbee
     #[arg(long, help_heading = "Root filesystem options")]
     external_temperature: bool,
+    /// a remote for another thermostat: run no heating, cooling or hot water, wired or through a Heat Link, on a base or on USB power without one, and show and set the thermostat picked in Home Assistant's unfr0zen integration, with its room temperature where the unit takes --external-temperature; needs --mqtt, --matter or --zigbee
+    #[arg(long, conflicts_with = "backplate_sim", help_heading = "Root filesystem options")]
+    remote: bool,
     /// gen 1 and gen 2: show the settings screens in the 3rd generation's dark colours, and the boot logo on black; requires compatible stock palette code
     #[arg(long, help_heading = "Root filesystem options")]
     dark_theme: bool,
@@ -116,7 +119,7 @@ struct Args {
     #[arg(long, help_heading = "Root filesystem options")]
     backplate_sim: bool,
     /// leave nlclient the stock executable: no settings screen or other patch, and take back an earlier run's
-    #[arg(long, conflicts_with_all = ["external_temperature", "dark_theme"], help_heading = "Root filesystem options")]
+    #[arg(long, conflicts_with_all = ["external_temperature", "dark_theme", "remote"], help_heading = "Root filesystem options")]
     stock_nlclient: bool,
     /// let the unit install updates the release key does not sign (a developer's own builds), and older versions
     #[arg(long, help_heading = "Root filesystem options")]
@@ -242,6 +245,7 @@ impl Args {
             wwn_boiler: self.wwn_boiler,
             doom: self.doom,
             external_temperature: self.external_temperature,
+            remote: self.remote,
             dark_theme: self.dark_theme,
             ssh: self.ssh,
             ssh_public_key: self.ssh_public_key.clone(),
@@ -499,6 +503,12 @@ fn update() -> unfr0zen_host::Result<String> {
 mod logged_arguments_tests {
     use super::{logged_arguments, Args};
     use clap::Parser;
+
+    #[test]
+    fn a_remote_thermostat_takes_no_backplate_simulator() {
+        assert!(Args::try_parse_from(["unfr0zen", "--mqtt", "broker", "--remote"]).unwrap().remote);
+        assert!(Args::try_parse_from(["unfr0zen", "--mqtt", "broker", "--remote", "--backplate-sim"]).is_err());
+    }
 
     #[test]
     fn public_key_flag_requires_ssh_and_logs_only_its_filename() {

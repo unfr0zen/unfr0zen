@@ -38,8 +38,8 @@ use rs_matter::dm::endpoints::ROOT_ENDPOINT_ID;
 use rs_matter::dm::{AttrChangeNotifier, AttrId, ClusterId, EndptId};
 
 use super::extras::{
-    Approach, Backplate, Battery, ExternalTemperature, Fan, Humidity, Light, Motion, APPROACH_SENSOR, BACKPLATE,
-    EXTERNAL_TEMPERATURE, FAN, LIGHT_SENSOR, MOTION_SENSOR,
+    Approach, Backplate, Battery, ExternalTemperature, Fan, Humidity, Light, Motion, RemoteStatus, APPROACH_SENSOR,
+    BACKPLATE, EXTERNAL_TEMPERATURE, FAN, LIGHT_SENSOR, MOTION_SENSOR, REMOTE_STATUS,
 };
 use super::thermostat::Thermostat;
 use super::{Nest, THERMOSTAT};
@@ -139,6 +139,7 @@ pub struct Seen {
     /// The state the clusters read (Nest::view).
     state: Fields,
     external: Option<f64>,
+    remote: usize,
     source: Option<&'static str>,
     sensed: Sensed,
     /// Each paired sensor's endpoint, name, temperature and battery (sensors.rs).
@@ -164,6 +165,7 @@ impl Seen {
                 .collect(),
             state: nest.view().state,
             external: nest.external_reading(),
+            remote: nest.remote_status(),
             source: nest.temperature_source(),
             sensed: {
                 let seen = nest.bridge.occupancy.seen();
@@ -211,6 +213,9 @@ impl Seen {
         }
         if self.external != now.external {
             paths.push(Path::Cluster(EXTERNAL_TEMPERATURE, ExternalTemperature::CLUSTER.id));
+        }
+        if self.remote != now.remote {
+            paths.push(Path::Cluster(REMOTE_STATUS, RemoteStatus::CLUSTER.id));
         }
         if self.sensed.occupied != now.sensed.occupied {
             let occupancy = thermostat_cluster::AttributeId::Occupancy as AttrId;
@@ -308,6 +313,7 @@ mod tests {
             local: BTreeMap::new(),
             state,
             external: None,
+            remote: 0,
             source: Some("backplate"),
             sensed: Sensed::default(),
             sensors: vec![],

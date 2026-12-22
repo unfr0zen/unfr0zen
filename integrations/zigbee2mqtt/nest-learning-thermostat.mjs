@@ -376,6 +376,21 @@ const NEXT_SETTING = 0x0004; // UTCTime
 const EXTERNAL_TEMPERATURE = 0x0005; // int16, 0.01 °C
 const MOTION = 0x0006; // bool, write true
 const TIME_ZONE = 0x0007; // string, a tz database name
+const REMOTE_STATUS = 0x0008; // enum8, a place in REMOTE_STATUSES; on a remote thermostat alone
+// What the thermostat a remote one stands in for has and does.
+const REMOTE_STATUSES = [
+  "none",
+  "heat idle",
+  "heat fan",
+  "heat heating",
+  "cool idle",
+  "cool fan",
+  "cool cooling",
+  "heat_cool idle",
+  "heat_cool fan",
+  "heat_cool heating",
+  "heat_cool cooling",
+];
 const HOURLY = 0x1000;
 const DAILY = 0x2000;
 const HOURS = 24;
@@ -387,6 +402,7 @@ const SLOT_LOW = 3; // int16, days only
 const BOOLEAN = 0x10;
 const INT16 = 0x29;
 const UINT8 = 0x20;
+const ENUM8 = 0x30;
 const STRING = 0x42;
 const UTC = 0xe2;
 // UTCTime counts from 2000-01-01 UTC.
@@ -691,6 +707,14 @@ const nest = {
     convert: (model, msg) => {
       const zone = msg.data[TIME_ZONE];
       if (typeof zone === "string") return { time_zone: zone || null };
+    },
+  },
+  remote_status: {
+    cluster: String(WEATHER),
+    type: ["readResponse", "attributeReport"],
+    convert: (model, msg) => {
+      const status = REMOTE_STATUSES[msg.data[REMOTE_STATUS]];
+      if (status) return { remote_status: status };
     },
   },
   paired_sensor: {
@@ -1375,13 +1399,12 @@ const set = {
         }
         return [name, transitions];
       });
-      for (const [name, transitions] of named) {
-        await setWeeklySchedule(entity, {
-          numoftrans: transitions.length,
-          dayofweek: dayBit(WEEK.indexOf(name)),
-          mode: mask,
-          transitions,
-        });
+      // A week is emptied at once: a day at a time, the unit keeps the target it
+      // holds at midnight on days without setpoints.
+      const emptied = named.length === WEEK.length && named.every(([, transitions]) => !transitions.length);
+      const frames = emptied ? [[0x7f, []]] : named.map(([name, points]) => [dayBit(WEEK.indexOf(name)), points]);
+      for (const [dayofweek, transitions] of frames) {
+        await setWeeklySchedule(entity, { numoftrans: transitions.length, dayofweek, mode: mask, transitions });
       }
       const written = new Set(named.map(([name]) => name));
       for (const [index, name] of WEEK.entries()) {
@@ -1570,6 +1593,19 @@ const set = {
       await meta.device.getEndpoint(THERMOSTAT).read(WEATHER, [TIME_ZONE], { manufacturerCode: NEST_LABS });
     },
   },
+  // Written by unfr0zen's Home Assistant integration, so it is no entity.
+  remote_status: {
+    key: ["remote_status"],
+    convertSet: async (entity, key, value, meta) => {
+      const status = REMOTE_STATUSES.indexOf(value);
+      if (status < 0) throw new Error(`remote_status: expected one of ${REMOTE_STATUSES.join(", ")}, got '${value}'`);
+      await writeWeather(meta.device.getEndpoint(THERMOSTAT), { [REMOTE_STATUS]: { type: ENUM8, value: status } });
+      return { state: { remote_status: value } };
+    },
+    convertGet: async (entity, key, meta) => {
+      await meta.device.getEndpoint(THERMOSTAT).read(WEATHER, [REMOTE_STATUS], { manufacturerCode: NEST_LABS });
+    },
+  },
   switches: {
     key: Object.keys(SWITCHES),
     convertSet: async (entity, key, value, meta) => {
@@ -1665,6 +1701,7 @@ const definition = {
     nest.sensor_battery,
     nest.paired_sensor,
     nest.time_zone,
+    nest.remote_status,
     nest.outputs,
     nest.heat_pump,
     nest.lock_range,
@@ -1712,6 +1749,7 @@ const definition = {
     set.external_temperature,
     set.motion,
     set.time_zone,
+    set.remote_status,
   ],
   exposes: (device) => {
     // What the unit's wiring can do: cooling only (0), heating only (2), both.
@@ -2245,6 +2283,10 @@ const definition = {
       await thermostat
         .read(WEATHER, [TIME_ZONE], { manufacturerCode: NEST_LABS })
         .catch((error) => logger.debug(`Time zone read: ${error}`, "zhc:nest"));
+      // Only a remote thermostat has it.
+      await thermostat
+        .read(WEATHER, [REMOTE_STATUS], { manufacturerCode: NEST_LABS })
+        .catch((error) => logger.debug(`Remote status read: ${error}`, "zhc:nest"));
     }
     const selector = event.data.device?.getEndpoint?.(PAIRED_SENSOR_ENDPOINT);
     if ((start || interviewed) && selector) {

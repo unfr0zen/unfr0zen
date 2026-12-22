@@ -768,6 +768,13 @@ impl Bridge {
                 if first {
                     sensor.select_when_ready(&self.store, &self.serial);
                 }
+                // A remote shows the other thermostat's temperature, whatever sensor was chosen before.
+                let id = sensor.bucket.trim_start_matches("kryptonite.");
+                if self.remote.get().is_some() && self.paired_menu().selected.as_deref() != Some(id) {
+                    if let Err(e) = self.select_paired(id) {
+                        logf!("external temperature: {e}");
+                    }
+                }
                 logf!("external temperature: reading {v} °C");
                 Ok(None)
             }
@@ -817,6 +824,14 @@ impl Bridge {
                     logf!("time zone {arg}");
                 }
                 Ok(None)
+            }
+
+            // What the thermostat this one stands in for has and does (remote.rs).
+            "remote_status" => {
+                let remote = self.remote.get().ok_or("this unit is no remote thermostat (-remote)")?;
+                let status = crate::thermostat::remote::parse(arg)?;
+                let dev = self.store.get(&format!("device.{}", self.serial)).map(|o| o.value).unwrap_or_default();
+                Ok(remote.set(status, &dev).map(|change| ("device".into(), change)))
             }
 
             // The filter was changed now: nlclient zeroes its runtime and
@@ -917,6 +932,29 @@ mod tests {
             assert!(b.fields("external_temperature", bad).is_err(), "{bad}");
         }
         assert_eq!(sensor.reading(), Some(21.5));
+    }
+
+    #[test]
+    fn a_remote_thermostat_takes_the_external_temperature_over_any_sensor_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let paired = "kryptonite.18B4300000000001";
+        for (remote, backplate) in [(false, false), (false, true), (true, false), (true, true)] {
+            let b = test_bridge();
+            let sensor = crate::thermostat::bridge::tests::external_sensor(&b, dir.path());
+            if remote {
+                let _ = b.remote.set(Default::default());
+            }
+            let chosen = fields! {
+                "associated_rcs_sensors" => json!([paired, sensor.bucket]), "active_rcs_sensors" => json!([paired]),
+                "rcs_control_setting" => "OVERRIDE",
+            };
+            b.store.merge("rcs_settings.S", &chosen, 0, 0, false);
+            if backplate {
+                b.select_paired("backplate").unwrap();
+            }
+            assert_eq!(b.fields("external_temperature", "21.5"), Ok(None));
+            assert_eq!(crate::sensor::selected(&b.store, "S", &sensor.bucket), remote, "backplate: {backplate}");
+        }
     }
 
     #[test]

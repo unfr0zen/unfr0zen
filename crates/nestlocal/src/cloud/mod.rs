@@ -50,6 +50,11 @@ pub struct Cloud {
     pub origin: String, // https://127.0.0.1
     pub verbose: bool,
     pub paired_keys: Option<crate::sensor::paired::Keys>,
+    /// A remote thermostat: its targets are another's.
+    pub follows: bool,
+    /// The buckets nlclient has listed, as it does when it starts, and not
+    /// put or subscribed to since.
+    pub starting: Mutex<BTreeSet<String>>,
     pub hold: Duration, // how long a subscribe with nothing to send is held
     /// The device bucket to replay once at startup, so nlclient applies the
     /// restored display requests even when its cached buckets match.
@@ -341,6 +346,7 @@ impl Cloud {
             // listed, so the device cannot take it as received.
             let all: Vec<_> = self.store.all().into_iter().map(|o| (o, false)).collect();
             let reply = self.reply_bytes(objects_json(&all));
+            *self.starting.lock().unwrap() = all.iter().map(|(o, _)| o.key.clone()).collect();
             for (o, _) in &all {
                 if o.unconfirmed.is_some() {
                     self.store.resend(&o.key);
@@ -400,9 +406,16 @@ impl Cloud {
                 // A bucket the device sends whole: take it as it stands,
                 // unless ours is newer (Home Assistant changed it since).
                 if !v.is_empty() && self.store.get(key).is_none_or(|srv| srv.timestamp <= ts) {
-                    self.store.merge(key, v, rev, ts, true);
+                    if self.follows && self.starts(key, v) {
+                        if self.store.put(key, v, rev, true, true).1 {
+                            self.store.resend_after(key, rev, ts);
+                        }
+                    } else {
+                        self.store.merge(key, v, rev, ts, true);
+                    }
                 }
             }
+            self.starting.lock().unwrap().remove(key);
             let lacking = m.get("object_revision").is_some() && self.store.confirm(key, rev);
             // A newer device copy must be received before we replay it; do
             // not overwrite the unit's own settings just to apply the display.
@@ -473,6 +486,12 @@ impl Cloud {
         r
     }
 
+    /// Whether these are the first targets, or schedule, the device sends
+    /// since it started.
+    fn starts(&self, key: &str, fields: &Fields) -> bool {
+        store::sets(key, fields) && self.starting.lock().unwrap().remove(key)
+    }
+
     fn put(&self, body: &[u8]) -> Response<Body> {
         let Some(body) = decode_object(body) else {
             return Self::bad_json();
@@ -506,16 +525,18 @@ impl Cloud {
             // pushed while no subscribe was held), which then needs a newer
             // revision still for its next subscribe to fetch it. Without a
             // base, any change it has yet to report holding.
-            let missed = match m.get("base_object_revision").and_then(Value::as_i64) {
+            let started = self.starts(key, &fields);
+            let base = m.get("base_object_revision").and_then(Value::as_i64);
+            let missed = match base {
                 Some(base) => {
                     let behind = self.store.get(key).is_some_and(|srv| srv.revision > base);
                     self.store.confirm(key, base) || behind
                 }
                 None => self.store.get(key).is_some_and(|srv| srv.unconfirmed.is_some()),
             };
-            let (o, _) = self.store.merge(key, &fields, 0, 0, true);
+            let (o, kept) = self.store.put(key, &fields, base.unwrap_or(i64::MAX), started, self.follows);
             out.push((o, false));
-            if missed {
+            if missed || kept {
                 self.store.resend(key);
             }
         }
@@ -555,6 +576,8 @@ mod tests {
             origin: "https://127.0.0.1".into(),
             verbose: false,
             paired_keys: None,
+            follows: false,
+            starting: Mutex::default(),
             hold: Duration::from_secs(290),
             display_replay: Mutex::new(None),
         }
@@ -890,6 +913,126 @@ mod tests {
         )
         .await;
         assert_eq!(body, r#"{"objects":null}"#);
+    }
+
+    /// The device puts `value` in the bucket `key`, from its copy at `base`; the answer's body.
+    async fn put_at(c: &Cloud, key: &str, base: i64, value: Value) -> String {
+        let body = json!({"objects": [{"object_key": key, "base_object_revision": base, "value": value}]});
+        call(c, "/transport/v7/put", &body.to_string()).await.2
+    }
+
+    /// nlclient starts: it lists what the server holds.
+    async fn start(c: &Cloud) {
+        call(c, "/transport/v7/device/device.S", "").await;
+    }
+
+    #[tokio::test]
+    async fn a_target_set_while_nlclient_restarts_is_not_undone_by_the_one_it_had() {
+        // What it had, repeated as it stops, and of one that has started
+        // again whatever its settings had.
+        for (starts, theirs) in [(false, 20.0), (true, 20.0), (true, 18.5)] {
+            let c = cloud();
+            c.store.merge(
+                "shared.S",
+                &fields! {"target_temperature" => 20, "target_change_pending" => false},
+                4,
+                100,
+                true,
+            );
+            subscribe_at(&c, 4, 100).await;
+            c.store.merge(
+                "shared.S",
+                &fields! {"target_temperature" => 18, "target_change_pending" => true},
+                0,
+                0,
+                false,
+            );
+            if starts {
+                start(&c).await;
+            }
+            let put = json!({"target_temperature": theirs, "target_change_pending": false, "current_temperature": 21});
+            put_at(&c, "shared.S", 4, put).await;
+            let o = c.store.get("shared.S").unwrap();
+            assert_eq!(
+                (&o.value["target_temperature"], &o.value["target_change_pending"], &o.value["current_temperature"]),
+                (&json!(18), &json!(true), &json!(21)),
+                "{starts} {theirs}"
+            );
+            assert!(subscribe_at(&c, 5, 100).await.contains(r#""target_temperature":18"#));
+            // nlclient has it now: its own change is taken.
+            subscribe_at(&c, o.revision, o.timestamp).await;
+            put_at(&c, "shared.S", o.revision, json!({"target_temperature": 20, "target_change_pending": false})).await;
+            let o = c.store.get("shared.S").unwrap();
+            assert_eq!(
+                (&o.value["target_temperature"], &o.value["target_change_pending"]),
+                (&json!(20), &json!(false))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_target_turned_as_the_servers_change_arrives_is_the_units() {
+        let c = cloud();
+        c.store.merge("shared.S", &fields! {"target_temperature" => 20}, 4, 100, true);
+        subscribe_at(&c, 4, 100).await;
+        c.store.merge("shared.S", &fields! {"target_temperature" => 18}, 0, 0, false);
+        put_at(&c, "shared.S", 4, json!({"target_temperature": 21})).await;
+        assert_eq!(c.store.get("shared.S").unwrap().value["target_temperature"], json!(21));
+    }
+
+    #[tokio::test]
+    async fn a_remote_starts_with_the_servers_targets_whatever_revision_it_says_it_holds() {
+        for (follows, want) in [(true, 26), (false, 21)] {
+            let c = Cloud { follows, ..cloud() };
+            c.store.merge("shared.S", &fields! {"target_temperature" => 26}, 38, 100, true);
+            subscribe_at(&c, 38, 100).await;
+            start(&c).await;
+            put_at(&c, "shared.S", 38, json!({"current_temperature": 20})).await;
+            let put = json!({"target_temperature": 21, "target_change_pending": false});
+            let answer: Value = serde_json::from_str(&put_at(&c, "shared.S", 38, put).await).unwrap();
+            let (rev, ts) =
+                (int(answer["objects"][0].get("object_revision")), int(answer["objects"][0].get("object_timestamp")));
+            let o = c.store.get("shared.S").unwrap();
+            assert_eq!(o.value["target_temperature"], json!(want));
+            assert_eq!(o.value["target_change_pending"], json!(follows));
+            // With the revision and timestamp the answer gave it.
+            assert_eq!(subscribe_at(&c, rev, ts).await.contains(r#""target_temperature":26"#), follows);
+            // Turned on the unit from then on.
+            put_at(&c, "shared.S", o.revision, json!({"target_temperature": 22})).await;
+            assert_eq!(c.store.get("shared.S").unwrap().value["target_temperature"], json!(22));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remote_starts_with_the_servers_targets_however_nlclient_sends_its_own() {
+        for path in ["put", "subscribe"] {
+            let c = Cloud { follows: true, ..cloud() };
+            c.store.merge("shared.S", &fields! {"target_temperature" => 26}, 38, 100, true);
+            start(&c).await;
+            let body = r#"{"objects":[{"object_key":"shared.S","object_revision":38,"object_timestamp":100,"value":{"target_temperature":21}}]}"#;
+            call(&c, &format!("/transport/v7/{path}"), body).await;
+            assert_eq!(c.store.get("shared.S").unwrap().value["target_temperature"], json!(26), "{path}");
+            assert!(subscribe_at(&c, 38, 100).await.contains(r#""target_temperature":26"#), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_schedule_written_while_nlclient_restarts_is_not_undone_by_the_one_it_had() {
+        let day = |temp: f64| json!({"0": {"0": {"entry_type": "setpoint", "temp": temp, "time": 0, "type": "HEAT"}}});
+        for (mode, want) in [(Some("HEAT"), 21.0), (None, 21.0), (Some("COOL"), 19.0)] {
+            let c = cloud();
+            c.store.merge("schedule.S", &fields! {"schedule_mode" => "HEAT", "days" => day(19.0)}, 4, 100, true);
+            c.store.confirm("schedule.S", 4);
+            c.store.merge("schedule.S", &fields! {"days" => day(21.0)}, 0, 0, false);
+            start(&c).await;
+            let mut put = json!({"days": day(19.0)});
+            if let Some(mode) = mode {
+                put["schedule_mode"] = json!(mode);
+            }
+            put_at(&c, "schedule.S", 4, put).await;
+            let o = c.store.get("schedule.S").unwrap();
+            assert_eq!(o.value["days"]["0"]["0"]["temp"].as_f64(), Some(want), "{mode:?}");
+        }
     }
 
     /// The device subscribes holding shared.S at `rev`; the answer's body.

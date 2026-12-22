@@ -117,13 +117,15 @@ fn link_screen(
     modern: &[u8],
     compact: Option<&[u8]>,
     sections: &[nlclient::menu::Section],
+    remote: bool,
 ) -> Result<nlclient::builder::Built> {
     let object = if nlclient::legacy_abi(source) {
         compact.ok_or_else(|| failure(format!("bundle: no {}", bundle::SCREEN_LEGACY)))?
     } else {
         modern
     };
-    nlclient::builder::build(source, object, sections)
+    let build = if remote { nlclient::builder::build_remote } else { nlclient::builder::build };
+    build(source, object, sections)
 }
 
 /// Exercise the device builder and journal on a single stock executable.
@@ -140,7 +142,7 @@ fn check_nlclient(objects: &Path, stock: &Path) -> Result<()> {
         if compact && (sections.contains(&Section::Themes) || sections.len() > Section::LEGACY.len()) {
             continue;
         }
-        let built = link_screen(&source, &modern, legacy.as_deref(), &sections)
+        let built = link_screen(&source, &modern, legacy.as_deref(), &sections, false)
             .map_err(|e| failure(format!("{sections:?}: {e}")))?;
         let patch = nlclient::Patch::parse(&built.journal)?;
         if built.output == source
@@ -152,7 +154,7 @@ fn check_nlclient(objects: &Path, stock: &Path) -> Result<()> {
         checked += 1;
     }
     // The Heat Link check a radio nestlocal holds silences, over the screen.
-    let built = link_screen(&source, &modern, legacy.as_deref(), &[])?;
+    let built = link_screen(&source, &modern, legacy.as_deref(), &[], false)?;
     let mut output = built.output.clone();
     nlclient::heat_link::patch(&source, &mut output).map_err(|e| failure(format!("Heat Link check: {e}")))?;
     let patch = nlclient::Patch::parse(&nlclient::Patch::journal(&source, &output)?)?;
@@ -355,6 +357,25 @@ fn run_from_memory<T>(_: Vec<u8>, _: impl FnOnce(&str) -> std::io::Result<T>) ->
     Err(failure("updates install on the unit"))
 }
 
+/// Where nestlocal.init binds a remote thermostat's generated config over the
+/// unit's own, which is the one a live update edits; bound again as the unit
+/// restarts into the new setup.
+const REMOTE_CONFIG: &str = "/etc/nestlabs/client.config";
+
+/// The generated config taken off the unit's own by a live update; bound
+/// again when this is dropped, as the update failed.
+struct Unbound;
+
+impl Drop for Unbound {
+    fn drop(&mut self) {
+        let bound =
+            Command::new("mount").args(["-o", "bind", "/var/run/unfr0zen/client.config", REMOTE_CONFIG]).status();
+        if !bound.is_ok_and(|status| status.success()) {
+            log::error!("could not bind the remote thermostat's {REMOTE_CONFIG} again: restart the unit");
+        }
+    }
+}
+
 /// The 64 MB units prepare nlclient before loading the installation payload.
 fn run(
     (bundle_path, options, root, out): (&Path, &Path, &Path, &Path),
@@ -392,7 +413,9 @@ fn run(
         // The unit's settings are the last run's: this run installs this bundle.
         settings.version = bundle.manifest.version.clone();
     }
-    let external_temperature = settings.external_temperature && matches!(target, Device::J49 | Device::Diamond);
+    // A remote is set up without it where nlclient takes none (setup::prepare_screen).
+    let external_temperature =
+        settings.external_temperature && !settings.remote && matches!(target, Device::J49 | Device::Diamond);
     let heat_link = setup::silences_heat_link(target, &settings);
     let pki = settings.pki()?;
     let env = [
@@ -403,6 +426,14 @@ fn run(
     ];
     script(&bundle, bundle::PRE_SETUP, out, &env)?;
 
+    let mut unbound = None;
+    if live && fs::read_to_string("/proc/mounts")?.contains(&format!(" {REMOTE_CONFIG} ")) {
+        let status = Command::new("umount").arg(REMOTE_CONFIG).status()?;
+        if !status.success() {
+            return Err(failure(format!("could not unmount {REMOTE_CONFIG} ({status})")));
+        }
+        unbound = Some(Unbound);
+    }
     let mut volume = if live { LocalVolume::live(root) } else { LocalVolume::new(root) };
     let phoenix = setup::keeps_off_phoenix(target, &mut volume, &settings)?;
     let screen = bundle.take(bundle::SCREEN).ok_or_else(|| failure(format!("bundle: no {}", bundle::SCREEN)))?;
@@ -425,7 +456,7 @@ fn run(
                 nlclient::phoenix::site(source)?;
             }
             log::info!("Discovering nlclient ABI and linking unfr0zen's settings screens");
-            link_screen(source, &screen, screen_legacy.as_deref(), sections)
+            link_screen(source, &screen, screen_legacy.as_deref(), sections, settings.remote)
         };
         match build() {
             Ok(built) => {
@@ -508,6 +539,8 @@ fn run(
         let mut env = env.to_vec();
         env.push(("UNFR0ZEN_CHANGES", changes.len().to_string()));
         script_data(&post_setup, bundle::POST_SETUP, out, &env)?;
+        // The caller restarts the unit into the new setup.
+        std::mem::forget(unbound);
     }
     Ok(())
 }

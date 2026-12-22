@@ -64,6 +64,8 @@ pub struct SetupInputs {
     /// Regulate from an external thermometer's readings: nestlocal plays a Nest
     /// Temperature Sensor.
     pub external_temperature: bool,
+    /// Stand in for another thermostat, switching no equipment.
+    pub remote: bool,
     /// Gen 2's settings screens in the gen 3's dark palette.
     pub dark_theme: bool,
     /// An SSH server on the unit, root logging in with its password; off by default.
@@ -117,6 +119,7 @@ impl SetupInputs {
             ("wwn-boiler", on(self.wwn_boiler)),
             ("doom", on(self.doom)),
             ("external-temperature", on(self.external_temperature)),
+            ("remote", on(self.remote)),
             ("dark-theme", on(self.dark_theme)),
             ("backplate-sim", on(self.backplate_sim)),
             ("stock-nlclient", on(self.stock_nlclient)),
@@ -167,6 +170,11 @@ impl SetupInputs {
         if self.external_temperature && self.mqtt.is_none() && !matter && !self.zigbee {
             return Err(failure("--external-temperature takes its readings over --mqtt, --matter or --zigbee"));
         }
+        if self.remote && self.mqtt.is_none() && !matter && !self.zigbee {
+            return Err(failure("--remote follows another thermostat over --mqtt, --matter or --zigbee"));
+        }
+        // A remote shows the room temperature of the thermostat it follows.
+        let external_temperature = self.external_temperature || self.remote;
         let read =
             |flag: &str, path: &Path| fs::read(path).map_err(|e| failure(format!("{flag}: {}: {e}", path.display())));
         if let Some(server) = self.ntp_server.as_deref().filter(|s| !s.is_empty()) {
@@ -227,8 +235,9 @@ impl SetupInputs {
             // Customizable home screen themes come with nestlocal wherever
             // the unit binds them: the setup decides on the unit.
             theme: Some(assets::theme()),
-            external_temperature: self.external_temperature,
-            external_temperature_screen: if self.external_temperature {
+            external_temperature,
+            remote: self.remote,
+            external_temperature_screen: if external_temperature {
                 assets::J49_RCS_SCREEN.to_vec()
             } else {
                 Vec::new()
@@ -334,12 +343,16 @@ pub(crate) fn stored_pki(directory: &Path) -> Result<Pki> {
 
 /// Links the settings screen against the unit's stock nlclient, keeping
 /// its discovery report in the run directory and the stock binary on failure.
-pub(crate) fn screen_builder(run_dir: &Path) -> impl Fn(&[u8], &[nlclient::menu::Section]) -> Result<Vec<u8>> + '_ {
+pub(crate) fn screen_builder(
+    run_dir: &Path,
+    remote: bool,
+) -> impl Fn(&[u8], &[nlclient::menu::Section]) -> Result<Vec<u8>> + '_ {
     move |source, sections| {
         log::info!("Discovering nlclient ABI and linking unfr0zen's settings screens in memory");
         let path = run_dir.join("nlclient.stock");
         let screen = if nlclient::legacy_abi(source) { assets::CUSTOM_SCREEN_LEGACY } else { assets::CUSTOM_SCREEN };
-        match nlclient::builder::build(source, screen, sections) {
+        let build = if remote { nlclient::builder::build_remote } else { nlclient::builder::build };
+        match build(source, screen, sections) {
             Ok(built) => {
                 fs::write(run_dir.join("nlclient.json"), format!("{:#}\n", built.manifest))?;
                 let status = built.manifest["status"].as_str().unwrap_or_default();
@@ -447,6 +460,14 @@ mod describe_tests {
     }
 
     #[test]
+    fn a_remote_thermostat_takes_the_others_temperature() {
+        let remote = SetupInputs { remote: true, mqtt: Some("broker".into()), ..SetupInputs::default() };
+        let options = remote.build().unwrap();
+        assert!(options.remote && options.external_temperature && !options.external_temperature_screen.is_empty());
+        assert!(!SetupInputs { remote: false, ..remote }.build().unwrap().external_temperature);
+    }
+
+    #[test]
     fn directory_errors_identify_the_requested_path() {
         let directory = tempfile::tempdir().unwrap();
         let parent = directory.path().join("not-a-directory");
@@ -483,7 +504,7 @@ mod describe_tests {
     fn unknown_firmware_keeps_the_stock_nlclient_for_a_report() {
         let directory = tempfile::tempdir().unwrap();
         let stock = b"not an ARM executable";
-        let error = screen_builder(directory.path())(stock, &[]).unwrap_err().to_string();
+        let error = screen_builder(directory.path(), false)(stock, &[]).unwrap_err().to_string();
         let saved = directory.path().join("nlclient.stock");
         assert!(error.contains(saved.to_str().unwrap()), "{error}");
         assert!(error.contains("bug report"), "{error}");

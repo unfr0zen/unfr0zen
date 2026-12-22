@@ -345,6 +345,29 @@ test("time zone writes the weather cluster's zone name with Nest's code and read
   assert.equal(zone.convert(null, { data: { 0: 1200 } }), undefined);
 });
 
+test("a remote thermostat's status is written by its number and read back by name", async () => {
+  const writes = [];
+  const reads = [];
+  const thermostat = { write: async (...args) => writes.push(args), read: async (...args) => reads.push(args) };
+  const meta = { device: { getEndpoint: () => thermostat } };
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  const result = await writer("remote_status").convertSet(null, "remote_status", "heat_cool heating", meta);
+  assert.deepEqual(plain(result), { state: { remote_status: "heat_cool heating" } });
+  assert.equal(writes[0][0], 0xfc00);
+  assert.deepEqual(plain(writes[0][1]), { 8: { type: 0x30, value: 9 } });
+  assert.equal(writes[0][2].manufacturerCode, 0x10d6);
+  await assert.rejects(writer("remote_status").convertSet(null, "remote_status", "heat cooling", meta));
+  await writer("remote_status").convertGet(null, "remote_status", meta);
+  assert.deepEqual(plain(reads), [[0xfc00, [8], { manufacturerCode: 0x10d6 }]]);
+  const convert = (data) =>
+    definition.fromZigbee
+      .filter((c) => c?.cluster === String(0xfc00))
+      .map((c) => c.convert(null, { data }))
+      .filter(Boolean);
+  assert.deepEqual(plain(convert({ 8: 0 })), [{ remote_status: "none" }]);
+  assert.deepEqual(plain(convert({ 0: 1200 })), []);
+});
+
 test("heat pump lockouts and balance write their endpoints and read back", async () => {
   const written = [];
   const meta = {
@@ -784,4 +807,25 @@ test("stock temperature rounding is a switch on endpoint 64", async () => {
   const switches = definition.fromZigbee.find((c) => c?.cluster === "genBinaryOutput");
   const message = { endpoint: { ID: 64 }, data: { presentValue: 1 } };
   assert.equal(switches.convert(null, message).stock_temperature_rounding, "ON");
+});
+
+test("a week is emptied with one command, and otherwise written by day", async () => {
+  const sent = [];
+  const entity = {
+    command: async (_cluster, command, payload) => {
+      if (command === "setWeeklySchedule") sent.push([payload.dayofweek, payload.numoftrans]);
+    },
+  };
+  const write = (days) =>
+    writer("heating_times").convertSet(entity, "heating_times", days, { state: { heating_times: { mode: "heat" } } });
+  const none = { mon: [], tue: [], wed: [], thu: [], fri: [], sat: [], sun: [] };
+  await write(none);
+  assert.deepEqual(sent.splice(0), [[0x7f, 0]]);
+  await write({ mon: [], tue: [] });
+  assert.deepEqual(sent.splice(0), [
+    [0x02, 0],
+    [0x04, 0],
+  ]);
+  await write({ ...none, sun: [{ time: "06:00", temp: 20 }] });
+  assert.equal(sent.length, 7);
 });

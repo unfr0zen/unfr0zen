@@ -120,6 +120,10 @@ pub const TIME: u16 = 0x000A;
 ///           false
 ///   0x0007  time zone            string, a tz database name, as MQTT's
 ///           set/time_zone; reads the unit's zone, empty while unknown
+///   0x0008  remote status       enum8: on a remote thermostat, what the
+///           thermostat it stands in for has and does, by its number in
+///           thermostat/remote.rs, as MQTT's set/remote_status; 0 none, and
+///           absent on any other unit
 ///   0x1hhf  hourly forecast, hour hh (0-23): f = 0 its time (UTCTime; none
 ///           leaves the hour out), 1 temperature (int16), 2 humidity (uint8)
 ///   0x2ddf  daily forecast, day dd (0-5): as hourly, and f = 3 the low
@@ -160,6 +164,7 @@ const NEXT_SETTING: u16 = 0x0004;
 const EXTERNAL_TEMPERATURE: u16 = 0x0005;
 const MOTION: u16 = 0x0006;
 const TIME_ZONE: u16 = 0x0007;
+const REMOTE_STATUS: u16 = 0x0008;
 const HOURLY: u16 = 0x1000;
 const DAILY: u16 = 0x2000;
 const HOURLY_SLOTS: u16 = 24;
@@ -169,8 +174,8 @@ const SLOT_TIME: u16 = 0;
 const SLOT_TEMPERATURE: u16 = 1;
 const SLOT_HUMIDITY: u16 = 2;
 const SLOT_LOW: u16 = 3;
-/// The weather cluster's attributes, ascending.
-static WEATHER_ATTRIBUTES: LazyLock<Vec<u16>> = LazyLock::new(|| {
+/// The weather cluster's attributes, ascending: a remote thermostat's, and any other unit's.
+static REMOTE_WEATHER_ATTRIBUTES: LazyLock<Vec<u16>> = LazyLock::new(|| {
     let mut ids = vec![
         OUTDOOR_TEMPERATURE,
         OUTDOOR_HUMIDITY,
@@ -180,11 +185,14 @@ static WEATHER_ATTRIBUTES: LazyLock<Vec<u16>> = LazyLock::new(|| {
         EXTERNAL_TEMPERATURE,
         MOTION,
         TIME_ZONE,
+        REMOTE_STATUS,
     ];
     ids.extend((0..HOURLY_SLOTS).flat_map(|h| (SLOT_TIME..=SLOT_HUMIDITY).map(move |f| HOURLY | h << 4 | f)));
     ids.extend((0..DAILY_SLOTS).flat_map(|d| (SLOT_TIME..=SLOT_LOW).map(move |f| DAILY | d << 4 | f)));
     ids
 });
+static WEATHER_ATTRIBUTES: LazyLock<Vec<u16>> =
+    LazyLock::new(|| REMOTE_WEATHER_ATTRIBUTES.iter().copied().filter(|id| *id != REMOTE_STATUS).collect());
 /// UTCTime's zero, 2000-01-01 UTC, in seconds since 1970.
 const ZIGBEE_EPOCH: i64 = 946_684_800;
 const NO_TIME: u32 = 0xFFFF_FFFF;
@@ -1198,6 +1206,9 @@ impl Nest {
         if attribute == EXTERNAL_TEMPERATURE {
             return Some(Value::I16(self.bridge.external_temperature().map_or(NONE, centi)));
         }
+        if attribute == REMOTE_STATUS {
+            return self.bridge.remote.get().map(|remote| Value::Enum8(remote.status() as u8));
+        }
         if attribute == MOTION {
             return Some(Value::Bool(false));
         }
@@ -1233,6 +1244,15 @@ impl Nest {
                 return status::INVALID_VALUE;
             };
             return self.apply("external_temperature", &degrees(t));
+        }
+        if attribute == REMOTE_STATUS {
+            let Value::Enum8(status) = value else {
+                return status::INVALID_VALUE;
+            };
+            return match crate::thermostat::remote::STATUSES.get(usize::from(status)) {
+                Some((name, _)) => self.apply("remote_status", name),
+                None => status::INVALID_VALUE,
+            };
         }
         if attribute == MOTION {
             return match value {
@@ -1347,6 +1367,7 @@ impl Clusters for Nest {
             ANALOG_OUTPUT => ANALOG_OUTPUT_ATTRIBUTES,
             ANALOG_INPUT => ANALOG_INPUT_ATTRIBUTES,
             BINARY_INPUT | BINARY_OUTPUT => BINARY_ATTRIBUTES,
+            WEATHER if self.bridge.remote.get().is_some() => REMOTE_WEATHER_ATTRIBUTES.as_slice(),
             WEATHER => WEATHER_ATTRIBUTES.as_slice(),
             HOT_WATER => HOT_WATER_ATTRIBUTES,
             PAIRED_SENSOR => SENSOR_ATTRIBUTES,
@@ -2866,6 +2887,22 @@ mod tests {
         );
         assert_eq!(source(), Some(Value::Bool(false)), "the backplate is chosen");
         assert_eq!(n.write(TEMPERATURE_SOURCE_ENDPOINT, BINARY_INPUT, 0x0055, Value::Bool(true)), status::READ_ONLY);
+    }
+
+    #[test]
+    fn a_remote_status_written_over_zigbee_is_the_other_thermostats() {
+        let n = nest(fields! {}, fields! {});
+        assert_eq!(n.read(1, WEATHER, REMOTE_STATUS), None, "no -remote");
+        assert!(!n.attributes(1, WEATHER).unwrap().contains(&REMOTE_STATUS));
+        let _ = n.bridge.remote.set(Default::default());
+        assert!(n.attributes(1, WEATHER).unwrap().contains(&REMOTE_STATUS));
+        assert_eq!(n.read(1, WEATHER, REMOTE_STATUS), Some(Value::Enum8(0)));
+        assert_eq!(n.write(1, WEATHER, REMOTE_STATUS, Value::Enum8(9)), status::SUCCESS);
+        assert_eq!(n.read(1, WEATHER, REMOTE_STATUS), Some(Value::Enum8(9)));
+        let device = n.bridge.store.get("device.S").unwrap().value;
+        assert_eq!(device[crate::thermostat::remote::FIELD], "heat_cool");
+        assert_eq!(n.write(1, WEATHER, REMOTE_STATUS, Value::Enum8(11)), status::INVALID_VALUE);
+        assert_eq!(n.write(1, WEATHER, REMOTE_STATUS, Value::U8(1)), status::INVALID_VALUE);
     }
 
     #[test]

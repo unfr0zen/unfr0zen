@@ -21,7 +21,7 @@ use nestlocal::device;
 use cloud::{liveness, store, structure, weather};
 use nlclient::{band, brightness, doom, eventlog, screen, settings_ui, theme};
 use system::{clock, entropy, logger, network, power, wake};
-use thermostat::{bridge, heatlink, motion, naming};
+use thermostat::{bridge, heatlink, motion, naming, remote};
 use update::scratch;
 
 use std::sync::Arc;
@@ -197,6 +197,13 @@ fn prepare_settings(config: &flags::Config) {
         Ok(false) => {}
         Err(e) => fatal!("{e}"),
     }
+    if config.remote {
+        remote::prepare(&store::Store::new(&config.state), &config.serial, path.as_ref());
+    } else if remote::stopped() {
+        if let Err(e) = remote::withdraw(path.as_ref()) {
+            logf!("remote thermostat: {e}");
+        }
+    }
     let identity = std::path::Path::new(&config.external_temperature_store);
     let slots = paired_slots(config, device::current().ble.as_ref());
     let where_id = if slots.is_some() || config.external_temperature {
@@ -331,7 +338,8 @@ async fn run(config: flags::Config) {
     let live = liveness::Liveness::new(config.stale);
     tokio::spawn(live.clone().run());
 
-    let wwn_boiler = heatlink::using(std::path::Path::new(&config.settings));
+    // A remote's equipment is that of the thermostat it follows.
+    let wwn_boiler = !config.remote && heatlink::using(std::path::Path::new(&config.settings));
     if wwn_boiler {
         logf!("nestlocal: nlclient runs with {}: it heats while it reports can_heat false", heatlink::KEY);
     }
@@ -399,6 +407,11 @@ async fn run(config: flags::Config) {
             band::watch(bridge.band.clone());
         }
         power::watch(bridge.power.clone());
+        if config.remote {
+            let remote = Arc::new(remote::Remote::default());
+            let _ = bridge.remote.set(remote.clone());
+            tokio::spawn(remote::keep(bridge.clone(), remote, config.settings.clone().into()));
+        }
         bridge.wake_for_boost();
     }
     let mut broker_port = None;
@@ -479,6 +492,8 @@ async fn run(config: flags::Config) {
         verbose: config.verbose,
         hold: config.hold,
         paired_keys,
+        follows: config.remote,
+        starting: Default::default(),
         display_replay: std::sync::Mutex::new(Some(format!("device.{}", config.serial))),
     });
     let stopped = cloud.serve(&config.listen, tls).await;
