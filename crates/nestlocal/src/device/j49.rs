@@ -23,7 +23,7 @@ pub static DEVICE: Device = Device {
         version_at: 0x58,
         selects_zigbee: false,
         tx_power_mode: 0x0001,
-        ncp_wake: Some(NcpWake::ChipSelect),
+        ncp_wake: NcpWake::ChipSelect,
     }),
     // No BLE.
     ble: None,

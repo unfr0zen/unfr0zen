@@ -464,8 +464,8 @@ fn run(
 }
 
 /// Takes up the unit's role on the network it is on: a sleepy end device
-/// polls its parent, and its NCP sleeps between exchanges where it can be
-/// woken; a router does neither. Its role and the network's channel.
+/// polls its parent, and its NCP sleeps between exchanges; a router does
+/// neither. Its role and the network's channel.
 fn on_network(ezsp: &mut Ezsp, settings: &Path, polling: &mut Polling) -> Result<(Role, u8), String> {
     let (role, channel) = network::joined(ezsp)?;
     let wanted = role::wanted(settings);
@@ -475,9 +475,7 @@ fn on_network(ezsp: &mut Ezsp, settings: &Path, polling: &mut Polling) -> Result
     match role {
         Role::SleepyEndDevice => {
             logf!("zigbee: a sleepy end device: no C wire, so the radio sleeps between polls of its parent");
-            if !ezsp.sleep_between_exchanges(true) {
-                logf!("zigbee: this radio cannot be woken from deep sleep here: its processor stays awake");
-            }
+            ezsp.sleep_between_exchanges(true);
         }
         Role::Router => {
             polling.stop(ezsp)?;

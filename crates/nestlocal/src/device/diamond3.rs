@@ -39,5 +39,5 @@ pub const RADIO: Radio = Radio {
     version_at: 0x2058,
     selects_zigbee: true,
     tx_power_mode: 0x0002,
-    ncp_wake: Some(NcpWake::Handshake),
+    ncp_wake: NcpWake::Handshake,
 };
