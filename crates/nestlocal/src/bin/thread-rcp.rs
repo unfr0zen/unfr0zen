@@ -1,5 +1,8 @@
 //! Nest SPI to OpenThread HDLC bridge. Requires exclusive radio access.
-use nestlocal::radio::{spi, wakeup};
+use nestlocal::{
+    device,
+    radio::{spi, wakeup},
+};
 
 fn payload(response: &[u8]) -> Result<&[u8], String> {
     match response.split_first() {
@@ -18,6 +21,13 @@ fn verify_identity(response: &[u8], expected: &str) -> Result<(), String> {
         return Err("RCP firmware identity mismatch; radio needs flashing".into());
     }
     Ok(())
+}
+
+/// The RCP's command for the board's transmit power mode, and its answer: the
+/// mode the radio is then in.
+fn tx_power_mode(mode: u16) -> ([u8; 3], [u8; 3]) {
+    let [low, high] = mode.to_le_bytes();
+    ([7, low, high], [0x52, low, high])
 }
 
 fn main() -> Result<(), String> {
@@ -41,6 +51,11 @@ fn main() -> Result<(), String> {
     verify_identity(&radio.ezsp(&[4]).map_err(|e| format!("RCP identity: {e}"))?, &expected)?;
     if std::env::args().any(|arg| arg == "--probe") {
         return Ok(());
+    }
+    let (command, expected) = tx_power_mode(device::radio()?.tx_power_mode);
+    let answer = radio.ezsp(&command)?;
+    if answer != expected {
+        return Err(format!("RCP transmit power mode: {answer:02x?}, not {expected:02x?}"));
     }
     let mut master = -1;
     let mut slave = -1;
@@ -146,6 +161,12 @@ mod tests {
         response[64] = b'0';
         assert!(verify_identity(&response, &expected).is_err());
         assert!(verify_identity(&response, "invalid").is_err());
+    }
+
+    #[test]
+    fn the_transmit_power_mode_is_sent_and_read_back_low_byte_first() {
+        assert_eq!(tx_power_mode(0), ([7, 0, 0], [0x52, 0, 0]));
+        assert_eq!(tx_power_mode(0x8002), ([7, 0x02, 0x80], [0x52, 0x02, 0x80]));
     }
 
     #[test]

@@ -74,8 +74,8 @@ pub struct Ezsp {
     sequence: u8,
     /// Callbacks read early and put back, handed out before the radio's.
     held: VecDeque<Callback>,
-    /// How the radio is woken from deep sleep; none where it cannot be.
-    wake: Option<NcpWake>,
+    /// How the radio is woken from deep sleep.
+    wake: NcpWake,
     /// The NCP may deep-sleep between exchanges (rest).
     sleepy: bool,
     /// The NCP was asked to sleep and has not been woken since.
@@ -166,12 +166,10 @@ impl Ezsp {
         Ok((frame_id != id::NO_CALLBACKS).then_some(Callback { id: frame_id, params }))
     }
 
-    /// Lets the NCP deep-sleep between exchanges, where the host can wake
-    /// it: a sleepy end device's, whose radio is off between its polls.
-    /// False where its wiring cannot wake it: it then stays awake.
-    pub fn sleep_between_exchanges(&mut self, on: bool) -> bool {
-        self.sleepy = on && self.wake.is_some();
-        self.sleepy
+    /// Lets the NCP deep-sleep between exchanges: a sleepy end device's,
+    /// whose radio is off between its polls.
+    pub fn sleep_between_exchanges(&mut self, on: bool) {
+        self.sleepy = on;
     }
 
     /// Asks the NCP to deep-sleep until its next poll or the host's next
@@ -258,13 +256,8 @@ impl Ezsp {
     }
 
     fn awaken(&mut self) -> Result<(), String> {
-        match self.wake {
-            Some(how) => {
-                self.wakes += 1;
-                self.spi.wake(how).map_err(|e| format!("waking the radio: {e}"))
-            }
-            None => Ok(()),
-        }
+        self.wakes += 1;
+        self.spi.wake(self.wake).map_err(|e| format!("waking the radio: {e}"))
     }
 
     /// How many times the host woke the NCP from deep sleep.

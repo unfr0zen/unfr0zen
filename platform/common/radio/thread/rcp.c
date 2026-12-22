@@ -361,7 +361,6 @@ int threadMain(void) {
     /* The PHY's early-ACK lookup reads the stack's child status table; this
      * personality never joins a Zigbee network, so it reads Thread's instead. */
     emChildStatus = (uint16_t *)threadRadioChildStatus;
-    emberSetTxPowerMode(RADIO_TX_POWER_MODE);
     *(volatile uint32_t *)0xe000edfc |= 1UL << 24; /* DEMCR.TRCENA */
     *(volatile uint32_t *)0xe0001004 = 0;          /* DWT.CYCCNT */
     *(volatile uint32_t *)0xe0001000 |= 1;         /* DWT.CTRL.CYCCNTENA */
@@ -422,10 +421,19 @@ int threadMain(void) {
                 host_alarm_active = delay != 0;
                 host_alarm_pending = false;
             }
+            /* The transmit port and boost the board's front end needs: boards sharing this image differ. */
+            bool power_mode = command == 7 && halHostFrame[0] == 3;
+            if (power_mode)
+                emberSetTxPowerMode(halHostFrame[2] | (halHostFrame[3] << 8));
             halHostFrame[0] = 3;
             halHostFrame[1] = 0x52;
             halHostFrame[2] = 2;
             halHostFrame[3] = init_status;
+            if (power_mode) {
+                uint16_t mode = emberGetTxPowerMode();
+                halHostFrame[2] = mode;
+                halHostFrame[3] = mode >> 8;
+            }
             if (command == 4) {
                 halHostFrame[0] = 65;
                 halCommonMemMove(halHostFrame + 2, rcp_identity, 64);

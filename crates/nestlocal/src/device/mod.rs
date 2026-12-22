@@ -38,9 +38,8 @@ pub struct Radio {
     pub selects_zigbee: bool,
     /// EmberZNet's transmit power mode for the board's front end.
     pub tx_power_mode: u16,
-    /// How the host wakes the Zigbee NCP from deep sleep; none where its
-    /// image cannot be woken with this wiring, and the NCP then stays awake.
-    pub ncp_wake: Option<NcpWake>,
+    /// How the host wakes the Zigbee NCP from deep sleep.
+    pub ncp_wake: NcpWake,
 }
 
 /// How the host wakes a deep-sleeping EmberZNet NCP before a transaction.
@@ -107,7 +106,7 @@ pub struct Device {
     pub name: &'static str,
     /// The model generation: 1, 2, 3, or 4 for the Thermostat E.
     pub generation: u8,
-    /// The fixed 802.15.4 radio configuration. Onyx selects its target at runtime.
+    /// The 802.15.4 radio, where nestlocal drives it.
     pub radio: Option<Radio>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub ble: Option<Ble>,
@@ -184,9 +183,6 @@ fn gen1(cmdline: &str) -> bool {
 
 /// This unit's 802.15.4 radio.
 pub fn radio() -> Result<&'static Radio, String> {
-    if current().name == "onyx" {
-        return onyx::radio();
-    }
     current().radio.as_ref().ok_or_else(|| format!("the {} has no 802.15.4 radio nestlocal drives", current().name))
 }
 
@@ -215,14 +211,20 @@ mod tests {
     }
 
     #[test]
+    fn the_thermostat_e_runs_the_gen_3s_radio_image_through_its_own_transmit_port() {
+        let (onyx, gen3) = (onyx::DEVICE.radio.as_ref().unwrap(), diamond3::DEVICE.radio.as_ref().unwrap());
+        assert_eq!((onyx.zigbee_image, onyx.version_at), (gen3.zigbee_image, gen3.version_at));
+        assert_eq!((onyx.tx_power_mode, gen3.tx_power_mode), (0, 2));
+    }
+
+    #[test]
     fn each_embedded_image_carries_the_makefiles_version() {
         let makefile = include_str!(concat!(env!("UNFR0ZEN_ROOT"), "/platform/common/radio/Makefile"));
         let wanted: u16 = makefile.lines().find_map(|l| l.strip_prefix("VERSION = ")).unwrap().trim().parse().unwrap();
         for (name, radio) in [
             ("diamond3", diamond3::DEVICE.radio.as_ref().unwrap()),
             ("j49", j49::DEVICE.radio.as_ref().unwrap()),
-            ("onyx EM357", &onyx::EM357),
-            ("onyx EM3581", &onyx::EM3581),
+            ("onyx", onyx::DEVICE.radio.as_ref().unwrap()),
         ] {
             let version = radio
                 .zigbee_image
