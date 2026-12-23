@@ -17,7 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use embassy_futures::select::{select, Either};
+use embassy_futures::join::join;
+use embassy_futures::select::{select3, Either3};
 use rs_matter::bdx::BdxDownloadInitiator;
 use rs_matter::crypto::Crypto;
 use rs_matter::dm::clusters::ota_prov::{DownloadProtocolEnum, OtaApplyOutcome, StatusEnum};
@@ -29,6 +30,7 @@ use rs_matter::transport::exchange::Exchange;
 use rs_matter::Matter;
 use serde::{Deserialize, Serialize};
 
+use super::resume::{until, Waiting};
 use crate::logf;
 use crate::update::package::{Expected, Unwrap};
 use crate::update::{self, Updates};
@@ -92,14 +94,55 @@ pub async fn run<C: Crypto + Copy, E: AttrChangeNotifier + EventEmitter>(
     notifier: &E,
     updates: Option<Arc<Updates>>,
     storage: &Path,
+    waiting: &Waiting,
 ) -> Result<(), Error> {
     let updates = updates.filter(|u| u.can_install());
     ota.state.set_update_possible(notifier, updates.is_some());
     let applied = storage.join(APPLIED);
-    if let Some(done) = std::fs::read(&applied).ok().and_then(|data| serde_json::from_slice::<Applied>(&data).ok()) {
-        let _ = std::fs::remove_file(&applied);
-        report_applied(matter, crypto, &done).await;
+    let done = std::fs::read(&applied).ok().and_then(|data| serde_json::from_slice::<Applied>(&data).ok());
+    let _ = std::fs::remove_file(&applied);
+    let report = async {
+        if let Some(done) = done {
+            report_applied(matter, crypto, &done).await;
+        }
+    };
+    join(report, ask(matter, crypto, ota, notifier, updates, &applied, waiting)).await.1
+}
+
+/// A provider to ask, and whether it announced itself: the others are the
+/// default ones.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Due {
+    provider: Provider,
+    announced: bool,
+}
+
+/// The providers to ask now: those that announced themselves, the default ones
+/// `asked` for, and the `absent` ones, unless they are no longer a default.
+fn due(announced: &[Provider], defaults: &[Provider], asked: bool, absent: &[Due]) -> Vec<Due> {
+    let mut due: Vec<Due> = announced.iter().map(|provider| Due { provider: *provider, announced: true }).collect();
+    if asked {
+        due.extend(defaults.iter().map(|provider| Due { provider: *provider, announced: false }));
     }
+    for old in absent {
+        let wanted = old.announced || defaults.contains(&old.provider);
+        if wanted && !due.iter().any(|new| new.provider == old.provider) {
+            due.push(*old);
+        }
+    }
+    due
+}
+
+/// Asks the providers for updates, for as long as the service runs.
+async fn ask<C: Crypto + Copy, E: AttrChangeNotifier + EventEmitter>(
+    matter: &Matter<'_>,
+    crypto: C,
+    ota: &Ota,
+    notifier: &E,
+    updates: Option<Arc<Updates>>,
+    applied: &Path,
+    waiting: &Waiting,
+) -> Result<(), Error> {
     let Some(updates) = updates else {
         // Taken, and refused, as UpdatePossible says.
         loop {
@@ -108,20 +151,31 @@ pub async fn run<C: Crypto + Copy, E: AttrChangeNotifier + EventEmitter>(
         }
     };
     let mut wait = FIRST_QUERY;
+    // Those not back since the restart: a query would wait with them, and hold
+    // the unit awake.
+    let mut absent: Vec<Due> = Vec::new();
+    let is_absent = |due: &Due| waiting.absent(matter, due.provider.fab_idx, due.provider.node_id);
     loop {
-        let defaults = match select(ota.providers.wait_changed(), async_io::Timer::after(wait)).await {
-            Either::First(()) => false,
-            Either::Second(_) => true,
+        let back = async {
+            if absent.is_empty() {
+                std::future::pending::<()>().await;
+            }
+            until(|| !absent.iter().all(is_absent)).await;
+        };
+        let asked = match select3(ota.providers.wait_changed(), async_io::Timer::after(wait), back).await {
+            Either3::First(()) | Either3::Third(()) => false,
+            Either3::Second(_) => true,
         };
         wait = QUERY_EVERY;
-        let announced = ota.providers.take_announced();
-        let mut providers: Vec<Provider> = announced.iter().copied().collect();
-        if defaults {
-            providers.extend((0..ota.providers.len()).filter_map(|i| ota.providers.get(i)));
-        }
-        for provider in providers {
+        let defaults: Vec<Provider> = (0..ota.providers.len()).filter_map(|i| ota.providers.get(i)).collect();
+        for due in due(&ota.providers.take_announced(), &defaults, asked, &std::mem::take(&mut absent)) {
+            if is_absent(&due) {
+                absent.push(due);
+                continue;
+            }
+            let provider = due.provider;
             BUSY.store(true, Ordering::SeqCst);
-            let result = update_from(matter, crypto, ota, notifier, &updates, &provider, &applied).await;
+            let result = update_from(matter, crypto, ota, notifier, &updates, &provider, applied).await;
             BUSY.store(false, Ordering::SeqCst);
             match result {
                 Ok(true) => {
@@ -336,6 +390,18 @@ async fn apply<E: AttrChangeNotifier + EventEmitter>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_absent_provider_is_asked_later_unless_it_is_no_longer_a_default() {
+        let provider = |node_id| Provider { fab_idx: std::num::NonZeroU8::MIN, node_id, endpoint: 0 };
+        let (one, two) = (provider(1), provider(2));
+        let absent = |announced| [Due { provider: one, announced }];
+        assert_eq!(due(&[], &[one, two], false, &absent(false)), absent(false));
+        assert_eq!(due(&[], &[two], false, &absent(false)), [], "removed meanwhile");
+        assert_eq!(due(&[], &[two], false, &absent(true)), absent(true));
+        assert_eq!(due(&[one], &[one], false, &absent(false)), absent(true), "asked once");
+        assert_eq!(due(&[], &[one], true, &absent(true)), absent(false), "asked once");
+    }
 
     #[test]
     fn an_applied_update_survives_the_restart_as_json() {
