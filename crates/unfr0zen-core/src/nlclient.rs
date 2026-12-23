@@ -3,6 +3,7 @@
 mod arm;
 pub mod band;
 pub mod builder;
+pub mod calibration;
 pub mod dark_theme;
 pub mod discovery;
 mod elf;

@@ -127,6 +127,9 @@ pub struct Discovery {
     /// The fixed bands' instructions, where the build has them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub band_fixed: Option<super::band::Fixed>,
+    /// The calls the temperature calibration goes through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<super::calibration::Calibration>,
     /// The setter of a switch's state, which a remote thermostat's goes through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switches: Option<super::remote::Switches>,
@@ -1141,6 +1144,11 @@ fn survey_with(data: &[u8], find_brightness: fn(&Elf) -> Option<Brightness>) -> 
     for (name, address) in super::band::natives(band_fixed.as_ref(), unused) {
         api.insert(name.into(), address);
     }
+    // The temperature calibration: without its calls none reaches the screen
+    // code's, whose names for what they call are bound so that it links.
+    let calibration = super::calibration::discover(&elf, &arm).ok();
+    api.insert("native_backplate_temperature".into(), calibration.map_or(unused, |c| c.set));
+    api.insert("native_wake_thresholds".into(), calibration.map_or(unused, |c| c.thresholds));
     // Without the setter no branch reaches the screen code's, whose name for
     // it is bound so that the payload links.
     let switches = super::remote::discover(&elf, &arm).ok();
@@ -1167,7 +1175,7 @@ fn survey_with(data: &[u8], find_brightness: fn(&Elf) -> Option<Brightness>) -> 
             || name == "native_screen_vtable"
             || name.ends_with("_slot")
             || name.starts_with("native_band_")
-            || name == "native_switch_set"
+            || matches!(name.as_str(), "native_switch_set" | "native_backplate_temperature" | "native_wake_thresholds")
             || aliases.contains(&name.as_str())
         {
             continue;
@@ -1190,6 +1198,7 @@ fn survey_with(data: &[u8], find_brightness: fn(&Elf) -> Option<Brightness>) -> 
         dial,
         band,
         band_fixed,
+        calibration,
         switches,
     };
     Ok((found, objection))

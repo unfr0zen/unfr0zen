@@ -292,6 +292,9 @@ pub(super) fn survey(data: &[u8]) -> Result<Discovery> {
     for (name, address) in super::super::band::natives(band_fixed.as_ref(), unused) {
         api.insert(name.into(), address);
     }
+    let calibration = super::super::calibration::discover(&elf, &arm).ok();
+    api.insert("native_backplate_temperature".into(), calibration.map_or(unused, |c| c.set));
+    api.insert("native_wake_thresholds".into(), calibration.map_or(unused, |c| c.thresholds));
     let switches = super::super::remote::discover(&elf, &arm).ok();
     api.insert("native_switch_set".into(), switches.as_ref().map_or(unused, |s| s.set));
     for (bucket, name) in [
@@ -325,7 +328,7 @@ pub(super) fn survey(data: &[u8]) -> Result<Discovery> {
             || name == "native_screen_vtable"
             || name.ends_with("_slot")
             || name.starts_with("native_band_")
-            || name == "native_switch_set"
+            || matches!(name.as_str(), "native_switch_set" | "native_backplate_temperature" | "native_wake_thresholds")
         {
             continue;
         }
@@ -345,6 +348,7 @@ pub(super) fn survey(data: &[u8]) -> Result<Discovery> {
         dial: None,
         band: None,
         band_fixed,
+        calibration,
         switches,
     })
 }

@@ -153,6 +153,19 @@ fn build_for(source: &[u8], object: &[u8], sections: &[super::menu::Section], re
         let at = elf.offset(band.limit)?;
         output[at..at + 4].copy_from_slice(&super::band::LOAD_LIMIT.to_le_bytes());
     }
+    // The backplate's reading and the thresholds it wakes the unit at go
+    // through the screen code's, which put the calibration in and take it out.
+    if let Some(c) = &discovery.calibration {
+        for (site, name) in
+            [(c.set_site, "custom_backplate_temperature"), (c.thresholds_site, "custom_wake_thresholds")]
+        {
+            let target =
+                *linked.symbols.get(name).ok_or_else(|| crate::Error::Device(format!("no {name} in the payload")))?;
+            let at = elf.offset(site)?;
+            let call = super::band::redirect(site, word(source, at)?, target)?;
+            output[at..at + 4].copy_from_slice(&call.to_le_bytes());
+        }
+    }
     // On a remote alone: elsewhere the screen code's setter would show, and
     // switch, nothing.
     if remote {

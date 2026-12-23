@@ -836,6 +836,12 @@ DECLARE_BAND_SITE(cool_low);
 DECLARE_BAND_SITE(cool_low_add);
 #include "band.h"
 
+/* nlclient's setter of the backplate's temperature, and its encoder of the
+ * temperatures the backplate wakes the unit at. */
+extern void native_backplate_temperature(void *, int);
+extern int native_wake_thresholds(void *, int, int, int, void *);
+#include "calibration.h"
+
 extern int native_switch_set(void *, u32, int);
 #include "remote.h"
 
