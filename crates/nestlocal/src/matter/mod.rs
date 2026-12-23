@@ -25,6 +25,7 @@ mod netifs;
 mod netstore;
 mod ota;
 mod pairing;
+mod resume;
 mod schedules;
 mod sensors;
 mod srp;
@@ -282,6 +283,8 @@ pub fn exchange_open() -> bool {
 /// The max interval granted to every subscription: the spec's publisher limit,
 /// which a publisher may grant whatever the subscriber asks for.
 const SUBSCRIPTION_MAX_INTERVAL: u16 = 60 * 60;
+/// How long after a start the controllers with a subscription are waited for.
+const RESUME_LIMIT: Duration = Duration::from_secs(SUBSCRIPTION_MAX_INTERVAL as u64 - 5 * 60);
 
 /// The first wait before Matter starts again after stopping, doubled on
 /// each stop in a row up to the last.
@@ -640,6 +643,41 @@ fn block_on_transport<F: std::future::Future>(future: F, bluez: bool) -> Result<
     }
 }
 
+/// Matter's socket, sending from the addresses the unit announces.
+fn matter_socket(address: std::net::SocketAddr) -> std::io::Result<async_io::Async<std::net::UdpSocket>> {
+    let socket = async_io::Async::<std::net::UdpSocket>::bind(address)?;
+    #[cfg(target_os = "linux")]
+    if let Err(e) = prefer_lasting_source(socket.get_ref()) {
+        logf!("matter: cannot prefer the announced IPv6 address: {e}");
+    }
+    Ok(socket)
+}
+
+/// Has the kernel send from a lasting IPv6 address over a temporary one, which
+/// Nest's kernels prefer (use_tempaddr 2). The unit announces only its lasting
+/// ones (link_local): an answer from another address belongs to no connection
+/// a firewall or the controller knows.
+#[cfg(target_os = "linux")]
+fn prefer_lasting_source(socket: &std::net::UdpSocket) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let public = libc::IPV6_PREFER_SRC_PUBLIC;
+    // SAFETY: the option's value is an int, which `public` is.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_ADDR_PREFERENCES,
+            (&raw const public).cast(),
+            std::mem::size_of_val(&public) as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 fn prepare_storage(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
@@ -762,10 +800,14 @@ fn run_network<C: NetworkController>(
     // The handlers' startup restored their OnOff; the unit has its own.
     switch_handlers.refresh();
 
+    let waiting = resume::Waiting::default();
+    let subscribed = |fabric, node| rs_matter::dm::ImStats::has_subscription_for(&im, fabric, node);
+    let resumed = resume::resumed(&kv, subscribed);
+    let held = resume::hold(&matter, &waiting, &resumed);
     let responder = DefaultResponder::new(&im);
     let mut respond = pin!(responder.run::<4, 4>());
     let mut im_job = pin!(im.run());
-    let socket = async_io::Async::<std::net::UdpSocket>::bind(MATTER_SOCKET_BIND_ADDR)?;
+    let socket = matter_socket(MATTER_SOCKET_BIND_ADDR)?;
     let btp = rs_matter::transport::network::btp::Btp::new();
     let network = || {
         rs_matter::transport::network::ChainedNetwork::new(
@@ -849,7 +891,16 @@ fn run_network<C: NetworkController>(
         }
         Ok::<(), Error>(())
     });
-    let mut updates = pin!(ota::run(&matter, &crypto, &ota, &im, nest.bridge.updates().cloned(), &settings.storage));
+    let mut updates = pin!(async {
+        let resume = async {
+            resume::release(&matter, &crypto, held, &waiting, subscribed, RESUME_LIMIT).await;
+            resume::keep(&kv, &resumed, subscribed).await;
+            std::future::pending().await
+        };
+        let updates =
+            ota::run(&matter, &crypto, &ota, &im, nest.bridge.updates().cloned(), &settings.storage, &waiting);
+        embassy_futures::select::select(updates, resume).coalesce().await
+    });
 
     matter.print_standard_qr_text(DiscoveryCapabilities::IP)?;
     let mut replacement = pairing::Replacement::load(&settings.storage)?;
@@ -976,7 +1027,8 @@ fn run_network<C: NetworkController>(
             );
             EXCHANGE_OPEN.store(matter.is_icd_busy(), std::sync::atomic::Ordering::SeqCst);
             if let Some(alarm) = alarm {
-                let due = rs_matter::dm::ImStats::next_keep_alive_at(&im);
+                // A subscription waiting for its controller is due all along.
+                let due = waiting.until().or_else(|| rs_matter::dm::ImStats::next_keep_alive_at(&im));
                 let wake = keep_alive_wake(
                     due.map(|due| due.saturating_duration_since(rs_matter::utils::timers::Instant::now()).into()),
                     unix_now(),
@@ -1968,6 +2020,27 @@ mod tests {
     /// it has none, as the contexts here have no peer.
     pub(super) fn test_matter() -> &'static Matter<'static> {
         Box::leak(Box::new(Matter::new(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 0)))
+    }
+
+    /// The kernel's own choice where the unit has a temporary address too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn matters_socket_sends_from_a_lasting_ipv6_address() {
+        use std::os::fd::AsRawFd;
+        let socket = matter_socket("[::]:0".parse().unwrap()).unwrap();
+        let (mut preference, mut size) = (0, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        // SAFETY: `preference` has room for the option's int, as `size` says.
+        let result = unsafe {
+            libc::getsockopt(
+                socket.get_ref().as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_ADDR_PREFERENCES,
+                (&raw mut preference).cast(),
+                &mut size,
+            )
+        };
+        assert_eq!(result, 0);
+        assert_eq!(preference & libc::IPV6_PREFER_SRC_PUBLIC, libc::IPV6_PREFER_SRC_PUBLIC);
     }
 
     #[test]
