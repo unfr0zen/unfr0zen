@@ -241,7 +241,13 @@ impl ThreadDiag for Controller {
         Ok(self.diag(|d| d.and_then(|d| d.ext_pan)))
     }
     fn mesh_local_prefix(&self, f: &mut dyn FnMut(Option<&[u8]>) -> Result<(), Error>) -> Result<(), Error> {
-        self.diag(|d| f(d.and_then(|d| d.prefix.as_ref().map(|p| p.as_slice()))))
+        // Matter's ipv6pre type: the prefix length in bits, then the prefix.
+        let prefix = self.diag(|d| d.and_then(|d| d.prefix)).map(|p| {
+            let mut encoded = [64; 9];
+            encoded[1..].copy_from_slice(&p);
+            encoded
+        });
+        f(prefix.as_ref().map(|p| p.as_slice()))
     }
     fn neighbor_table(&self, f: &mut dyn FnMut(&NeighborTable) -> Result<(), Error>) -> Result<(), Error> {
         self.diag(|d| {
@@ -387,6 +393,24 @@ mod tests {
         assert_eq!(snapshot.mac.rx_err_other_count, 33);
         assert!(snapshot.components.master_key_present);
         assert!(!snapshot.components.pending_timestamp_present);
+    }
+
+    #[test]
+    fn mesh_local_prefix_starts_with_its_length_in_bits() {
+        let controller = Controller::default();
+        let read = || {
+            let mut value = None;
+            controller
+                .mesh_local_prefix(&mut |prefix| {
+                    value = prefix.map(<[u8]>::to_vec);
+                    Ok(())
+                })
+                .unwrap();
+            value
+        };
+        assert_eq!(read(), None);
+        controller.status.lock().unwrap().diagnostics = Some(Snapshot::parse(&response().to_string()).unwrap());
+        assert_eq!(read(), Some(vec![64, 0xfd, 0, 0, 0, 0, 0, 0, 0]));
     }
 
     #[test]
