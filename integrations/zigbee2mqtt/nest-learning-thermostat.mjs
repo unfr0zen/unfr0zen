@@ -300,6 +300,8 @@ const SWITCH_LABELS = {
     "The room and backplate temperatures as the screen shows them; off: as measured, to the hundredth",
   ],
 };
+// The switches operated day to day; the others are settings.
+const CONTROLS = ["hot_water_schedule", "emergency_heat_mode"];
 const STATES = {
   leaf: 20,
   early_on_active: 21,
@@ -334,7 +336,7 @@ const STATE_LABELS = {
   ],
   filter_replacement: [
     "Filter replacement",
-    { deviceClass: "problem", name: "Filter replacement" },
+    { deviceClass: "problem", name: "Filter replacement", entityCategory: "diagnostic" },
     "The air filter needs replacing",
   ],
   hot_water: ["Hot water", { deviceClass: "heat", name: "Hot water" }, "Hot water is heating"],
@@ -2052,6 +2054,7 @@ const definition = {
       e
         .text("time_zone", ea.ALL)
         .withLabel("Time zone")
+        .withCategory("config")
         .withHomeAssistant({ icon: "mdi:map-clock" })
         .withDescription("The unit's time zone, a tz database name such as America/New_York"),
     );
@@ -2214,14 +2217,12 @@ const definition = {
     for (const [name, id] of Object.entries(SWITCHES)) {
       if (has(device, id)) {
         const [label, icon, description] = SWITCH_LABELS[name];
-        result.push(
-          e
-            .binary(name, ea.ALL, "ON", "OFF")
-            .withLabel(label)
-            .withCategory("config")
-            .withHomeAssistant({ icon })
-            .withDescription(description),
-        );
+        const expose = e
+          .binary(name, ea.ALL, "ON", "OFF")
+          .withLabel(label)
+          .withHomeAssistant({ icon })
+          .withDescription(description);
+        result.push(CONTROLS.includes(name) ? expose : expose.withCategory("config"));
       }
     }
     if (has(device, THERMOSTAT, THEME_INSTALL)) {

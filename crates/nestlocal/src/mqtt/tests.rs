@@ -435,6 +435,42 @@ fn every_entity_reads_the_state_and_commands_what_commands_take() {
 }
 
 #[test]
+fn only_controls_and_readings_of_the_home_have_no_category() {
+    let b = test_bridge();
+    let (dev, sh) = everything();
+    b.announce(&dev, &sh);
+    let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
+    let mut keys: std::collections::BTreeMap<_, Vec<_>> = Default::default();
+    for (topic, config) in &configs {
+        let c: Value = serde_json::from_str(config).unwrap();
+        let (component, key) = (topic.split('/').nth(1).unwrap(), topic.split('/').nth(3).unwrap());
+        let category = c.get("entity_category").and_then(Value::as_str).unwrap_or("");
+        assert!(
+            category != "config" || !["sensor", "binary_sensor"].contains(&component),
+            "{topic}: Home Assistant refuses a config sensor"
+        );
+        assert!(
+            category != "diagnostic" || ["sensor", "binary_sensor"].contains(&component),
+            "{topic}: a control is no diagnostic"
+        );
+        assert!(c["device_class"] != "problem" || category == "diagnostic", "{topic}: a fault is a diagnostic");
+        if category.is_empty() && !["sensor", "binary_sensor"].contains(&component) {
+            keys.entry(component.to_string()).or_default().push(key.to_string());
+        }
+    }
+    assert_eq!(
+        json!(keys),
+        json!({
+            "button": ["hold_renew", "wake_screen"],
+            "climate": ["thermostat"],
+            "number": ["hold_duration", "hot_water_boost"],
+            "switch": ["emer_heat_enable", "hold", "hot_water_schedule", "schedule_enabled"],
+        }),
+        "the controls; the converter's test lists Zigbee2MQTT's"
+    );
+}
+
+#[test]
 fn the_themes_are_a_select_whose_options_follow_the_folder() {
     let b = test_bridge();
     let (dev, sh) = everything();

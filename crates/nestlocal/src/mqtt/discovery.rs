@@ -27,6 +27,11 @@ const SENSOR_ENTITIES: [(&str, &str, &str, &str, Option<&str>); 4] = [
 /// announced under a new root; announced sooner, it would keep their IDs.
 const RENAME_WAIT: Duration = Duration::from_secs(2);
 
+// Where Home Assistant shows an entity, the same on MQTT and in the
+// Zigbee2MQTT converter: no category for what is operated day to day and for
+// readings of the home and its equipment, "config" for what is set and left,
+// "diagnostic" for the unit's own health, faults and maintenance.
+
 impl Bridge {
     /// Publishes Home Assistant discovery, for what this unit's equipment
     /// can do (can_heat, has_fan, ...). Again only when that changes.
@@ -289,7 +294,12 @@ impl Bridge {
         binary("sunlight_correction_active", "Sunblock active", "", fields! {"icon" => "mdi:weather-sunny"});
         binary("hvac_safety_shutoff_active", "Safety shutoff", "problem", fields! {"entity_category" => "diagnostic"});
         if truthy(dev.get("has_air_filter")) {
-            binary("filter_replacement_needed", "Filter replacement", "problem", Fields::new());
+            binary(
+                "filter_replacement_needed",
+                "Filter replacement",
+                "problem",
+                fields! {"entity_category" => "diagnostic"},
+            );
         }
         if truthy(dev.get("has_hot_water_control")) {
             binary("hot_water_active", "Hot water", "heat", Fields::new());
@@ -730,7 +740,9 @@ impl Bridge {
             );
         }
         if let Some(updates) = self.updates() {
-            // Install only on a unit that installs updates itself.
+            // Install only on a unit that installs updates itself; elsewhere
+            // the entity only tells of them.
+            let can_install = updates.can_install();
             add(
                 "update",
                 "unfr0zen",
@@ -738,9 +750,9 @@ impl Bridge {
                 fields! {
                     "state_topic" => format!("{}/update", self.mqtt.base),
                     "device_class" => "firmware",
-                    "entity_category" => "config",
+                    "entity_category" => if can_install { "config" } else { "diagnostic" },
                     "title" => "unfr0zen",
-                    "command_topic" => if updates.can_install() { format!("{set}update").into() } else { Value::Null },
+                    "command_topic" => if can_install { format!("{set}update").into() } else { Value::Null },
                     "payload_install" => "install",
                 },
             );
