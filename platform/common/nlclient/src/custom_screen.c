@@ -836,6 +836,9 @@ DECLARE_BAND_SITE(cool_low);
 DECLARE_BAND_SITE(cool_low_add);
 #include "band.h"
 
+extern int native_switch_set(void *, u32, int);
+#include "remote.h"
+
 /* While the owner has the display, nlclient sees none of the ring and button
  * (the owner grabs them), so it would let the display go dark. A thread of
  * nlclient's own lights it every KEEPER_PERIOD as a command from Home

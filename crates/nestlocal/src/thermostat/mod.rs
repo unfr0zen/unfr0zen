@@ -9,6 +9,7 @@ pub(crate) mod motion;
 pub(crate) mod naming;
 pub(crate) mod occupancy;
 pub(crate) mod opentherm;
+pub(crate) mod remote;
 pub(crate) mod report;
 pub(crate) mod rounding;
 pub(crate) mod schedule;

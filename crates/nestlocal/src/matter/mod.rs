@@ -101,7 +101,7 @@ use crate::units::centi;
 
 use extras::{
     Approach, Backplate, Battery, Display, ExternalTemperature, Fan, FanSchedule, FanTimer, HeatPump, HeatPumpSettings,
-    HoldDuration, HotWaterBoost, Humidity, Labels, Light, LockRange, Motion, Screen, Switch, Switches,
+    HoldDuration, HotWaterBoost, Humidity, Labels, Light, LockRange, Motion, RemoteStatus, Screen, Switch, Switches,
     TemperatureSource,
 };
 use thermostat::{Equipment, Thermostat};
@@ -145,6 +145,11 @@ impl Nest {
     /// The stand-in sensor's reading while it is fresh.
     pub fn external_reading(&self) -> Option<f64> {
         self.bridge.external_temperature()
+    }
+
+    /// The number of the status of the thermostat this one stands in for.
+    pub fn remote_status(&self) -> usize {
+        self.bridge.remote.get().map_or(0, |remote| remote.status())
     }
 
     /// The sensor regulating, when the unit has the external one.
@@ -367,6 +372,12 @@ fn watch_changes(bridge: &Bridge) -> Changes {
     bridge.power.on_change(move || {
         let _ = powered.try_send(());
     });
+    if let Some(remote) = bridge.remote.get() {
+        let status = changed.clone();
+        remote.on_change(move || {
+            let _ = status.try_send(());
+        });
+    }
     let rounding = changed.clone();
     bridge.rounding.on_change(move || {
         let _ = rounding.try_send(());
@@ -476,6 +487,7 @@ struct Shape {
     hot_water: bool,
     switches: Vec<Switch>,
     themes: bool,
+    remote: bool,
     paired: bool,
     heat_pump: HeatPump,
     /// The maintenance band's endpoints (extras::bands).
@@ -492,9 +504,13 @@ impl Shape {
     }
 
     /// Keep served endpoints until restart so controllers retain the thermostat's entities.
+    /// A remote's equipment is that of the thermostat it follows, which its modes have to be.
     fn grows_into(&self, now: &Shape, thread: bool, external: bool) -> bool {
         if self == now {
             return false;
+        }
+        if now.remote && self.equipment != now.equipment {
+            return true;
         }
         let served = self.endpoints(thread, external);
         let next = now.endpoints(thread, external);
@@ -527,6 +543,7 @@ impl Shape {
             hot_water: view.device_flag("has_hot_water_control"),
             switches: extras::switches(nest),
             themes: nest.bridge.themes().is_some(),
+            remote: nest.bridge.remote.get().is_some(),
             paired: nest.bridge.has_sensor_endpoint(),
             heat_pump: HeatPump::of(nest),
             bands: extras::bands(nest),
@@ -815,7 +832,9 @@ fn run_network<C: NetworkController>(
                     Either3::Second(Ok(())) => Some(true),
                     Either3::Third(()) => None,
                 };
-            if valued.is_some() && shape.grows_into(&current_shape(), settings.thread, external) {
+            // Not during an update, which a rebuilt node's own would leave claimed.
+            let updating = nest.bridge.updates().is_some_and(|updates| updates.installing());
+            if valued.is_some() && !updating && shape.grows_into(&current_shape(), settings.thread, external) {
                 reshaped.set(true);
                 break;
             }
@@ -1135,6 +1154,7 @@ fn endpoint_names(switches: &[Switch]) -> Vec<(u16, &'static str)> {
         (extras::LIGHT_SENSOR, "Illuminance"),
         (extras::HEAT_BAND, "Heating band"),
         (extras::COOL_BAND, "Cooling band"),
+        (extras::REMOTE_STATUS, "Remote status"),
     ];
     names.extend(extras::BOILER_TEMPERATURES.iter().map(|&(id, _, name)| (id, name)));
     names.extend(switches.iter().map(|s| (s.endpoint, s.name)));
@@ -1153,7 +1173,7 @@ impl desc::PartsMatcher for Parts {
             THERMOSTAT => matches!(endpoint,
                 BACKPLATE | FAN..=TEMPERATURE_SOURCE | PAIRED_SENSOR | SWITCHES..HOT_WATER_SWITCHES
                 | FAN_SCHEDULE..=HOLD_DURATION | MOTION..=MOTION_SENSOR | HEAT_BAND | COOL_BAND | STOCK_TEMPERATURE_ROUNDING
-                | TRUE_RADIANT | RADIANT_DURATION | LIVE_SUPPLY_LIMIT
+                | TRUE_RADIANT | RADIANT_DURATION | LIVE_SUPPLY_LIMIT | REMOTE_STATUS
             ),
             water_heater::WATER_HEATER => matches!(endpoint, HOT_WATER_SWITCHES..=HOT_WATER_BOOST | DHW_TARGET),
             sensors::AGGREGATOR => (sensors::AGGREGATOR + 1..=sensors::LAST).contains(&endpoint),
@@ -1164,7 +1184,8 @@ impl desc::PartsMatcher for Parts {
 
 /// The node's endpoints, ascending.
 fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'static>> {
-    let Shape { has_fan, equipment, hot_water, switches, themes, paired, heat_pump, bands, boiler, sensors } = shape;
+    let Shape { has_fan, equipment, hot_water, switches, themes, remote, paired, heat_pump, bands, boiler, sensors } =
+        shape;
     use extras::{BACKPLATE, EXTERNAL_TEMPERATURE, FAN, FAN_SCHEDULE, FAN_TIMER, TEMPERATURE_SOURCE};
     let names = endpoint_names(switches);
     let endpoint_tag = |id| endpoint_tag(id, &names);
@@ -1311,6 +1332,16 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
                 ),
             )
             .with_tags(endpoint_tag(extras::THEME)),
+        );
+    }
+    if *remote {
+        endpoints.push(
+            Endpoint::new(
+                extras::REMOTE_STATUS,
+                devices!(DEV_TYPE_MODE_SELECT),
+                clusters!(desc::CLUSTER_TAG_LIST, RemoteStatus::CLUSTER, Labels::CLUSTER),
+            )
+            .with_tags(endpoint_tag(extras::REMOTE_STATUS)),
         );
     }
     for id in heat_pump.endpoints() {
@@ -1590,6 +1621,13 @@ fn data_model<'a>(
             .chain(
                 |e, c| e == EXTERNAL_TEMPERATURE && c == ExternalTemperature::CLUSTER.id,
                 Async(mode_select::HandlerAdaptor(ExternalTemperature {
+                    dataver: Dataver::new_rand(&mut rand),
+                    nest: nest.clone(),
+                })),
+            )
+            .chain(
+                |e, c| e == extras::REMOTE_STATUS && c == RemoteStatus::CLUSTER.id,
+                Async(mode_select::HandlerAdaptor(RemoteStatus {
                     dataver: Dataver::new_rand(&mut rand),
                     nest: nest.clone(),
                 })),
@@ -2340,6 +2378,17 @@ mod tests {
         assert!(before.grows_into(&after, false, false));
         unit.bridge.band.set_shown(None);
         assert!(!after.grows_into(&Shape::of(&unit), false, false));
+    }
+
+    #[test]
+    fn a_remote_thermostat_has_an_endpoint_for_the_others_status() {
+        let unit = nest(crate::fields! {}, crate::fields! {"can_heat" => true, "can_cool" => true});
+        assert!(!Shape::of(&unit).endpoints(false, false).contains(&extras::REMOTE_STATUS));
+        let _ = unit.bridge.remote.set(Default::default());
+        assert!(Shape::of(&unit).endpoints(false, false).contains(&extras::REMOTE_STATUS));
+        unit.apply("remote_status", "heat fan").unwrap();
+        assert_eq!(unit.remote_status(), 2);
+        assert!(unit.apply("remote_status", "heat cooling").is_err());
     }
 
     #[test]

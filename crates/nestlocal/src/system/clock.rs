@@ -185,10 +185,14 @@ pub async fn apply_zones(
     }
 }
 
-/// Asks monit to restart nlclient until it takes the action.
 async fn restart_nlclient() -> bool {
+    monit_nlclient("restart").await
+}
+
+/// Asks monit to start, stop or restart nlclient until it takes the action.
+pub async fn monit_nlclient(action: &str) -> bool {
     for _ in 0..MONIT_TRIES {
-        match std::process::Command::new("monit").args(["restart", "nlclient"]).status() {
+        match std::process::Command::new("monit").args([action, "nlclient"]).status() {
             Ok(status) if status.success() => return true,
             Ok(_) => tokio::time::sleep(Duration::from_secs(1)).await,
             Err(e) => {

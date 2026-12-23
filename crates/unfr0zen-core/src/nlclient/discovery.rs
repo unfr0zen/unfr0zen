@@ -127,6 +127,9 @@ pub struct Discovery {
     /// The fixed bands' instructions, where the build has them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub band_fixed: Option<super::band::Fixed>,
+    /// The setter of a switch's state, which a remote thermostat's goes through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switches: Option<super::remote::Switches>,
 }
 /// The thermostat's dial, nlTempSliderLayer: the layer of the home screen
 /// that shows the temperature, whose draw (the vtable's fifth method, as for
@@ -1138,6 +1141,10 @@ fn survey_with(data: &[u8], find_brightness: fn(&Elf) -> Option<Brightness>) -> 
     for (name, address) in super::band::natives(band_fixed.as_ref(), unused) {
         api.insert(name.into(), address);
     }
+    // Without the setter no branch reaches the screen code's, whose name for
+    // it is bound so that the payload links.
+    let switches = super::remote::discover(&elf, &arm).ok();
+    api.insert("native_switch_set".into(), switches.as_ref().map_or(unused, |s| s.set));
     downlink(&elf, &arm, &imports, &mut api, &mut layout, &mut anchors)?;
     let framebuffer = if EGL_IMPORTS.iter().all(|(key, _)| api.contains_key(*key)) {
         anchors.insert("swap_call_slot".into(), swap_call(&elf, api["native_egl_swap"])?);
@@ -1160,6 +1167,7 @@ fn survey_with(data: &[u8], find_brightness: fn(&Elf) -> Option<Brightness>) -> 
             || name == "native_screen_vtable"
             || name.ends_with("_slot")
             || name.starts_with("native_band_")
+            || name == "native_switch_set"
             || aliases.contains(&name.as_str())
         {
             continue;
@@ -1182,6 +1190,7 @@ fn survey_with(data: &[u8], find_brightness: fn(&Elf) -> Option<Brightness>) -> 
         dial,
         band,
         band_fixed,
+        switches,
     };
     Ok((found, objection))
 }

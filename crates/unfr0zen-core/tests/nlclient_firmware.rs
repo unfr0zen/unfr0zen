@@ -421,6 +421,14 @@ fn every_build_shows_the_same_menu_and_replaces_only_legal_info() {
         let Some(object) = object else { continue };
         let all = nlclient::builder::build(&stock, &object, sections).unwrap();
         let none = nlclient::builder::build(&stock, &object, &[]).unwrap();
+        assert_eq!(
+            nlclient::remote::changed_calls(&stock, &none.output).unwrap().0,
+            0,
+            "{}: no remote",
+            path.display()
+        );
+        let remote = nlclient::builder::build_remote(&stock, &object, &[]).unwrap();
+        nlclient::remote::check(&stock, &remote.output).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let names = |menu: &Value| {
             menu["names"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_owned()).collect::<Vec<_>>()
         };

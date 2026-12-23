@@ -387,6 +387,16 @@ impl Updates {
         true
     }
 
+    /// Keeps installs out while nlclient is restarted: false while one runs.
+    pub fn hold(&self) -> bool {
+        !self.installing.swap(true, Ordering::Relaxed)
+    }
+
+    /// Lets installs in again.
+    pub fn let_go(&self) {
+        self.installing.store(false, Ordering::Relaxed);
+    }
+
     /// Gives up a claim that installed nothing.
     pub fn release(&self) {
         let _ = std::fs::remove_file(DOWNLOAD);

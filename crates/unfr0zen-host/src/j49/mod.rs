@@ -349,7 +349,7 @@ fn set_up_in_memory(
             &nestlocal_binary,
             &mut || stored_pki(&pki_dir),
             false,
-            &screen_builder(run_dir),
+            &screen_builder(run_dir, options.remote),
         )
     };
     let mut whole = false;

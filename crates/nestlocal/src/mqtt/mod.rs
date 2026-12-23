@@ -204,6 +204,14 @@ impl Bridge {
                 bridge.publish_state();
             }
         });
+        if let Some(remote) = self.remote.get() {
+            let bridge = Arc::downgrade(self);
+            remote.on_change(move || {
+                if let Some(bridge) = bridge.upgrade() {
+                    bridge.publish_state();
+                }
+            });
+        }
         let bridge = Arc::downgrade(self);
         self.rounding.on_change(move || {
             if let Some(bridge) = bridge.upgrade() {
@@ -686,6 +694,10 @@ impl Bridge {
             }
         }
         shown.insert("external_power".into(), self.power.external().map_or(Value::Null, Value::from));
+        if let Some(remote) = self.remote.get() {
+            use crate::thermostat::remote::{COMMAND, STATUSES};
+            shown.insert(COMMAND.into(), STATUSES[remote.status()].0.into());
+        }
         if self.sensor.get().is_some() {
             shown.insert("external_temperature".into(), self.external_temperature().map_or(Value::Null, Value::from));
         }

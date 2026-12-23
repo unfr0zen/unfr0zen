@@ -15,6 +15,16 @@ fn hex(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect()
 }
 pub fn build(source: &[u8], object: &[u8], sections: &[super::menu::Section]) -> Result<Built> {
+    build_for(source, object, sections, false)
+}
+
+/// As `build`, for a remote thermostat: nlclient shows the states of the one
+/// it follows, and never its own control's (remote.rs).
+pub fn build_remote(source: &[u8], object: &[u8], sections: &[super::menu::Section]) -> Result<Built> {
+    build_for(source, object, sections, true)
+}
+
+fn build_for(source: &[u8], object: &[u8], sections: &[super::menu::Section], remote: bool) -> Result<Built> {
     let discovery = discovery::discover(source)?;
     let elf = Elf::parse(source)?;
     let phoff = word(source, 28)? as usize;
@@ -142,6 +152,23 @@ pub fn build(source: &[u8], object: &[u8], sections: &[super::menu::Section]) ->
         // nlclient loads the bands it saved up to the widest the screen code sets.
         let at = elf.offset(band.limit)?;
         output[at..at + 4].copy_from_slice(&super::band::LOAD_LIMIT.to_le_bytes());
+    }
+    // On a remote alone: elsewhere the screen code's setter would show, and
+    // switch, nothing.
+    if remote {
+        let switches = discovery
+            .switches
+            .as_ref()
+            .ok_or_else(|| crate::Error::Device("a remote thermostat requires nlclient's setter of a switch".into()))?;
+        let target = *linked
+            .symbols
+            .get("custom_switch_set")
+            .ok_or_else(|| crate::Error::Device("no custom_switch_set in the payload".into()))?;
+        for &site in &switches.sites {
+            let at = elf.offset(site)?;
+            let call = super::band::redirect(site, word(source, at)?, target)?;
+            output[at..at + 4].copy_from_slice(&call.to_le_bytes());
+        }
     }
     output.resize(offset, 0);
     output.extend(&linked.bytes);

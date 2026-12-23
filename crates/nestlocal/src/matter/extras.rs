@@ -19,6 +19,7 @@ use rs_matter::with;
 
 use super::{failed, Nest};
 use crate::thermostat::bridge;
+use crate::thermostat::remote::{self, STATUSES};
 
 pub const TRUE_RADIANT: u16 = 75;
 pub const LIVE_SUPPLY_LIMIT: u16 = 79;
@@ -39,6 +40,8 @@ pub const BOILER_TEMPERATURES: &[(u16, &str, &str)] = &[
     (73, "hot_water_min_setpoint", "Minimum hot water setpoint"),
     (74, "hot_water_max_setpoint", "Maximum hot water setpoint"),
 ];
+/// What the thermostat this one stands in for has and does, with -remote.
+pub const REMOTE_STATUS: u16 = 80;
 pub const FAN: u16 = 4;
 pub const FAN_TIMER: u16 = 5;
 pub const EXTERNAL_TEMPERATURE: u16 = 6;
@@ -901,6 +904,69 @@ impl mode_select::ClusterHandler for ExternalTemperature {
     ) -> Result<(), Error> {
         let celsius = external_celsius(request.new_mode()?).ok_or(ErrorCode::ConstraintError)?;
         self.nest.apply("external_temperature", &celsius.to_string()).map_err(failed)
+    }
+}
+
+/// What the thermostat this one stands in for has and does (thermostat/remote.rs),
+/// as a choice of its statuses, each mode a status's number.
+pub struct RemoteStatus {
+    pub dataver: Dataver,
+    pub nest: Arc<Nest>,
+}
+
+impl mode_select::ClusterHandler for RemoteStatus {
+    const CLUSTER: Cluster<'static> =
+        mode_select::FULL_CLUSTER.with_attrs(with!(required)).with_cmds(with!(mode_select::CommandId::ChangeToMode));
+
+    dataver!();
+
+    fn description<P: TLVBuilderParent>(&self, _ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
+        Ok(builder.set("Remote status")?)
+    }
+
+    fn standard_namespace(&self, _ctx: impl ReadContext) -> Result<Nullable<u16>, Error> {
+        Ok(Nullable::none())
+    }
+
+    fn supported_modes<P: TLVBuilderParent>(
+        &self,
+        _ctx: impl ReadContext,
+        builder: ArrayAttributeRead<
+            mode_select::ModeOptionStructArrayBuilder<P>,
+            mode_select::ModeOptionStructBuilder<P>,
+        >,
+    ) -> Result<P, Error> {
+        macro_rules! option {
+            ($b:expr, $mode:expr, $status:expr) => {
+                $b.label($status.0)?.mode($mode as u8)?.semantic_tags()?.end()?.end()
+            };
+        }
+        match builder {
+            ArrayAttributeRead::ReadAll(mut array) => {
+                for (mode, status) in STATUSES.iter().enumerate() {
+                    array = option!(array.push()?, mode, status)?;
+                }
+                array.end()
+            }
+            ArrayAttributeRead::ReadOne(mode, item) => match STATUSES.get(usize::from(mode)) {
+                Some(status) => option!(item, mode, status),
+                None => Err(ErrorCode::ConstraintError.into()),
+            },
+            ArrayAttributeRead::ReadNone(array) => array.end(),
+        }
+    }
+
+    fn current_mode(&self, _ctx: impl ReadContext) -> Result<u8, Error> {
+        Ok(self.nest.remote_status() as u8)
+    }
+
+    fn handle_change_to_mode(
+        &self,
+        _ctx: impl InvokeContext,
+        request: mode_select::ChangeToModeRequest<'_>,
+    ) -> Result<(), Error> {
+        let (name, _) = STATUSES.get(usize::from(request.new_mode()?)).ok_or(ErrorCode::ConstraintError)?;
+        self.nest.apply(remote::COMMAND, name).map_err(failed)
     }
 }
 

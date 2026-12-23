@@ -79,6 +79,24 @@ fn deserialize_fields<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Fields, 
     })
 }
 
+/// The shared bucket's targets and the mode they are for.
+const TARGETS: [&str; 4] =
+    ["target_temperature", "target_temperature_low", "target_temperature_high", "target_temperature_type"];
+
+/// The fields of a bucket a server change is kept in, over an older one the device repeats.
+fn settings(key: &str) -> &'static [&'static str] {
+    match key.split('.').next() {
+        Some("shared") => &TARGETS,
+        Some("schedule") => &["days"],
+        _ => &[],
+    }
+}
+
+/// Whether `fields` has any of a bucket's targets, or its schedule.
+pub fn sets(key: &str, fields: &Fields) -> bool {
+    settings(key).iter().any(|name| fields.contains_key(*name))
+}
+
 type Watcher = Arc<dyn Fn(&Object) + Send + Sync>;
 type DeviceWatcher = Arc<dyn Fn(&Fields, &Object) + Send + Sync>;
 
@@ -176,12 +194,67 @@ impl Store {
     /// from_device marks changes the device made itself: they are not pushed
     /// back to it.
     pub fn merge(&self, key: &str, fields: &Fields, rev: i64, ts: i64, from_device: bool) -> (Object, bool) {
+        self.merge_kept(key, fields, rev, ts, from_device, |_| Fields::new())
+    }
+
+    /// A device's put, from its copy at revision `base`. The targets and the
+    /// schedule it only repeats from before a server change it lacks stay the
+    /// server's: a put with what it had, or its first since it `started`, with
+    /// what its settings had. follows: the unit's targets and schedule are
+    /// another thermostat's, so none it starts with replaces the server's; its
+    /// settings can be older than the revision it says it holds. True when any
+    /// were kept, which the device then lacks.
+    pub fn put(&self, key: &str, fields: &Fields, base: i64, started: bool, follows: bool) -> (Object, bool) {
+        let kept = |o: &Object| {
+            let names = settings(key);
+            // Another mode's week goes with that mode.
+            if fields.get("schedule_mode").is_some_and(|mode| o.value.get("schedule_mode") != Some(mode)) {
+                return Fields::new();
+            }
+            let lacked = o.unconfirmed.as_ref().filter(|u| u.revision > base).map(|u| &u.shown);
+            let mut kept = Fields::new();
+            for name in names {
+                let (Some(new), Some(ours)) = (fields.get(*name), o.value.get(*name)) else { continue };
+                let new = canonical(new.clone());
+                let repeated =
+                    lacked.is_some_and(|had| had.get(*name) != Some(ours) && (started || had.get(*name) == Some(&new)));
+                if new != *ours && (repeated || (started && follows)) {
+                    kept.insert((*name).into(), ours.clone());
+                }
+            }
+            if !kept.is_empty() && key.starts_with("shared.") {
+                // nlclient takes targets only with this set.
+                kept.insert("target_change_pending".into(), true.into());
+            }
+            kept
+        };
+        let mut any = false;
+        let (object, _) = self.merge_kept(key, fields, 0, 0, true, |o| {
+            let kept = kept(o);
+            any = !kept.is_empty();
+            kept
+        });
+        (object, any)
+    }
+
+    /// `merge`, with what `kept` names of the bucket as it was over `fields`.
+    fn merge_kept(
+        &self,
+        key: &str,
+        fields: &Fields,
+        rev: i64,
+        ts: i64,
+        from_device: bool,
+        kept: impl FnOnce(&Object) -> Fields,
+    ) -> (Object, bool) {
         let mut learning_corrected = false;
         let result = self
             .update(key, rev, ts, from_device, |objects, o| {
+                let kept = kept(o);
                 for (k, v) in fields {
                     o.value.insert(k.clone(), canonical(v.clone()));
                 }
+                o.value.extend(kept);
                 if fields.contains_key("learning_mode")
                     && (!from_device || o.value.get("learning_mode") == o.restored_learning.as_ref().map(|r| &r.value))
                 {

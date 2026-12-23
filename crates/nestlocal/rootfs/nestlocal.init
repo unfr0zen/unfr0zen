@@ -12,6 +12,7 @@
 DAEMON=/media/scratch/.unfr0zen/bin/nestlocal
 [ -x "$DAEMON" ] || DAEMON=/nestlabs/sbin/nestlocal
 PIDFILE=/var/run/nestlocal.pid
+CLIENT_CONFIG=/etc/nestlabs/client.config
 OPTIONS=/etc/nestlocal/options
 [ -f "$OPTIONS" ] || OPTIONS=/media/system-config/nestlocal.options
 
@@ -48,6 +49,11 @@ case "${1}" in
         # The options file holds one argument per word.
         # shellcheck disable=SC2046
         ${DAEMON} -syslog -prepare-settings $(cat ${OPTIONS})
+        # A remote thermostat's nlclient reads the wiring to simulate from the
+        # copy of its config nestlocal just wrote (crates/nestlocal/src/thermostat/remote.rs).
+        if [ -f /var/run/unfr0zen/client.config ] && ! grep -q " $CLIENT_CONFIG " /proc/mounts; then
+            mount -o bind /var/run/unfr0zen/client.config $CLIENT_CONFIG
+        fi
         rm -f /var/run/unfr0zen/nlclient-may-start
         # shellcheck disable=SC2046
         start-stop-daemon -S -q -b -m -p ${PIDFILE} -x ${DAEMON} -- -syslog $(cat ${OPTIONS})

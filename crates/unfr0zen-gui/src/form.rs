@@ -43,6 +43,8 @@ pub struct Form {
     serial: Option<String>,
     pub doom: bool,
     external_temperature: bool,
+    /// A remote for another thermostat.
+    remote: bool,
     dark_theme: bool,
     ssh_key: FilePick,
     /// SSH also takes root's password; off, keys only.
@@ -178,6 +180,7 @@ struct Remembered {
     usb_shell: bool,
     doom: bool,
     external_temperature: bool,
+    remote: bool,
     dark_theme: bool,
     backup_first: bool,
     backplate_sim: bool,
@@ -218,6 +221,7 @@ impl Form {
             usb_shell: self.usb_shell,
             doom: self.doom,
             external_temperature: self.external_temperature,
+            remote: self.remote,
             dark_theme: self.dark_theme,
             backup_first: self.backup_first,
             backplate_sim: self.backplate_sim,
@@ -254,6 +258,7 @@ impl Form {
         form.usb_shell = r.usb_shell;
         form.doom = r.doom;
         form.external_temperature = r.external_temperature;
+        form.remote = r.remote;
         form.dark_theme = r.dark_theme;
         form.backup_first = r.backup_first;
         form.backplate_sim = r.backplate_sim;
@@ -264,7 +269,17 @@ impl Form {
     /// Whether a developer option is on: the review step shows them unfolded
     /// then, so a choice recalled from the last run is in sight.
     pub fn developer_options_on(&self) -> bool {
-        self.backplate_sim || self.allow_unsigned_updates
+        self.simulates_backplate() || self.allow_unsigned_updates
+    }
+
+    /// Whether the thermostat becomes a remote, which it needs an integration for.
+    fn is_remote(&self) -> bool {
+        self.remote && self.any_integration()
+    }
+
+    /// Whether the developer's backplate simulator runs: a remote has simulated wiring of its own.
+    fn simulates_backplate(&self) -> bool {
+        self.backplate_sim && !self.is_remote()
     }
 
     /// Keeps the form's choices at `path` for the next launch.
@@ -307,7 +322,7 @@ impl Form {
         SetupInputs {
             root_password: text(&self.root_password),
             ntp_server: self.ntp.on.then(|| self.ntp.value.clone()),
-            backplate_sim: self.backplate_sim,
+            backplate_sim: self.simulates_backplate(),
             stock_nlclient: false,
             allow_unsigned_updates: self.allow_unsigned_updates,
             block_cloud: self.block_cloud,
@@ -326,6 +341,7 @@ impl Form {
             wwn_boiler: self.wwn_boiler && self.offers_wwn_boiler(),
             doom: self.doom,
             external_temperature: self.external_temperature && self.external_temperature_enabled(),
+            remote: self.is_remote(),
             dark_theme: self.dark_theme && self.offers_dark_theme(),
             ssh: self.ssh,
             ssh_public_key: self.ssh.then(|| self.ssh_key.path.clone()).flatten(),
@@ -649,7 +665,12 @@ impl Form {
         };
         let enabled = self.external_temperature_enabled();
         let hint = self.external_temperature_hint();
-        crate::toggle_card(ui, &mut self.external_temperature, enabled, label, hint);
+        if self.is_remote() {
+            // A remote always has it, whatever the switch is left at.
+            crate::toggle_card(ui, &mut true, false, label, crate::tr!("form.external_temperature_remote_hint"));
+        } else {
+            crate::toggle_card(ui, &mut self.external_temperature, enabled, label, hint);
+        }
     }
 
     /// The features step: privacy, heating, remote access, and the extras.
@@ -777,6 +798,21 @@ impl Form {
             );
         }
 
+        if self.any_integration() {
+            crate::group(ui, crate::tr!("setup.group.remote"));
+            crate::option_card(
+                ui,
+                &mut self.remote,
+                true,
+                crate::tr!("form.remote"),
+                crate::tr!("form.remote_hint"),
+                |ui| {
+                    let warning = egui::RichText::new(crate::tr!("form.remote_warning")).color(crate::WARN).size(13.0);
+                    ui.add(egui::Label::new(warning).wrap());
+                },
+            );
+        }
+
         crate::group(ui, crate::tr!("setup.group.extras"));
         if self.offers_dark_theme() {
             crate::toggle_card(
@@ -819,6 +855,9 @@ impl Form {
         }
         if self.offers_wwn_boiler() {
             rows.push((crate::tr!("form.wwn_boiler"), on_off(sent.wwn_boiler), Step::Features));
+        }
+        if sent.remote {
+            rows.push((crate::tr!("form.remote"), on_off(true), Step::Features));
         }
         let extras: Vec<&str> = [
             (sent.ssh, crate::tr!("setup.ssh")),
@@ -879,12 +918,19 @@ impl Form {
     /// The developer options, folded away on the review step: the CLI's
     /// options a run rarely needs, as the steps draw theirs.
     pub fn developer_ui(&mut self, ui: &mut egui::Ui) {
-        crate::switch_row(
-            ui,
-            &mut self.backplate_sim,
-            crate::tr!("form.backplate_sim"),
-            crate::tr!("form.backplate_sim_hint"),
-        );
+        if self.is_remote() {
+            ui.add_enabled_ui(false, |ui| {
+                let hint = crate::tr!("form.backplate_sim_remote_hint");
+                crate::switch_row(ui, &mut false, crate::tr!("form.backplate_sim"), hint)
+            });
+        } else {
+            crate::switch_row(
+                ui,
+                &mut self.backplate_sim,
+                crate::tr!("form.backplate_sim"),
+                crate::tr!("form.backplate_sim_hint"),
+            );
+        }
         ui.add_space(4.0);
         crate::switch_row(
             ui,
@@ -1238,6 +1284,40 @@ mod tests {
             crate::tr!("form.external_temperature_hint")
         );
         assert_eq!(hint(Form { mqtt: mqtt(), ..Form::default() }), crate::tr!("form.external_temperature_any_hint"));
+    }
+
+    #[test]
+    fn a_remote_thermostat_is_offered_once_an_integration_is_on() {
+        use crate::TestFrame as _;
+        let reviewed = |form: &Form| form.summary().iter().any(|(label, _, _)| *label == crate::tr!("form.remote"));
+        let offered = |form: &mut Form| {
+            let context = egui::Context::default();
+            crate::install_fonts(&context);
+            let output = context.run_frame(egui::RawInput::default(), |ui| form.features_ui(ui));
+            output.shapes.iter().any(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => text.galley.job.text == crate::tr!("form.remote"),
+                _ => false,
+            })
+        };
+        let mut form = Form { remote: true, ..Form::default() };
+        assert!(!offered(&mut form));
+        assert!(!form.inputs().remote);
+        assert!(!reviewed(&form));
+        form.mqtt = Toggle { on: true, value: "broker".into() };
+        assert!(offered(&mut form));
+        assert!(form.inputs().remote);
+        assert!(reviewed(&form));
+    }
+
+    #[test]
+    fn a_remote_thermostat_leaves_the_backplate_simulator_off() {
+        let mut form = Form { remote: true, backplate_sim: true, ..Form::default() };
+        assert!(form.inputs().backplate_sim, "no remote without an integration");
+        form.mqtt = Toggle { on: true, value: "broker".into() };
+        assert!(form.inputs().remote && !form.inputs().backplate_sim);
+        assert!(!form.developer_options_on());
+        form.remote = false;
+        assert!(form.inputs().backplate_sim);
     }
 
     #[test]
