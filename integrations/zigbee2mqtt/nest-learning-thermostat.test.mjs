@@ -228,6 +228,43 @@ test("configure completes on firmware that refuses the hold expiry attribute", a
   assert.ok(reads.includes("msTemperatureMeasurement"), "reads after the refused one still run");
 });
 
+test("configure asks for the backplate's offset, and goes on when the unit takes none", async () => {
+  const reads = [];
+  const endpoint = {
+    supportsInputCluster: () => true,
+    bind: async () => {},
+    unbind: async () => {},
+    configureReporting: async () => {},
+    read: async (cluster, attributes) => {
+      reads.push([cluster, ...attributes]);
+      if (attributes.includes("localTemperatureCalibration")) {
+        throw new Error("UNSUPPORTED_ATTRIBUTE");
+      }
+    },
+  };
+  await definition.configure({ getEndpoint: () => endpoint }, {});
+  const at = reads.findIndex(
+    ([cluster, name]) => cluster === "hvacThermostat" && name === "localTemperatureCalibration",
+  );
+  assert.ok(at >= 0);
+  assert.ok(reads.length > at + 1, "reads after the refused one still run");
+});
+
+test("the backplate temperature offset is written and reported in tenths", async () => {
+  const key = "backplate_temperature_offset";
+  const writes = [];
+  const converter = definition.toZigbee.find((c) => c?.key?.includes(key));
+  const entity = { write: async (...args) => writes.push(args) };
+  assert.equal((await converter.convertSet(entity, key, -1.5)).state[key], -1.5);
+  assert.deepEqual(JSON.parse(JSON.stringify(writes)), [["hvacThermostat", { localTemperatureCalibration: -15 }]]);
+  const report = { data: { localTemperatureCalibration: -15 } };
+  const reported = definition.fromZigbee
+    .filter((c) => c?.cluster === "hvacThermostat" && c.convert)
+    .map((c) => c.convert({}, report, null, {}, {})?.[key])
+    .filter((offset) => offset !== undefined);
+  assert.deepEqual([...reported], [-1.5]);
+});
+
 test("the power source says whether the unit has outside power", () => {
   const power = definition.fromZigbee.find((c) => c?.cluster === "genBasic");
   for (const [source, external] of [

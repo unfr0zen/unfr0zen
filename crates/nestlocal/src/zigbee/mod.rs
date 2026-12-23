@@ -193,6 +193,8 @@ pub fn start(bridge: Arc<Bridge>, store: PathBuf, settings: PathBuf) {
         let flag = changed.clone();
         nest.bridge.band.on_change(move || flag.store(true, Ordering::Relaxed));
         let flag = changed.clone();
+        nest.bridge.calibration.on_change(move || flag.store(true, Ordering::Relaxed));
+        let flag = changed.clone();
         nest.bridge.power.on_change(move || flag.store(true, Ordering::Relaxed));
         let flag = changed.clone();
         nest.bridge.rounding.on_change(move || flag.store(true, Ordering::Relaxed));

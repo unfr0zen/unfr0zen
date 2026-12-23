@@ -215,11 +215,11 @@ fn encode_matter_codes(
 /// Calls `f` with the text of the file `name` nlclient writes in DIR (none
 /// while there is none): at once, whenever a file there is written or
 /// renamed into place, and at least every `poll`, on a thread of its own.
-pub fn follow(name: &str, poll: std::time::Duration, f: impl Fn(Option<&str>) + Send + 'static) {
+pub fn follow(name: &str, poll: std::time::Duration, f: impl FnMut(Option<&str>) + Send + 'static) {
     follow_in(Path::new(DIR), name, poll, f);
 }
 
-fn follow_in(dir: &Path, name: &str, poll: std::time::Duration, f: impl Fn(Option<&str>) + Send + 'static) {
+fn follow_in(dir: &Path, name: &str, poll: std::time::Duration, mut f: impl FnMut(Option<&str>) + Send + 'static) {
     let (dir, path) = (dir.to_path_buf(), dir.join(name));
     std::thread::spawn(move || {
         let mut writes = Writes::new();

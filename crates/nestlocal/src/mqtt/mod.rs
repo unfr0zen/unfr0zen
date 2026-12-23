@@ -199,6 +199,12 @@ impl Bridge {
             }
         });
         let bridge = Arc::downgrade(self);
+        self.calibration.on_change(move || {
+            if let Some(bridge) = bridge.upgrade() {
+                bridge.publish_state();
+            }
+        });
+        let bridge = Arc::downgrade(self);
         self.power.on_change(move || {
             if let Some(bridge) = bridge.upgrade() {
                 bridge.publish_state();

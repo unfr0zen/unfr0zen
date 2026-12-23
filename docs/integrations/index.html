@@ -44,6 +44,7 @@
                 <li><a href="#thread">Matter over Thread</a></li>
                 <li><a href="#zigbee">Zigbee</a></li>
                 <li><a href="#external-temperature">External temperature</a></li>
+                <li><a href="#backplate-temperature-offset">Backplate temperature offset</a></li>
                 <li><a href="#remote">Remote thermostat</a></li>
                 <li><a href="#schedules">Schedules in Home Assistant</a></li>
                 <li><a href="#options">Other options</a></li>
@@ -100,7 +101,7 @@
             <h3>Entities</h3>
             <p>The climate entity shows the HVAC mode, fan mode, action and setpoints. With the Eco preset active, it shows the enabled Eco limits for the current mode. Clearing the preset restores the regular setpoints.</p>
             <ul class="chips">
-                <li>Eco and the eco temperatures</li><li>Humidity</li><li>Target humidity</li><li>Occupancy</li><li>°C/°F</li><li>Backplate temperature</li><li>Battery, in percent and volts, and external power</li><li>Fan and its timer</li><li>Fan schedule: on/off, minutes per hour, start and end hours</li><li>Auto-Schedule</li><li>Home/Away Assist</li><li>Sunblock</li><li>Early-On</li><li>Eco heat and cool limits</li><li>Heat pump: compressor and aux heat lockouts and their outdoor temperatures, Heat Pump Balance</li><li>Emergency heat mode</li><li>Temperature lock: on/off, its range and PIN</li><li>Leaf, Early-On, Sunblock, safety shutoff and filter indicators</li><li>Heating, cooling and fan running</li><li>Each wired HVAC stage running</li><li>Time to temperature</li><li>Filter runtime</li><li>IP address</li><li>MQTT reconnects, MQTT last disconnect, wakes and time asleep (diagnostic)</li><li>Wi-Fi signal</li><li>Screen timeout and always on</li><li>Screen brightness and auto</li><li>Heating and cooling bands and auto</li><li>Stock temperature rounding: the room and backplate temperatures as the screen shows them, or as measured</li><li>Wake screen</li><li>Clear schedule</li>
+                <li>Eco and the eco temperatures</li><li>Humidity</li><li>Target humidity</li><li>Occupancy</li><li>°C/°F</li><li>Backplate temperature</li><li>Backplate temperature offset</li><li>Battery, in percent and volts, and external power</li><li>Fan and its timer</li><li>Fan schedule: on/off, minutes per hour, start and end hours</li><li>Auto-Schedule</li><li>Home/Away Assist</li><li>Sunblock</li><li>Early-On</li><li>Eco heat and cool limits</li><li>Heat pump: compressor and aux heat lockouts and their outdoor temperatures, Heat Pump Balance</li><li>Emergency heat mode</li><li>Temperature lock: on/off, its range and PIN</li><li>Leaf, Early-On, Sunblock, safety shutoff and filter indicators</li><li>Heating, cooling and fan running</li><li>Each wired HVAC stage running</li><li>Time to temperature</li><li>Filter runtime</li><li>IP address</li><li>MQTT reconnects, MQTT last disconnect, wakes and time asleep (diagnostic)</li><li>Wi-Fi signal</li><li>Screen timeout and always on</li><li>Screen brightness and auto</li><li>Heating and cooling bands and auto</li><li>Stock temperature rounding: the room and backplate temperatures as the screen shows them, or as measured</li><li>Wake screen</li><li>Clear schedule</li>
             </ul>
             <p>Automatic screen brightness is on by default. A saved manual level of 0% or a missing manual level with Auto off defaults to 66% at startup; other saved choices are retained.</p>
             <p>The <b>heating and cooling bands</b> are how far the room may drift past the setpoint before the thermostat heats or cools again. With <b>auto</b> on, the default, each side's is the thermostat's own: firmware 6.2 and later (the 3rd generation and Thermostat E on it) learns it, 0.17, 0.28, 0.39 or 0.50 °C, from how its cycles go, and older firmware keeps 0.39 °C heating and 0.56 °C cooling. With auto off, a band of your own takes its place, within a cycle: from 0.17 to 0.83 °C (0.3 to 1.5 °F, the range of Google's own app). A narrower band holds the temperature closer and runs shorter, more frequent cycles; the compressor's minimum on and off times still apply. Each side is offered for a system that has it, in °C whatever the display's scale (0.17 °C is 0.3 °F, 0.50 °C is 0.9 °F).</p>
@@ -291,6 +292,15 @@ data:
                 <li>While the thermostat uses the external temperature, it reports that reading as its current temperature over MQTT, Zigbee and Matter.</li>
                 <li>Home Assistant shows <b>External temperature</b>, the reading while it counts, and <b>Temperature source</b>, <code>external</code>, <code>sensor</code> (a paired Nest sensor), or <code>backplate</code>. Zigbee2MQTT reads all three sources from the temperature sensor endpoint. On Matter both are selects: Temperature source shows the source, and choosing the other one is refused.</li>
                 <li>Installing again without the option removes the sensor from the thermostat, its Sensors menu entry included, and undoes the gen 1 and 2 input patch or restores the gen 3 Bluetooth setting.</li>
+            </ul>
+
+            <h3 id="backplate-temperature-offset">Backplate temperature offset</h3>
+            <p>Correct a thermostat whose own sensor is off by up to 5 °C. The offset is added to the sensor's reading, to a tenth of a degree, and the result is what the thermostat shows, heats and cools by, and reports. No other thermometer or app option is involved.</p>
+            <ul>
+                <li><b>MQTT and Zigbee2MQTT:</b> set <b>Backplate temperature offset</b> on the thermostat's device. In Zigbee2MQTT, update the converter and Reconfigure the thermostat first.</li>
+                <li><b>Matter:</b> Home Assistant names it <b>Temperature offset</b>; other controllers may call it calibration.</li>
+                <li><b>When it applies:</b> from the sensor's next reading, usually within half a minute. It is stored on the thermostat and works without Home Assistant.</li>
+                <li><b>What it leaves alone:</b> an external thermometer, paired Nest Temperature Sensors, and <b>Backplate temperature</b>, which stays the sensor's own reading.</li>
             </ul>
 
             <h3 id="paired-sensors">Paired Nest Temperature Sensors</h3>

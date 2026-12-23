@@ -58,6 +58,8 @@ pub struct Bridge {
     pub brightness: Arc<crate::nlclient::brightness::Watch>,
     /// The maintenance band the unit reports (nlclient/band.rs).
     pub band: Arc<crate::nlclient::band::Watch>,
+    /// The offset on the backplate's temperature.
+    pub calibration: Arc<crate::nlclient::calibration::Watch>,
     /// Whether the unit has outside power (system/power.rs).
     pub power: Arc<crate::system::power::Watch>,
     /// The thermostat this one stands in for, with -remote (remote.rs).
@@ -113,6 +115,7 @@ impl Bridge {
             motion: OnceLock::new(),
             brightness: Arc::new(crate::nlclient::brightness::Watch::default()),
             band: Arc::new(crate::nlclient::band::Watch::default()),
+            calibration: Arc::default(),
             power: Arc::new(crate::system::power::Watch::default()),
             remote: OnceLock::new(),
             rounding: Arc::default(),
@@ -233,9 +236,19 @@ impl Bridge {
     /// regulating sensor's reading as the current temperature while one other
     /// than the backplate regulates: nlclient updates shared's only in steps
     /// of half a degree. Without the stock rounding, the room and backplate
-    /// temperatures are the buckets' own, to the hundredth.
+    /// temperatures are the buckets' own, to the hundredth. The backplate's
+    /// is its own reading, which the bucket has with the calibration on it.
     pub fn state(&self, dev: &Fields, sh: &Fields) -> Fields {
+        let calibrated = self.calibration.uncorrected(number(dev.get("backplate_temperature"))).map(|reading| {
+            let mut dev = dev.clone();
+            dev.insert("backplate_temperature".into(), reading.into());
+            dev
+        });
+        let dev = calibrated.as_ref().unwrap_or(dev);
         let mut s = state(dev, sh);
+        if let Some(offset) = self.calibration.offset(dev) {
+            s.insert("backplate_temperature_offset".into(), num(crate::nlclient::calibration::celsius(offset)));
+        }
         let rounded = self.rounding.rounded();
         s.insert("stock_temperature_rounding".into(), rounded.into());
         if !rounded {

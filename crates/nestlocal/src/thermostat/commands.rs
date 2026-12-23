@@ -290,6 +290,9 @@ impl Bridge {
         if bucket == "device" && crate::nlclient::band::changes(screen) {
             crate::nlclient::band::publish_with(&self.store, &self.serial, screen);
         }
+        if bucket == "device" && screen.contains_key(crate::nlclient::calibration::FIELD) {
+            crate::nlclient::calibration::publish(crate::nlclient::calibration::stored(screen));
+        }
         if changes.iter().any(|(key, fields)| self.display_change(key, fields)) {
             // Publish before notifying held subscribes: nlclient consumes the
             // request when its bucket parser has applied the new settings.
@@ -738,6 +741,15 @@ impl Bridge {
                 }
                 let dev = self.store.get(&format!("device.{}", self.serial)).map(|o| o.value).unwrap_or_default();
                 device(band::auto_change(side, on_off(arg)?, &dev, self.band.shown()))
+            }
+
+            // The offset on the backplate's readings (nlclient/calibration.rs).
+            "backplate_temperature_offset" => {
+                use crate::nlclient::calibration::{celsius, parse, FIELD};
+                if !self.calibration.offered() {
+                    return Err("this unit's nlclient takes no offset".into());
+                }
+                device(fields! {FIELD => celsius(parse(arg)?)})
             }
 
             "temperature_scale" => match arg {

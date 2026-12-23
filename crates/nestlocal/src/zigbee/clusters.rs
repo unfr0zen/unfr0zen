@@ -80,7 +80,7 @@ use serde_json::Value as Json;
 
 use crate::cloud::json::{number, sprint, truthy, Fields};
 use crate::cloud::weather::{HAForecast, HAWeather};
-use crate::nlclient::band;
+use crate::nlclient::{band, calibration};
 use crate::thermostat::bridge::{self, Bridge};
 
 use super::zcl::{status, Answer, Clusters, Value, HOLD_EXPIRY};
@@ -315,6 +315,14 @@ const THERMOSTAT_ATTRIBUTES: &[u16] = &[
     0x0032,
     HOLD_EXPIRY,
 ];
+/// LocalTemperatureCalibration (ZCL 6.3.2.2.1), tenths of a °C: the
+/// backplate's offset, on a unit that takes one (nlclient/calibration.rs).
+const TEMPERATURE_OFFSET: u16 = 0x0010;
+static THERMOSTAT_ATTRIBUTES_WITH_OFFSET: std::sync::LazyLock<Vec<u16>> = std::sync::LazyLock::new(|| {
+    let mut attributes = [THERMOSTAT_ATTRIBUTES, &[TEMPERATURE_OFFSET]].concat();
+    attributes.sort_unstable();
+    attributes
+});
 const ANALOG_OUTPUT_ATTRIBUTES: &[u16] = &[0x001C, 0x0041, 0x0045, 0x0051, 0x0055, 0x006F, 0x0075];
 const HOLD_DURATION_ATTRIBUTES: &[u16] = &[0x001C, 0x0041, 0x0045, 0x0051, 0x0055, 0x006A, 0x006F, 0x0075];
 const ANALOG_INPUT_ATTRIBUTES: &[u16] = &[0x001C, 0x0051, 0x0055, 0x006F, 0x0075];
@@ -594,6 +602,9 @@ impl Nest {
                 out.push((e.id, cluster, attributes));
                 if cluster == THERMOSTAT {
                     out.push((e.id, cluster, &[HOLD_EXPIRY]));
+                    if self.bridge.calibration.offered() {
+                        out.push((e.id, cluster, &[TEMPERATURE_OFFSET]));
+                    }
                 }
             }
         }
@@ -840,6 +851,7 @@ impl Nest {
             0x0013 => Value::I16(view.shown("away_temperature_high").unwrap_or(MAX)),
             0x0014 => Value::I16(view.shown("away_temperature_low").unwrap_or(MIN)),
             0x0019 => Value::I8(DEAD_BAND),
+            TEMPERATURE_OFFSET => Value::I8(self.bridge.calibration.offset(&view.dev)?),
             0x0020 => Value::Enum8(1), // StartOfWeek: Monday
             0x0021 => Value::U8((schedule::DAILY * 7) as u8),
             0x0022 => Value::U8(schedule::DAILY as u8),
@@ -934,6 +946,13 @@ impl Nest {
                 }
                 self.apply("preset", if mode & ECONOMY != 0 { "eco" } else { "none" })
             }
+            (TEMPERATURE_OFFSET, value) => match value {
+                _ if !self.bridge.calibration.offered() => status::UNSUPPORTED_ATTRIBUTE,
+                Value::I8(offset) if calibration::RANGE.contains(&offset) => {
+                    self.apply("backplate_temperature_offset", &calibration::celsius(offset).to_string())
+                }
+                _ => status::INVALID_VALUE,
+            },
             (0x0023..=0x0025, _) => status::INVALID_VALUE,
             _ => status::READ_ONLY,
         }
@@ -1344,6 +1363,7 @@ impl Clusters for Nest {
             BASIC => BASIC_ATTRIBUTES,
             POWER => &[0x0020, 0x0021],
             IDENTIFY => &[0x0000],
+            THERMOSTAT if self.bridge.calibration.offered() => &THERMOSTAT_ATTRIBUTES_WITH_OFFSET,
             THERMOSTAT => THERMOSTAT_ATTRIBUTES,
             FAN | DISPLAY => &[0x0000, 0x0001],
             TEMPERATURE | HUMIDITY | ILLUMINANCE => MEASUREMENT_ATTRIBUTES,
@@ -1746,6 +1766,32 @@ mod tests {
         let reported = n.reported();
         assert!(reported.contains(&(1, BASIC, &[0x0007][..])));
         assert!(reported.contains(&(1, POWER, &[0x0020, 0x0021][..])));
+    }
+
+    /// What a coordinator can discover, read, write and have reported of the
+    /// offset, before nlclient is known to take one and after.
+    #[test]
+    fn a_coordinator_sets_the_offset_once_nlclient_takes_one() {
+        let n = nest(fields! {}, fields! {});
+        let write = |value| n.write(THERMOSTAT_ENDPOINT, THERMOSTAT, TEMPERATURE_OFFSET, value);
+        let read = || n.read(THERMOSTAT_ENDPOINT, THERMOSTAT, TEMPERATURE_OFFSET);
+        let listed = || {
+            let is_reported = n.reported().iter().any(|(_, c, a)| *c == THERMOSTAT && a.contains(&TEMPERATURE_OFFSET));
+            (n.attributes(THERMOSTAT_ENDPOINT, THERMOSTAT).unwrap().to_vec(), is_reported)
+        };
+        assert_eq!((read(), write(Value::I8(10))), (None, status::UNSUPPORTED_ATTRIBUTE));
+        assert_eq!(listed(), (THERMOSTAT_ATTRIBUTES.to_vec(), false));
+
+        n.bridge.calibration.offer();
+        let (attributes, is_reported) = listed();
+        let at = attributes.iter().position(|a| *a == TEMPERATURE_OFFSET).unwrap();
+        assert!(is_reported && attributes[at - 1] == 0x0006 && attributes[at + 1] == 0x0011, "discovered in order");
+        for offset in calibration::RANGE {
+            assert_eq!((write(Value::I8(offset)), read()), (status::SUCCESS, Some(Value::I8(offset))));
+        }
+        for refused in [Value::I8(-128), Value::I8(-51), Value::I8(51), Value::U8(10)] {
+            assert_eq!((write(refused), read()), (status::INVALID_VALUE, Some(Value::I8(50))));
+        }
     }
 
     #[test]

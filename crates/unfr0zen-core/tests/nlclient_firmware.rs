@@ -634,3 +634,47 @@ fn every_build_binds_the_maintenance_band() {
         assert_eq!(patch.apply(&built.output, true).unwrap(), stock, "{}", path.display());
     }
 }
+
+/// Every build has the backplate's reading and the wake thresholds go through
+/// the screen code's calibration, which calls nlclient's own, and none of
+/// the setter's other calls, the simulated backplate's among them, changed.
+#[test]
+fn every_build_takes_the_temperature_calibration() {
+    for path in samples() {
+        let stock = std::fs::read(&path).unwrap();
+        let (object, sections) = if nlclient::legacy_abi(&stock) {
+            (payload("NLCLIENT_LEGACY_OBJECT", "custom-screen-legacy.o"), Section::LEGACY.as_slice())
+        } else {
+            (object(), Section::ALL.as_slice())
+        };
+        let Some(object) = object else { continue };
+        let built = nlclient::builder::build(&stock, &object, sections).unwrap();
+        let found = &built.manifest["discovery"]["calibration"];
+        let destination =
+            |at: u32, word: u32| at.wrapping_add(8).wrapping_add((((word & 0xff_ffff) << 8) as i32 >> 6) as u32);
+        for (native, name, site, wrapper) in [
+            ("set", "native_backplate_temperature", "set_site", "custom_backplate_temperature"),
+            ("thresholds", "native_wake_thresholds", "thresholds_site", "custom_wake_thresholds"),
+        ] {
+            let address = |key: &str| found[key].as_u64().unwrap() as u32;
+            assert_eq!(built.manifest["native_api"][name], found[native], "{}", path.display());
+            let target = built.manifest["symbols"][wrapper].as_u64().unwrap() as u32;
+            let mut changed = Vec::new();
+            for at in (0..stock.len() - 4).step_by(4) {
+                let (old, new) = (w(&stock, at), w(&built.output, at));
+                if old != new && new >> 24 == 0xeb && old >> 24 == 0xeb {
+                    changed.push(at);
+                }
+            }
+            let at = file_offset(&stock, address(site));
+            assert!(changed.contains(&at), "{}", path.display());
+            assert_eq!(destination(address(site), w(&stock, at)), address(native), "{}", path.display());
+            assert_eq!(destination(address(site), w(&built.output, at)), target, "{}", path.display());
+            let base = address(site) - at as u32;
+            let others = changed.iter().filter(|&&o| destination(base + o as u32, w(&stock, o)) == address(native));
+            assert_eq!(others.count(), 1, "{}", path.display());
+        }
+        let patch = nlclient::Patch::parse(&built.journal).unwrap();
+        assert_eq!(patch.apply(&built.output, true).unwrap(), stock, "{}", path.display());
+    }
+}

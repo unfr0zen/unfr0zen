@@ -301,6 +301,33 @@ in nlclient's own text, which mprotect makes writable for it, to nestlocal's
 bands or back to the firmware's own. The safety band and the
 other users of the same values are left alone.
 
+## The temperature calibration
+
+An offset on the backplate's temperature, which nlclient has no setting for
+(`crates/unfr0zen-core/src/nlclient/calibration.rs`, `src/calibration.h`).
+nestlocal gives it in tenths of a °C, -50 to 50, in
+`/var/run/unfr0zen/calibration`. One function takes the backplate's
+temperature message, found by its log: it converts the signed hundredths of a
+°C to 16.16 fixed point and calls the setter of the sensor object, which the
+screen, the control and the buckets all read. The setup makes that call go to
+the screen code's, which adds the offset, so all of them have the corrected
+reading, whatever nestlocal does afterwards. The simulated backplate calls the
+same setter with readings made from the last one, where an offset would add
+up: its calls stay, and it takes none.
+
+Before the unit sleeps nlclient gives the backplate the temperatures to wake
+it at, worked out from corrected readings, which the backplate compares with
+its own. Their one encoder, found by its log too, is called through the screen
+code, which takes the offset off them. The safety temperatures, at which the
+backplate runs the equipment by itself should the head unit stop, are left as
+they are, for its own reading.
+
+What the last reading took goes to `calibration.state` (`pid offset reading`,
+the reading in hundredths of a °C before the offset), from which nestlocal
+reports the backplate's own temperature. nestlocal offers the offset once an
+nlclient has written that file; the setup finds both calls in every build
+from 5.6-7 on.
+
 ## The dial's theme
 
 With customizable themes installed, nestlocal's options carry
