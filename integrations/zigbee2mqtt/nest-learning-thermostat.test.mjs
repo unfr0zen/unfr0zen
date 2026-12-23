@@ -23,8 +23,27 @@ const thermostat = {
     return result;
   },
 };
+// An expose as zhc builds one, keeping what decides where it shows.
+const expose = (type, name, access) =>
+  new Proxy(
+    { type, name, access },
+    {
+      get: (target, key, self) => {
+        if (!String(key).startsWith("with")) return target[key];
+        return (value) => {
+          if (key === "withCategory") target.category = value;
+          if (key === "withHomeAssistant") {
+            target.category = value.entityCategory ?? target.category;
+            target.deviceClass = value.deviceClass;
+          }
+          return self;
+        };
+      },
+    },
+  );
+const presets = new Proxy({}, { get: (_, type) => (name, access) => expose(type, name ?? type, access) });
 const [definition] = runInNewContext(source, {
-  exposes: { presets: {}, access: {} },
+  exposes: { presets, access: { STATE: 1, SET: 2, STATE_GET: 5, ALL: 7 } },
   fz: { thermostat },
   tz: {},
   logger: { debug() {} },
@@ -865,4 +884,31 @@ test("a week is emptied with one command, and otherwise written by day", async (
   ]);
   await write({ ...none, sun: [{ time: "06:00", temp: 20 }] });
   assert.equal(sent.length, 7);
+});
+
+test("only controls and readings of the home have no category", () => {
+  const shown = definition.exposes({});
+  const writable = (x) => x.type === "climate" || (x.access & 2) !== 0;
+  // MQTT's controls, as nestlocal's own test lists them, and the injected motion.
+  assert.deepEqual(
+    Array.from(shown)
+      .filter((x) => writable(x) && !x.category)
+      .map((x) => x.name)
+      .sort(),
+    [
+      "climate",
+      "emergency_heat_mode",
+      "hold",
+      "hold_duration",
+      "hot_water_boost",
+      "hot_water_schedule",
+      "motion",
+      "schedule_enabled",
+      "wake_screen",
+    ],
+  );
+  for (const x of shown) {
+    if (x.category) assert.equal(x.category, writable(x) ? "config" : "diagnostic", x.name);
+    if (x.deviceClass === "problem") assert.equal(x.category, "diagnostic", x.name);
+  }
 });
