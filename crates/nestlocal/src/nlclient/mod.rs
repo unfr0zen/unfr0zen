@@ -2,6 +2,7 @@
 
 pub(crate) mod band;
 pub(crate) mod brightness;
+pub(crate) mod calibration;
 pub(crate) mod doom;
 pub(crate) mod eventlog;
 pub(crate) mod nlsettings;

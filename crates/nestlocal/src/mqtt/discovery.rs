@@ -448,6 +448,21 @@ impl Bridge {
                 "temperature",
             );
         }
+        if self.calibration.offered() {
+            use crate::nlclient::calibration::{celsius, RANGE};
+            // Not the temperature class: in °F it would show no offset as 32.
+            let (min, max) = (celsius(*RANGE.start()), celsius(*RANGE.end()));
+            number_entity(
+                &mut add,
+                "backplate_temperature_offset",
+                "Backplate temperature offset",
+                min,
+                max,
+                0.1,
+                "°C",
+                "",
+            );
+        }
         // The temperature lock: on once a PIN is set, and the range it keeps
         // the setpoint in (low and high the same keep one temperature).
         sw(&mut add, "temperature_lock", "Temperature lock", "mdi:lock");

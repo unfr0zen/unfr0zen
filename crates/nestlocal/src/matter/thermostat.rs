@@ -95,6 +95,15 @@ impl Equipment {
         )
     }
 
+    /// That cluster on a unit whose backplate takes an offset
+    /// (nlclient/calibration.rs), its LocalTemperatureCalibration.
+    pub const fn cluster_with_offset(self) -> Cluster<'static> {
+        self.cluster().with_attrs(|attr, revision, features| {
+            attr.id == thermostat::AttributeId::LocalTemperatureCalibration as u32
+                || attributes(attr, revision, features)
+        })
+    }
+
     fn heats(self) -> bool {
         self != Self::Cool
     }
@@ -720,6 +729,19 @@ impl ClusterHandler for Thermostat<'_> {
         Ok(Nullable::new(self.nest.view().shown_centi("current_temperature")))
     }
 
+    fn local_temperature_calibration(&self, _ctx: impl ReadContext) -> Result<i8, Error> {
+        let offset = self.nest.bridge.calibration.offset(&self.nest.view().dev);
+        offset.ok_or_else(|| ErrorCode::AttributeNotFound.into())
+    }
+
+    /// Past either end of the range, a write succeeds and sets that end
+    /// (Matter Application Cluster Specification 4.3.9.12).
+    fn set_local_temperature_calibration(&self, _ctx: impl WriteContext, value: i8) -> Result<(), Error> {
+        use crate::nlclient::calibration::{celsius, RANGE};
+        let offset = value.max(*RANGE.start()).min(*RANGE.end());
+        self.set("backplate_temperature_offset", &celsius(offset).to_string())
+    }
+
     fn temperature_setpoint_hold(&self, _ctx: impl ReadContext) -> Result<TemperatureSetpointHoldEnum, Error> {
         Ok(if self.nest.bridge.schedule_status().hold_until.is_some() {
             TemperatureSetpointHoldEnum::SetpointHoldOn
@@ -1300,6 +1322,37 @@ mod tests {
             (MIN, MAX)
         );
         assert_eq!(t.control_sequence_of_operation(ctx(1)).unwrap(), ControlSequenceOfOperationEnum::HeatingOnly);
+    }
+
+    /// Every value a controller can write, on a unit that takes an offset.
+    #[test]
+    fn a_controller_sets_the_offset_and_past_its_range_the_nearest_end() {
+        let t = thermostat(fields! {}, fields! {});
+        assert!(t.local_temperature_calibration(ctx(1)).is_err(), "nlclient takes none");
+        assert!(t.set_local_temperature_calibration(ctx(1), 1).is_err());
+        t.nest.bridge.calibration.offer();
+        assert!(matches!(t.local_temperature_calibration(ctx(1)), Ok(0)));
+        for written in i8::MIN..=i8::MAX {
+            t.set_local_temperature_calibration(ctx(1), written).unwrap();
+            let offset = t.local_temperature_calibration(ctx(1)).unwrap();
+            assert_eq!(i32::from(offset), i32::from(written).clamp(-50, 50));
+        }
+    }
+
+    #[test]
+    fn the_offset_is_one_attribute_more_whatever_the_equipment() {
+        let served = |cluster: Cluster<'static>| -> Vec<u32> {
+            let kept = |a: &&Attribute| (cluster.with_attrs)(a, cluster.revision, cluster.feature_map);
+            cluster.attributes.iter().filter(kept).map(|a| a.id).collect()
+        };
+        let offset = thermostat::AttributeId::LocalTemperatureCalibration as u32;
+        for equipment in [Equipment::Heat, Equipment::Cool, Equipment::Both] {
+            let (without, mut with) = (served(equipment.cluster()), served(equipment.cluster_with_offset()));
+            assert!(!without.contains(&offset) && with.contains(&offset));
+            with.retain(|id| *id != offset);
+            assert_eq!(with, without);
+            assert_eq!(equipment.cluster_with_offset().feature_map, equipment.cluster().feature_map);
+        }
     }
 
     #[test]

@@ -15,8 +15,8 @@
 //! device.battery_level, Thermostat's LocalTemperature the state's
 //! current_temperature, its occupied setpoints the state's target, target_low
 //! and target_high, its ThermostatRunningState the state's action,
-//! fan_running, heat_stage_2 and cool_stage_2, Fan's PercentCurrent
-//! fan_running, and ExternalTemperature the stand-in sensor's reading. The
+//! fan_running, heat_stage_2 and cool_stage_2, its calibration the state's
+//! backplate_temperature_offset, Fan's PercentCurrent fan_running, and ExternalTemperature the stand-in sensor's reading. The
 //! shared bucket's setpoints and relays reach the clusters through the state
 //! alone. The test `the_narrowed_fields_are_read_only_where_listed` holds the
 //! clusters to that. What the unit's front sensors show
@@ -91,6 +91,11 @@ fn thermostat_attr(attr: thermostat_cluster::AttributeId) -> Path {
     Path::Attr(THERMOSTAT, Thermostat::CLUSTER.id, attr as AttrId)
 }
 
+/// The backplate's offset.
+fn offset() -> Path {
+    thermostat_attr(thermostat_cluster::AttributeId::LocalTemperatureCalibration)
+}
+
 fn local_temperature() -> Path {
     thermostat_attr(thermostat_cluster::AttributeId::LocalTemperature)
 }
@@ -112,6 +117,7 @@ fn state_field(field: &str) -> Option<Vec<Path>> {
     match field {
         "current_temperature" => Some(vec![local_temperature()]),
         "backplate_temperature" => Some(vec![Path::Cluster(BACKPLATE, Backplate::CLUSTER.id)]),
+        "backplate_temperature_offset" => Some(vec![offset()]),
         "current_humidity" | "battery_level" | "battery" | "leaf" | "time_to_target" => Some(vec![]),
         // Either setpoint moves the other when the dead band keeps them apart.
         "target" | "target_low" | "target_high" => {
@@ -467,6 +473,17 @@ mod tests {
     }
 
     #[test]
+    fn an_offset_set_elsewhere_reports_its_attribute_alone() {
+        let with = |offset: f64| {
+            let mut seen = base();
+            seen.state.insert("backplate_temperature_offset".into(), offset.into());
+            seen
+        };
+        assert_eq!(with(0.5).changes(&with(-2.0), "S"), Changed::Paths(vec![offset()]));
+        assert_eq!(with(0.5).changes(&with(0.5), "S"), Changed::Paths(vec![]));
+    }
+
+    #[test]
     fn the_external_sensor_reaches_its_endpoint_and_a_new_source_everything() {
         let mut now = base();
         now.external = Some(22.3);
@@ -607,6 +624,7 @@ mod tests {
             ("\"backplate_temperature\"".into(), &["impl temperature_measurement::ClusterHandler for Backplate"]),
             ("\"battery_level\"".into(), &["impl power_source::ClusterHandler for Battery"]),
             ("\"current_temperature\"".into(), THERMOSTAT_READS),
+            ("\"backplate_temperature_offset\"".into(), THERMOSTAT_READS),
             // The state's copy of battery_level: read by no cluster.
             ("\"battery\"".into(), NO_CLUSTER),
             ("external_reading()".into(), &["impl mode_select::ClusterHandler for ExternalTemperature"]),

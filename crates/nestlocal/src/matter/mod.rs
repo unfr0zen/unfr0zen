@@ -366,6 +366,10 @@ fn watch_changes(bridge: &Bridge) -> Changes {
     bridge.band.on_change(move || {
         let _ = band.try_send(());
     });
+    let uncorrected = valued.clone();
+    bridge.calibration.on_change(move || {
+        let _ = uncorrected.try_send(());
+    });
     if let Some(themes) = bridge.themes() {
         let themes_changed = changed.clone();
         themes.on_change(move || {
@@ -495,6 +499,8 @@ struct Shape {
     heat_pump: HeatPump,
     /// The maintenance band's endpoints (extras::bands).
     bands: Vec<u16>,
+    /// The backplate takes an offset.
+    offset: bool,
     /// The paired sensors' bridged endpoints (sensors.rs).
     sensors: Vec<u16>,
 }
@@ -550,6 +556,7 @@ impl Shape {
             paired: nest.bridge.has_sensor_endpoint(),
             heat_pump: HeatPump::of(nest),
             bands: extras::bands(nest),
+            offset: nest.bridge.calibration.offered(),
             sensors: sensors::endpoints(nest),
         }
     }
@@ -1120,25 +1127,32 @@ const THREAD_ROOT: Endpoint<'static> = Endpoint::new_with_clients(
     &[OTA_PROVIDER],
 );
 
-/// The thermostat endpoint, with the features of what the equipment does.
-macro_rules! thermostat_endpoint {
-    ($equipment:expr) => {
-        Endpoint::new(
-            THERMOSTAT,
-            devices!(DEV_TYPE_THERMOSTAT),
-            clusters!(
-                desc::DescHandler::CLUSTER,
-                identify::CLUSTER,
-                $equipment.cluster(),
-                Humidity::CLUSTER,
-                Display::CLUSTER
-            ),
-        )
-    };
+/// The thermostat endpoint, its cluster with the features of what the
+/// equipment does and, where the backplate takes an `offset`, that.
+fn thermostat_endpoint(equipment: Equipment, offset: bool) -> Endpoint<'static> {
+    macro_rules! serving {
+        ($cluster:expr) => {{
+            const ENDPOINT: Endpoint<'static> = Endpoint::new(
+                THERMOSTAT,
+                devices!(DEV_TYPE_THERMOSTAT),
+                clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, $cluster, Humidity::CLUSTER, Display::CLUSTER),
+            );
+            ENDPOINT
+        }};
+    }
+    if offset {
+        return match equipment {
+            Equipment::Heat => serving!(Equipment::Heat.cluster_with_offset()),
+            Equipment::Cool => serving!(Equipment::Cool.cluster_with_offset()),
+            Equipment::Both => serving!(Equipment::Both.cluster_with_offset()),
+        };
+    }
+    match equipment {
+        Equipment::Heat => serving!(Equipment::Heat.cluster()),
+        Equipment::Cool => serving!(Equipment::Cool.cluster()),
+        Equipment::Both => serving!(Equipment::Both.cluster()),
+    }
 }
-const HEATING_THERMOSTAT: Endpoint<'static> = thermostat_endpoint!(Equipment::Heat);
-const COOLING_THERMOSTAT: Endpoint<'static> = thermostat_endpoint!(Equipment::Cool);
-const THERMOSTAT_ENDPOINT: Endpoint<'static> = thermostat_endpoint!(Equipment::Both);
 
 /// The namespace of the manufacturer-defined tags (`endpoint_tag`). Not 0:
 /// the certification tests take a NamespaceID of 0 for none.
@@ -1236,18 +1250,26 @@ impl desc::PartsMatcher for Parts {
 
 /// The node's endpoints, ascending.
 fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'static>> {
-    let Shape { has_fan, equipment, hot_water, switches, themes, remote, paired, heat_pump, bands, boiler, sensors } =
-        shape;
+    let Shape {
+        has_fan,
+        equipment,
+        hot_water,
+        switches,
+        themes,
+        remote,
+        paired,
+        heat_pump,
+        bands,
+        offset,
+        boiler,
+        sensors,
+    } = shape;
     use extras::{BACKPLATE, EXTERNAL_TEMPERATURE, FAN, FAN_SCHEDULE, FAN_TIMER, TEMPERATURE_SOURCE};
     let names = endpoint_names(switches);
     let endpoint_tag = |id| endpoint_tag(id, &names);
     let mut endpoints = vec![
         if thread { THREAD_ROOT } else { ROOT },
-        match equipment {
-            Equipment::Heat => HEATING_THERMOSTAT,
-            Equipment::Cool => COOLING_THERMOSTAT,
-            Equipment::Both => THERMOSTAT_ENDPOINT,
-        },
+        thermostat_endpoint(*equipment, *offset),
         Endpoint::new(
             BACKPLATE,
             devices!(DEV_TYPE_TEMPERATURE_SENSOR),

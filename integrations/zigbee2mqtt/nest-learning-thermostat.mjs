@@ -690,7 +690,34 @@ function updatedWeek(cache, endpoint, mode, changes) {
   }
 }
 
+// The backplate's temperature offset, in tenths of a °C.
+const OFFSET = "localTemperatureCalibration";
+
+const takesOffset = (device) =>
+  isDummyDevice(device) ||
+  Number.isInteger(device.getEndpoint(THERMOSTAT)?.getClusterAttributeValue("hvacThermostat", OFFSET));
+
+const backplateOffset = () =>
+  e
+    .numeric("backplate_temperature_offset", ea.ALL)
+    .withLabel("Backplate temperature offset")
+    .withDescription("Corrects the thermostat's own sensor: what it shows and regulates from is its reading plus this")
+    .withCategory("config")
+    .withUnit("°C")
+    .withValueMin(-5)
+    .withValueMax(5)
+    .withValueStep(0.1);
+
 const nest = {
+  // Under nestlocal's MQTT name.
+  backplate_temperature_offset: {
+    cluster: "hvacThermostat",
+    type: ["attributeReport", "readResponse"],
+    convert: (model, msg) => {
+      const tenths = msg.data[OFFSET];
+      if (tenths !== undefined) return { backplate_temperature_offset: tenths / 10 };
+    },
+  },
   theme_install_protocol: {
     cluster: String(THEME_INSTALL),
     type: ["readResponse", "attributeReport"],
@@ -1115,6 +1142,17 @@ const given = (keys, key, value, meta) =>
     .map((name) => [name, name === key ? value : meta.message[name]]);
 
 const set = {
+  backplate_temperature_offset: {
+    key: ["backplate_temperature_offset"],
+    convertSet: async (entity, key, value) => {
+      const tenths = Math.round(Number(value) * 10);
+      await entity.write("hvacThermostat", { [OFFSET]: tenths });
+      return { state: { backplate_temperature_offset: tenths / 10 } };
+    },
+    convertGet: async (entity) => {
+      await entity.read("hvacThermostat", [OFFSET]);
+    },
+  },
   paired_sensor: {
     key: ["paired_sensor"],
     convertSet: async (entity, key, value, meta) => {
@@ -1699,6 +1737,7 @@ const definition = {
     nest.light,
     nest.sensor_temperature,
     nest.sensor_battery,
+    nest.backplate_temperature_offset,
     nest.paired_sensor,
     nest.time_zone,
     nest.remote_status,
@@ -1724,6 +1763,7 @@ const definition = {
     tz.thermostat_running_state,
     tz.fan_mode,
     tz.thermostat_temperature_display_mode,
+    set.backplate_temperature_offset,
     set.preset,
     set.paired_sensor,
     set.schedule_enabled,
@@ -1865,6 +1905,7 @@ const definition = {
           .withDescription("Which sensor regulates"),
       );
     }
+    if (takesOffset(device)) result.push(backplateOffset());
     if (has(device, OUTPUTS.fan_timer_duration)) {
       result.push(
         e
@@ -2344,6 +2385,13 @@ const definition = {
       .getEndpoint(THERMOSTAT)
       .read("hvacThermostat", [HOLD_EXPIRY], { manufacturerCode: NEST_LABS })
       .catch((error) => logger.debug(`Hold expiry read: ${error}`, "zhc:nest"));
+    // Its answer, which herdsman keeps, is how takesOffset knows; a unit
+    // that takes no offset refuses.
+    try {
+      await device.getEndpoint(THERMOSTAT).read("hvacThermostat", [OFFSET]);
+    } catch (error) {
+      logger.debug(`No backplate temperature offset: ${error}`, "zhc:nest");
+    }
     // The unit reports the last setpoint change unasked; firmware without
     // it refuses the read.
     await device
