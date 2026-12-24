@@ -24,7 +24,7 @@ use std::sync::Arc;
 use rs_matter::dm::clusters::decl::thermostat::{
     self, ClusterHandler, ControlSequenceOfOperationEnum, OccupancyBitmap, PresetScenarioEnum,
     PresetStructArrayBuilder, PresetStructBuilder, PresetTypeFeaturesBitmap, PresetTypeStructArrayBuilder,
-    PresetTypeStructBuilder, RelayStateBitmap, ScheduleStructArrayBuilder, ScheduleStructBuilder,
+    PresetTypeStructBuilder, RelayStateBitmap, RemoteSensingBitmap, ScheduleStructArrayBuilder, ScheduleStructBuilder,
     ScheduleTypeFeaturesBitmap, ScheduleTypeStructArrayBuilder, ScheduleTypeStructBuilder, SetpointChangeSourceEnum,
     SetpointRaiseLowerModeEnum, SystemModeEnum, TemperatureSetpointHoldEnum,
 };
@@ -123,8 +123,8 @@ impl Equipment {
     }
 }
 
-/// The attributes every thermostat has, OutdoorTemperature, and those the
-/// cluster's features make mandatory.
+/// The attributes every thermostat has, OutdoorTemperature, RemoteSensing,
+/// and those the cluster's features make mandatory.
 fn attributes(attr: &Attribute, _revision: u16, features: u32) -> bool {
     use thermostat::AttributeId as A;
     let has = |feature: thermostat::Feature| features & feature.bits() != 0;
@@ -134,6 +134,7 @@ fn attributes(attr: &Attribute, _revision: u16, features: u32) -> bool {
     match A::try_from(attr.id) {
         Ok(
             A::OutdoorTemperature
+            | A::RemoteSensing
             | A::Occupancy
             | A::ThermostatRunningState
             | A::TemperatureSetpointHold
@@ -174,6 +175,19 @@ fn attributes(attr: &Attribute, _revision: u16, features: u32) -> bool {
         ) => has(thermostat::Feature::MATTER_SCHEDULE_CONFIGURATION),
         _ => false,
     }
+}
+
+/// Which readings come from elsewhere than the unit: LocalTemperature while
+/// a paired Nest sensor or the external temperature regulates;
+/// OutdoorTemperature always, as only another node gives it (MQTT, Zigbee's
+/// Weather cluster, the cloud's weather); never Occupancy, which the unit's
+/// own sensors give.
+fn remote_sensing(source: Option<&str>) -> RemoteSensingBitmap {
+    let mut bits = RemoteSensingBitmap::OUTDOOR_TEMPERATURE;
+    if matches!(source, Some("sensor" | "external")) {
+        bits |= RemoteSensingBitmap::LOCAL_TEMPERATURE;
+    }
+    bits
 }
 
 /// The built-in schedule's handle.
@@ -797,6 +811,20 @@ impl ClusterHandler for Thermostat<'_> {
         Ok(Nullable::new(self.nest.outdoor_temperature().map(centi)))
     }
 
+    fn remote_sensing(&self, _ctx: impl ReadContext) -> Result<RemoteSensingBitmap, Error> {
+        Ok(remote_sensing(self.nest.temperature_source()))
+    }
+
+    /// The source is chosen on the unit or by the readings that arrive:
+    /// a write may only keep the bits as they are.
+    fn set_remote_sensing(&self, _ctx: impl WriteContext, value: RemoteSensingBitmap) -> Result<(), Error> {
+        if value == remote_sensing(self.nest.temperature_source()) {
+            Ok(())
+        } else {
+            Err(ErrorCode::ConstraintError.into())
+        }
+    }
+
     fn occupancy(&self, _ctx: impl ReadContext) -> Result<OccupancyBitmap, Error> {
         Ok(if self.nest.bridge.occupancy.occupied() { OccupancyBitmap::OCCUPIED } else { OccupancyBitmap::empty() })
     }
@@ -1223,6 +1251,16 @@ fn step_centi(centi: i16, fahrenheit: bool) -> i16 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remote_sensing_marks_the_local_temperature_only_from_another_sensor() {
+        use super::{remote_sensing, RemoteSensingBitmap as R};
+        assert_eq!(remote_sensing(Some("backplate")), R::OUTDOOR_TEMPERATURE);
+        assert_eq!(remote_sensing(None), R::OUTDOOR_TEMPERATURE, "without the external temperature or a sensor");
+        for source in ["sensor", "external"] {
+            assert_eq!(remote_sensing(Some(source)), R::LOCAL_TEMPERATURE | R::OUTDOOR_TEMPERATURE, "{source}");
+        }
+    }
+
     use super::*;
     use crate::fields;
     use crate::matter::schedules::pending;
