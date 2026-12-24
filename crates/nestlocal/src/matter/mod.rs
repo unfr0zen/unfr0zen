@@ -18,6 +18,7 @@ mod attempt;
 mod attestation;
 mod ble;
 mod boiler;
+mod bound;
 mod changes;
 mod extras;
 mod groups;
@@ -47,6 +48,7 @@ use std::time::Duration;
 
 use embassy_futures::select::select4;
 use rs_matter::crypto::{default_crypto, Crypto};
+use rs_matter::dm::clusters::binding::{self, BindingHandler};
 use rs_matter::dm::clusters::decl::thermostat as thermostat_cluster;
 use rs_matter::dm::clusters::decl::water_heater_management::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::water_heater_mode::ClusterHandler as _;
@@ -601,6 +603,9 @@ fn note_shape<S: rs_matter::persist::KvBlobStoreAccess>(
     // The root endpoint's Time Synchronization cluster has the TimeZone
     // feature: SetTimeZone and its attributes.
     now.push_str(" time-zone:1");
+    // With the external temperature, the thermostat endpoint's Binding and
+    // Temperature Measurement client (bound.rs).
+    now.push_str(" binding:1");
     if std::fs::read_to_string(&path).is_ok_and(|before| before == now) {
         return false;
     }
@@ -782,7 +787,9 @@ fn run_network<C: NetworkController>(
     switch_handlers.seed(&kv, switches::first_since_boot(&settings.storage))?;
     // One for every endpoint with the cluster, which Groups asks whether one identifies.
     let identify = IdentifyHandler::new_with(Dataver::new_rand(&mut rand.clone()), WakeScreen(nest.clone()));
-    let im = InteractionModel::new(
+    let bindings = bound::Registry::new();
+    let subscriptions = bound::Subscriptions::default();
+    let im = InteractionModel::new_with_reports(
         &matter,
         &crypto,
         &buffers,
@@ -799,8 +806,10 @@ fn run_network<C: NetworkController>(
             controller.root(&matter, netstore::Shared(&networks), rand),
             &ota,
             &zones,
+            &bindings,
         ),
         &kv,
+        bound::Reports { subscriptions: &subscriptions, nest: nest.clone() },
         &state,
     );
     futures_lite::future::block_on(im.startup())?;
@@ -907,6 +916,14 @@ fn run_network<C: NetworkController>(
         let updates =
             ota::run(&matter, &crypto, &ota, &im, nest.bridge.updates().cloned(), &settings.storage, &waiting);
         embassy_futures::select::select(updates, resume).coalesce().await
+    });
+    // Bound sensors are served, and read, with the external temperature only.
+    let mut bound_sensors = pin!(async {
+        if external {
+            bound::run(&matter, &crypto, &bindings, &subscriptions, &nest).await
+        } else {
+            std::future::pending().await
+        }
     });
 
     matter.print_standard_qr_text(DiscoveryCapabilities::IP)?;
@@ -1080,7 +1097,13 @@ fn run_network<C: NetworkController>(
     let all = select4(
         &mut transport,
         &mut mdns,
-        select4(&mut respond, &mut im_job, &mut report, &mut updates).coalesce(),
+        select4(
+            &mut respond,
+            &mut im_job,
+            &mut report,
+            embassy_futures::select::select(&mut updates, &mut bound_sensors).coalesce(),
+        )
+        .coalesce(),
         &mut commissionable,
     );
     block_on_transport(all.coalesce(), crate::device::current().bluez())??;
@@ -1128,8 +1151,10 @@ const THREAD_ROOT: Endpoint<'static> = Endpoint::new_with_clients(
 );
 
 /// The thermostat endpoint, its cluster with the features of what the
-/// equipment does and, where the backplate takes an `offset`, that.
-fn thermostat_endpoint(equipment: Equipment, offset: bool) -> Endpoint<'static> {
+/// equipment does and, where the backplate takes an `offset`, that; with the
+/// `external` temperature, a Temperature Measurement client with its Binding,
+/// to regulate from a bound sensor (bound.rs).
+fn thermostat_endpoint(equipment: Equipment, offset: bool, external: bool) -> Endpoint<'static> {
     macro_rules! serving {
         ($cluster:expr) => {{
             const ENDPOINT: Endpoint<'static> = Endpoint::new(
@@ -1137,7 +1162,24 @@ fn thermostat_endpoint(equipment: Equipment, offset: bool) -> Endpoint<'static> 
                 devices!(DEV_TYPE_THERMOSTAT),
                 clusters!(desc::DescHandler::CLUSTER, identify::CLUSTER, $cluster, Humidity::CLUSTER, Display::CLUSTER),
             );
-            ENDPOINT
+            const BOUND: Endpoint<'static> = Endpoint::new_with_clients(
+                THERMOSTAT,
+                devices!(DEV_TYPE_THERMOSTAT),
+                clusters!(
+                    desc::DescHandler::CLUSTER,
+                    identify::CLUSTER,
+                    $cluster,
+                    Humidity::CLUSTER,
+                    Display::CLUSTER,
+                    binding::CLUSTER
+                ),
+                &[bound::TEMPERATURE_MEASUREMENT],
+            );
+            if external {
+                BOUND
+            } else {
+                ENDPOINT
+            }
         }};
     }
     if offset {
@@ -1269,7 +1311,7 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
     let endpoint_tag = |id| endpoint_tag(id, &names);
     let mut endpoints = vec![
         if thread { THREAD_ROOT } else { ROOT },
-        thermostat_endpoint(*equipment, *offset),
+        thermostat_endpoint(*equipment, *offset, external),
         Endpoint::new(
             BACKPLATE,
             devices!(DEV_TYPE_TEMPERATURE_SENSOR),
@@ -1560,6 +1602,7 @@ fn data_model<'a>(
     root: impl AsyncHandler + 'a,
     ota: &'a ota::Ota,
     zones: &'a time_zone::Zones,
+    bindings: &'a bound::Registry,
 ) -> impl DataModel + 'a {
     use extras::{BACKPLATE, EXTERNAL_TEMPERATURE, FAN, FAN_SCHEDULE, FAN_TIMER, TEMPERATURE_SOURCE};
     let names = endpoint_names(&switches);
@@ -1634,6 +1677,10 @@ fn data_model<'a>(
                     dataver: Dataver::new_rand(&mut rand),
                     nest: nest.clone(),
                 })),
+            )
+            .chain(
+                |e, c| e == THERMOSTAT && c == binding::CLUSTER.id,
+                Async(BindingHandler::new(Dataver::new_rand(&mut rand), THERMOSTAT, bindings).adapt()),
             )
             .chain(
                 |e, c| e == THERMOSTAT && c == Humidity::CLUSTER.id,
@@ -2570,6 +2617,7 @@ mod tests {
             (0x0004, 4),
             (0x0006, 6),
             (0x001D, 3),
+            (0x001E, 1),
             (0x001F, 3),
             (0x0028, 6),
             (0x002A, 1),
