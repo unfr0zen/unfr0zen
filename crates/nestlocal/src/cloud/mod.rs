@@ -303,6 +303,10 @@ impl Cloud {
         h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         h.insert("x-nl-service-timestamp", HeaderValue::from(now_ms()));
         h.insert("x-nl-suspend-time-max", HeaderValue::from(self.hold.as_secs() + 10));
+        // After a fan change, its own or ours, nlclient holds its puts for a
+        // random time under this many seconds, 120 without the header. Zero
+        // turns the hold off.
+        h.insert("x-nl-defer-device-window", HeaderValue::from(0));
     }
 
     fn reply_bytes(&self, bytes: Vec<u8>) -> Response<Body> {
@@ -656,6 +660,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, r#"{"objects":[{"object_revision":0,"object_timestamp":0,"object_key":"device.S"}]}"#);
         assert_eq!(headers["x-nl-suspend-time-max"], "300");
+        assert_eq!(headers["x-nl-defer-device-window"], "0");
         // The device puts it; the answer carries the new revision, no value.
         let (_, _, body) =
             call(&c, "/transport/v7/put", r#"{"objects":[{"object_key":"device.S","op":"MERGE","value":{"t":20.0}}]}"#)
@@ -866,6 +871,7 @@ mod tests {
             )
             .await;
         assert_eq!(r.headers()["x-nl-suspend-time-max"], "10");
+        assert_eq!(r.headers()["x-nl-defer-device-window"], "0");
         // The device's own change is not pushed back to it.
         c.store.merge("device.S", &fields! {"t" => 21}, 0, 0, true);
         let started = std::time::Instant::now();
