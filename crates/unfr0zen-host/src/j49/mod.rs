@@ -564,6 +564,7 @@ fn route_unit(
                 .filter(|image| !image.contains('*'))
             {
                 log::info!("Firmware {image}");
+                check_software(image)?;
             }
             stage(progress, &format!("Set up {slot} on the unit"), || {
                 crate::initramfs::apply(&mut shell, run_dir, device)
@@ -621,6 +622,26 @@ fn check_panel(nlmodel: &str, unit: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Refuses Nest software older than the setup takes, by its installed
+/// image's name (Nest-Learning-Thermostat-4.3.3-diamond). A gen 2's is
+/// updated before this (stock::update_first); no gen 1 package is known.
+fn check_software(image: &str) -> Result<()> {
+    let version = image
+        .strip_prefix("Nest-Learning-Thermostat-")
+        .and_then(|name| name.split_once("-diamond").or_else(|| name.split_once("-j49")))
+        .map(|(version, _)| version);
+    match version {
+        Some(version) if unfr0zen_core::j49::stock::older(Some(version), stock::OLDEST_SUPPORTED) => {
+            Err(failure(format!(
+                "Nest software {version} is too old for the setup (it needs {} or later); nothing was written to \
+                 the unit's root slot",
+                stock::OLDEST_SUPPORTED
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Logs what is at `port` for `period` after the unit's port failed, and
@@ -916,6 +937,21 @@ mod tests {
         assert!(check_panel("Display-2.6", &line("tianma_tm025zdz01", 0)).is_ok());
         assert!(check_panel("Diamond-1.10", &line("renesas_r61529a1", 1)).is_ok());
         assert!(check_panel("Display-2.12", "Machine: Nest J49\n").is_ok());
+    }
+
+    #[test]
+    fn software_older_than_the_setup_takes_is_refused_by_name() {
+        let error = check_software("Nest-Learning-Thermostat-4.3.3-diamond").unwrap_err().to_string();
+        assert!(error.contains("Nest software 4.3.3 is too old") && error.contains(stock::OLDEST_SUPPORTED), "{error}");
+        assert!(check_software("Nest-Learning-Thermostat-5.8-8-diamond-0NXR").is_err());
+        for image in [
+            "Nest-Learning-Thermostat-5.9.1-6-j49",
+            "Nest-Learning-Thermostat-5.9.4-5-diamond",
+            "Nest-Learning-Thermostat-5.9.4-5-diamond-0NXR",
+            "another-image",
+        ] {
+            assert!(check_software(image).is_ok(), "{image}");
+        }
     }
 
     /// boot0 with `stock` in its lower half, the upper half erased.
