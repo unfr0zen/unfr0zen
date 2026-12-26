@@ -30,7 +30,7 @@ fn help_styles() -> clap::builder::Styles {
 #[derive(Parser, Debug)]
 #[command(name = "unfr0zen", version = env!("UNFR0ZEN_BUILD_VERSION"), styles = help_styles(), about = "Root and free a Nest Learning Thermostat over USB.\n\n\
     Without a command: set up the root volume the unit boots (root0 or root1), then boot it. Nothing else on the NAND \
-    is written.", args_conflicts_with_subcommands = true)]
+    is written, unless a gen 1 or gen 2 on outdated Nest software takes the update offered first.", args_conflicts_with_subcommands = true)]
 struct Args {
     #[command(subcommand)]
     command: Option<Command>,
@@ -167,10 +167,10 @@ enum Command {
     Verify { image: PathBuf },
     /// Write IMAGE, a backup verified against its .sha256, back to NAND (asks first)
     Restore { image: PathBuf },
-    /// gen 2: install Nest's own software from Google's update package into both slots, over any version,
-    /// after backing up the whole NAND; settings carry over from 4.5 and later, else the unit is factory reset
+    /// gen 1 and gen 2: install Nest's own software from Google's update package into both slots, over any version,
+    /// after backing up the whole NAND; an update from 4.5 or later keeps the settings, anything else resets them
     NestSoftware {
-        /// the version, from 4.0.1 to the newest
+        /// the version: a gen 1 takes the newest only, a gen 2 any from 4.0.1
         #[arg(long, default_value = stock::LATEST)]
         version: String,
         /// erase settings, schedule and logs; the serial number, keys and pairing data stay
@@ -197,7 +197,7 @@ fn parse_device(value: &str) -> Result<Device, String> {
     }
 }
 
-/// Asks on the terminal whether to update a gen 2's Nest software, too old
+/// Asks on the terminal whether to update a unit's Nest software, too old
 /// for the setup, first; no stops the run.
 fn ask_update(outdated: &stock::Outdated) -> bool {
     let installed = outdated.installed.as_deref().unwrap_or("unknown");
