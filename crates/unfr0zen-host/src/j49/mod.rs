@@ -163,11 +163,7 @@ pub(crate) fn read_environment(nand: &mut dyn Nand) -> Result<Environment> {
     let mut copies = Vec::new();
     for offset in layout::ENV_COPIES {
         let raw = nand.read(offset / layout::PAGE, layout::ENV_SIZE / layout::PAGE)?;
-        let mut data = Vec::with_capacity(layout::ENV_SIZE);
-        for page in raw.chunks(PAGE_RAW) {
-            data.extend(layout::correct_page(page)?.0);
-        }
-        let copy = Environment::parse(&data);
+        let copy = Environment::from_raw(&raw);
         log::info!(
             "U-Boot environment at {offset:#x}: {}",
             copy.as_ref().map_or("invalid".into(), |c| {

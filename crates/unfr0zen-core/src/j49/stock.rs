@@ -17,14 +17,14 @@
 use std::io::Read;
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Captures, Regex};
 
 use super::flasher::Nand;
 use super::jffs2;
 use super::kernel::{check, edit_environment, holds, program};
 use super::mtd::{self, Partition};
 use super::nand::{self, Environment, BLOCK, BLOCK_RAW, PAGES_PER_BLOCK, PAGE_RAW};
-use crate::{device, Device, Result};
+use crate::{device, Device, Result, Slot};
 
 /// The NAND's partitions as every package's kernel has them (the gen 2's
 /// 4.0.1 to 5.9.4-5, the gen 1's 5.9.4-5): name, offset, size.
@@ -194,9 +194,26 @@ pub fn stock_environment(env: &Environment) -> Environment {
     new
 }
 
-/// Writes [`stock_environment`]; false when it is already.
-pub fn restore_environment(nand: &mut dyn Nand) -> Result<bool> {
-    edit_environment(nand, |env| Ok(stock_environment(env)))
+/// [`stock_environment`] with `slot` booted ahead of the other, as Nest's
+/// updater leaves the slot it has written.
+fn booting_first(env: &Environment, slot: Slot) -> Result<Environment> {
+    static RUN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"run nandboot([01])\b").unwrap());
+    let mut new = stock_environment(env);
+    if new.boot_order()?[0] != slot {
+        for key in ["bootcmd", "altbootcmd"] {
+            let Some(command) = new.get(key) else { continue };
+            let swapped = RUN
+                .replace_all(command, |run: &Captures| format!("run nandboot{}", if &run[1] == "0" { 1 } else { 0 }));
+            new.set(key, swapped.into_owned());
+        }
+    }
+    Ok(new)
+}
+
+/// Writes the environment the software boots with from `slot`; false when it
+/// is already.
+pub fn boot_first(nand: &mut dyn Nand, slot: Slot) -> Result<bool> {
+    edit_environment(nand, |env| booting_first(env, slot))
 }
 
 /// The partition's blocks: (first, count).
@@ -403,6 +420,24 @@ mod tests {
             ]
         );
         assert_eq!(stock_environment(&stock), stock, "stock stays");
+    }
+
+    #[test]
+    fn the_slot_written_is_booted_ahead_of_the_other() {
+        let env = |bootcmd: &str| Environment {
+            generation: 7,
+            values: vec![
+                ("bootcmd".into(), bootcmd.into()),
+                ("altbootcmd".into(), "run nandboot1 || run nandboot0 || run mmcboot || reset".into()),
+            ],
+        };
+        let unit = env("run nandboot1acm || run nandboot1 || run nandboot0");
+        let swapped = booting_first(&unit, Slot::Root0).unwrap();
+        assert_eq!(swapped.get("bootcmd"), Some("run nandboot0 || run nandboot1"));
+        assert_eq!(swapped.get("altbootcmd"), Some("run nandboot0 || run nandboot1 || run mmcboot || reset"));
+        assert_eq!(booting_first(&swapped, Slot::Root0).unwrap(), swapped, "already first");
+        assert_eq!(booting_first(&unit, Slot::Root1).unwrap(), stock_environment(&unit));
+        assert!(booting_first(&env("run nandboot1 || reset"), Slot::Root0).is_err());
     }
 
     #[test]

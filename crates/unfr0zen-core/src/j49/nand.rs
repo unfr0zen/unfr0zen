@@ -278,6 +278,16 @@ pub struct Environment {
 }
 
 impl Environment {
+    /// One copy's raw pages; None when they are past correction, as an
+    /// interrupted write can leave them, or do not parse.
+    pub fn from_raw(raw: &[u8]) -> Option<Environment> {
+        let mut data = Vec::with_capacity(ENV_SIZE);
+        for page in raw.chunks(PAGE_RAW) {
+            data.extend(correct_page(page).ok()?.0);
+        }
+        Environment::parse(&data)
+    }
+
     /// One copy's ENV_SIZE bytes; None when its CRC32 does not match.
     pub fn parse(data: &[u8]) -> Option<Environment> {
         if data.len() < ENV_SIZE

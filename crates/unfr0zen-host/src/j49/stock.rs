@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use unfr0zen_core::j49::flasher::{self, Nand};
+use unfr0zen_core::j49::kernel;
 use unfr0zen_core::j49::mtd::TableFinder;
 use unfr0zen_core::j49::nand::{self as layout, Environment, BLOCK, KERNEL_TAIL, PAGES_PER_BLOCK};
 use unfr0zen_core::j49::stock::{self, Package};
@@ -216,7 +217,7 @@ fn installed(source: &mut dyn Nand, slot: Slot) -> Result<Option<String>> {
     if let Some(version) = stock::installed_version(source.read(offset / layout::PAGE, length / layout::PAGE)?)? {
         return Ok(Some(version));
     }
-    let Some(kernel) = unfr0zen_core::j49::kernel::read(source, slot, false)? else { return Ok(None) };
+    let Some(kernel) = kernel::read(source, slot, false)? else { return Ok(None) };
     let sha = sha256_hex(&kernel);
     Ok(KERNELS.iter().find(|(.., known)| *known == sha).map(|(_, version, _)| version.to_string()))
 }
@@ -226,16 +227,12 @@ fn slot_version(progress: &mut dyn Progress, source: &mut dyn Nand, slot: Slot) 
     stage(progress, &format!("Read the software version in {slot}"), || installed(source, slot))
 }
 
-/// The slot the unit boots, whose version decides whether its settings are
-/// kept: an order that does not tell stops all but a factory reset.
-fn booted(env: &Environment, factory_reset: bool) -> Result<Slot> {
+/// The slot the unit boots: its version decides whether the settings are
+/// kept, and it is the last one written.
+fn booted(env: &Environment) -> Result<Slot> {
     match env.boot_order() {
         Ok(order) => Ok(order[0]),
-        Err(_) if factory_reset => Ok(Slot::Root0),
-        Err(error) => Err(failure(format!(
-            "{error}, so whether the settings can be kept is unknown; choose a factory reset to install anyway. \
-             Nothing was written"
-        ))),
+        Err(error) => Err(failure(format!("{error}; nothing was written"))),
     }
 }
 
@@ -269,7 +266,7 @@ fn install(
         )));
     }
     note(progress, &format!("Board: {}", env.get("nlmodel").unwrap_or_default()));
-    let booted = booted(&env, factory_reset)?;
+    let booted = booted(&env)?;
     let table =
         stage(progress, &format!("Read the partition table of {booted}'s kernel"), || unit_table(nand, booted))?;
     match table {
@@ -289,14 +286,15 @@ fn install(
             ),
         );
     }
+    kernel::check_switch(nand).map_err(|error| failure(format!("{error}; nothing was written")))?;
     if standalone {
         progress.phase(Phase::SetUp);
     }
     nand.unlock()?;
-    // The slot not booted first: until the other is written, the unit still
-    // boots one whole slot.
+    // An interrupted run leaves a unit that boots: the slot it boots is not
+    // written until the other holds the software and is booted in its place.
     let other = if booted == Slot::Root0 { Slot::Root1 } else { Slot::Root0 };
-    for slot in [other, booted] {
+    let write_slot = |nand: &mut dyn Nand, progress: &mut dyn Progress, slot: Slot| -> Result<()> {
         let n = slot.number();
         for (name, data, what) in [
             (format!("spl{n}"), &package.uboot, "U-Boot"),
@@ -307,14 +305,17 @@ fn install(
                 stock::write(nand, &name, data, &mut ticker(progress))
             })?;
         }
-    }
+        Ok(())
+    };
+    write_slot(nand, progress, other)?;
+    // Before the software boots with settings it cannot take.
     if reset {
         for name in stock::USER_DATA {
             stage_with(progress, &format!("Erase {name}"), |progress| stock::erase(nand, name, &mut ticker(progress)))?;
         }
     }
-    let changed = stage(progress, "Make the U-Boot environment stock", || stock::restore_environment(nand))?;
-    note(progress, if changed { "U-Boot environment updated" } else { "U-Boot environment already stock" });
+    stage(progress, &format!("Have U-Boot boot {other} first"), || stock::boot_first(nand, other))?;
+    write_slot(nand, progress, booted)?;
     Ok(format!("Nest {} installed{}", package.version, if reset { ", factory reset" } else { "" }))
 }
 
@@ -335,7 +336,7 @@ pub(super) fn update_first(
         return Ok(false);
     }
     // The setup refuses such an order later: before the update, not after.
-    let slot = env.boot_order()?[0];
+    let slot = booted(&env)?;
     let installed = match backup {
         Some(path) => slot_version(progress, &mut flasher::Image::new(fs::read(path)?, "backup")?, slot)?,
         None => slot_version(progress, flasher, slot)?,
@@ -384,7 +385,7 @@ pub fn run(config: &Config, request: &Request, progress: &mut dyn Progress, canc
     note(progress, &format!("NAND: {}", flasher.chip()));
     let result = (|| -> Result<String> {
         let package = requested(progress, config, request, &mut flasher)?;
-        let slot = booted(&read_environment(&mut flasher)?, request.factory_reset)?;
+        let slot = booted(&read_environment(&mut flasher)?)?;
         progress.phase(Phase::Backup);
         let line = super::nand::back_up_whole(&mut flasher, progress, &request.backup, &mut hand_back)?;
         progress.status(&line);
@@ -407,7 +408,7 @@ pub fn run_image(config: &Config, request: &Request, image: &Path, progress: &mu
     let mut nand = flasher::Image::new(fs::read(image).map_err(|e| failure(format!("{name}: {e}")))?, &name)?;
     let package = requested(progress, config, request, &mut nand)?;
     let version = {
-        let slot = booted(&read_environment(&mut nand)?, request.factory_reset)?;
+        let slot = booted(&read_environment(&mut nand)?)?;
         slot_version(progress, &mut nand, slot)?
     };
     let line = install(progress, &mut nand, version, &package, request.factory_reset, true)?;
@@ -419,6 +420,7 @@ pub fn run_image(config: &Config, request: &Request, image: &Path, progress: &mu
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::time::Duration;
 
     use unfr0zen_core::j49::jffs2;
@@ -451,7 +453,12 @@ mod tests {
         let raw = |offset: usize| offset / layout::PAGE * layout::PAGE_RAW;
         let (root, size) = layout::slot_partition(Slot::Root0);
         let mut nand = vec![0xff; raw(root + size)];
-        let values = vec![("nlmodel".into(), nlmodel.into()), ("bootcmd".into(), bootcmd.into())];
+        let values = vec![
+            ("nlmodel".into(), nlmodel.into()),
+            ("bootcmd".into(), bootcmd.into()),
+            ("nandboot0".into(), "nboot.i ${loadaddr} 0 0x400000 && bootm ${loadaddr}".into()),
+            ("nandboot1".into(), "nboot.i ${loadaddr} 0 0x3A00000 && bootm ${loadaddr}".into()),
+        ];
         let env = layout::encode(&Environment { generation: 1, values }.to_bytes().unwrap());
         for offset in layout::ENV_COPIES {
             nand[raw(offset)..][..env.len()].copy_from_slice(&env);
@@ -506,12 +513,146 @@ mod tests {
         }
     }
 
+    /// A kernel's uImage with Nest's partition table.
+    fn uimage() -> Vec<u8> {
+        const LOAD: u32 = 0x8000_8000;
+        const LINKED: u32 = 0xc000_8000;
+        let (table, row) = (4096, 32);
+        let names = table + (stock::LAYOUT.len() + 1) * row;
+        let (mut kernel, mut text) = (vec![0x11u8; table], Vec::new());
+        for (name, offset, size) in stock::LAYOUT {
+            kernel.extend((LINKED + (names + text.len()) as u32).to_le_bytes());
+            kernel.extend([0; 4]);
+            kernel.extend((size as u64).to_le_bytes());
+            kernel.extend((offset as u64).to_le_bytes());
+            kernel.extend([0; 8]);
+            text.extend(name.bytes().chain([0]));
+        }
+        kernel.extend(vec![0; row]);
+        kernel.extend(text);
+        let mut zip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        zip.write_all(&kernel).unwrap();
+        let kernel = zip.finish().unwrap();
+        let mut image = vec![0; 64];
+        image[..4].copy_from_slice(&[0x27, 0x05, 0x19, 0x56]);
+        image[12..16].copy_from_slice(&(kernel.len() as u32).to_be_bytes());
+        image[16..20].copy_from_slice(&LOAD.to_be_bytes());
+        image.extend(kernel);
+        image
+    }
+
+    /// A NAND that refuses writes to the slot its environment boots first,
+    /// and has the unit's user data erased by the time that slot changes.
+    struct Watched {
+        image: flasher::Image,
+        first: Slot,
+        environment_written: bool,
+        user_data_erased: usize,
+        erased_when_changed: Option<usize>,
+    }
+
+    impl Watched {
+        fn touch(&mut self, block: usize, erase: bool) {
+            let at = block * BLOCK;
+            let (name, ..) =
+                stock::LAYOUT.iter().find(|(_, start, size)| (*start..start + size).contains(&at)).unwrap();
+            if name.starts_with("env") {
+                self.environment_written = true;
+                return;
+            }
+            if std::mem::take(&mut self.environment_written) {
+                let first = read_environment(&mut self.image).unwrap().boot_order().unwrap()[0];
+                if first != self.first {
+                    self.erased_when_changed = Some(self.user_data_erased);
+                }
+                self.first = first;
+            }
+            let n = self.first.number();
+            assert!(*name != format!("boot{n}") && *name != format!("root{n}"), "{name} is booted first");
+            self.user_data_erased += usize::from(erase && stock::USER_DATA.contains(name));
+        }
+    }
+
+    impl Nand for Watched {
+        fn read(&mut self, first: usize, count: usize) -> unfr0zen_core::Result<Vec<u8>> {
+            self.image.read(first, count)
+        }
+        fn program(&mut self, page: usize, raw: &[u8]) -> unfr0zen_core::Result<u32> {
+            self.touch(page / PAGES_PER_BLOCK, false);
+            self.image.program(page, raw)
+        }
+        fn erase(&mut self, block: usize) -> unfr0zen_core::Result<u32> {
+            self.touch(block, true);
+            self.image.erase(block)
+        }
+        fn unlock(&mut self) -> unfr0zen_core::Result<()> {
+            self.image.unlock()
+        }
+        fn reset(&mut self) -> unfr0zen_core::Result<()> {
+            Ok(())
+        }
+        fn chip(&self) -> &str {
+            "watched"
+        }
+        fn size(&self) -> u64 {
+            self.image.size()
+        }
+    }
+
     #[test]
-    fn an_order_that_names_no_booted_slot_takes_a_factory_reset_only() {
+    fn an_install_never_writes_the_slot_the_unit_would_boot() {
+        let raw = |offset: usize| offset / layout::PAGE * layout::PAGE_RAW;
+        let mut image = unit("Diamond-1.10", BOOTCMD, "Nest-Learning-Thermostat-4.3.3-diamond");
+        let &(_, start, size) = stock::LAYOUT.last().unwrap();
+        image.raw.resize(raw(start + size), 0xff);
+        let pages = layout::encode(&uimage());
+        image.raw[raw(layout::boot_partition(Slot::Root0).0)..][..pages.len()].copy_from_slice(&pages);
+        let package = Package {
+            device: Device::Diamond,
+            version: LATEST.into(),
+            uboot: vec![1; 5000],
+            kernel: uimage(),
+            root: vec![2; 5000],
+        };
+        let mut nand = Watched {
+            image,
+            first: Slot::Root0,
+            environment_written: false,
+            user_data_erased: 0,
+            erased_when_changed: None,
+        };
+        let user_data: usize = stock::LAYOUT
+            .iter()
+            .filter(|(name, ..)| stock::USER_DATA.contains(name))
+            .map(|(.., size)| size / BLOCK)
+            .sum();
+        // A copy that cannot be written stops the install, not the switch.
+        let marker = raw(layout::ENV_COPIES[0]) + layout::PAGE;
+        let before = nand.image.raw[marker];
+        nand.image.raw[marker] = 0;
+        let bad = raw(layout::ENV_COPIES[1]) + layout::PAGE;
+        nand.image.raw[bad] = 0;
+        let error = install(&mut Silent, &mut nand, None, &package, true, false).unwrap_err().to_string();
+        assert!(error.contains("nothing was written") && nand.user_data_erased == 0, "{error}");
+        nand.image.raw[marker] = before;
+        nand.image.raw[bad] = 0xff;
+        for (version, first, erased) in [("4.3.3", Slot::Root1, user_data), (LATEST, Slot::Root0, 0)] {
+            nand.user_data_erased = 0;
+            install(&mut Silent, &mut nand, Some(version.into()), &package, false, false).unwrap();
+            assert_eq!(nand.first, first, "over {version}");
+            assert_eq!(nand.erased_when_changed, Some(erased), "over {version}");
+            for n in [0, 1] {
+                assert!(stock::read(&mut nand, &format!("boot{n}")).unwrap().starts_with(&package.kernel));
+                assert!(stock::read(&mut nand, &format!("root{n}")).unwrap().starts_with(&package.root));
+            }
+        }
+    }
+
+    #[test]
+    fn a_bootcmd_that_does_not_boot_both_slots_is_refused() {
         let env = |bootcmd: &str| Environment { generation: 1, values: vec![("bootcmd".into(), bootcmd.into())] };
-        assert_eq!(booted(&env("run nandboot1 || run nandboot0"), false).unwrap(), Slot::Root1);
-        assert!(booted(&env("run nandboot1 || reset"), false).is_err());
-        assert!(booted(&env("run nandboot1 || reset"), true).is_ok());
+        assert_eq!(booted(&env("run nandboot1 || run nandboot0")).unwrap(), Slot::Root1);
+        assert!(booted(&env("run nandboot1 || reset")).unwrap_err().to_string().contains("nothing was written"));
     }
 
     #[test]
