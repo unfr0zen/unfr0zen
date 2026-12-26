@@ -229,6 +229,20 @@ pub fn encode_page(data: &[u8], oob: &[u8]) -> Vec<u8> {
     raw
 }
 
+/// Makes a raw page readable: each sector corrected, one past correction
+/// left 0xff, their codes anew. The rest of the OOB, the bad-block marker in
+/// it, stays.
+pub fn blank_uncorrectable(raw: &mut [u8]) {
+    let mut data = Vec::with_capacity(PAGE);
+    for s in 0..PAGE / SECTOR {
+        let at = PAGE + ECC_OFFSET + s * ECC_BYTES;
+        let sector = correct_sector(&raw[s * SECTOR..(s + 1) * SECTOR], &raw[at..at + ECC_BYTES]);
+        data.extend(sector.map_or_else(|| vec![0xff; SECTOR], |(data, _)| data));
+    }
+    let page = encode_page(&data, &raw[PAGE..]);
+    raw.copy_from_slice(&page);
+}
+
 /// Raw pages for data, padded to whole pages, with 0xff OOB and its ECC; a
 /// page of all 0xff stays erased.
 pub fn encode(data: &[u8]) -> Vec<u8> {

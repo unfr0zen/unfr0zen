@@ -396,7 +396,7 @@ pub fn run(
 
 /// [`run`], with the whole NAND backed up to `backup` first, while the unit
 /// is in recovery for the setup: one entry into USB download mode for both.
-/// `offer` is asked whether to update a gen 2's outdated Nest software first.
+/// `offer` is asked whether to update a gen 1 or gen 2's outdated Nest software first.
 pub fn run_after_backup(
     config: &Config,
     backup: Option<&Path>,

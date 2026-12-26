@@ -105,7 +105,7 @@ impl Run {
         })
     }
 
-    /// Nest's own software onto a gen 2, the whole NAND backed up first.
+    /// Nest's own software onto a gen 1 or gen 2, the whole NAND backed up first.
     pub fn nest_software(config: Config, request: stock::Request) -> Self {
         Self::spawn(move |progress, _, cancel| stock::run(&config, &request, progress, &cancel))
     }

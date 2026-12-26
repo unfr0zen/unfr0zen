@@ -86,10 +86,10 @@ units whose Wi-Fi has failed.
 | Nest Learning Thermostat (2nd generation) | 5.9.1-6, 5.9.4-5                                                      |
 | Nest Learning Thermostat (1st generation) | 5.9.4-5                                                               |
 
-On the 1st and 2nd generation, versions older than 5.9.1-6 are too old: a 2nd
-generation is offered an update to 5.9.4-5 during setup, a 1st generation is
-refused. Other versions aren't blocked: unfr0zen sets them up by their structure
-and keeps the stock nlclient beside the run log. Running a version not listed here?
+On the 1st and 2nd generation, versions older than 5.9.1-6 are too old: the
+setup offers to update them, or software it cannot identify, to 5.9.4-5 first.
+Other versions aren't blocked: unfr0zen sets them up by their structure and
+keeps the stock nlclient beside the run log. Running a version not listed here?
 [Open an issue](https://github.com/unfr0zen/unfr0zen/issues) with the run log.
 
 ## Requirements

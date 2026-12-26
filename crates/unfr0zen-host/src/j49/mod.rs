@@ -490,12 +490,6 @@ fn route_unit(
     // Everything that can refuse the run before anything is written: the
     // flasher restarts the unit into its NAND on any error.
     let prepared = check_unit(progress, config, usb, silicon, &mut flasher, run_dir).and_then(|checked| {
-        if initramfs_kernel(checked.device).is_empty() {
-            return Err(failure(format!(
-                "this build has no {} kernel for the initramfs (it needs Docker to build)",
-                checked.device.description()
-            )));
-        }
         let atags = boot::atags(&checked.nlmodel, checked.brightness.as_deref(), checked.slot, initramfs_len)?;
         let (entry, machine) = (boot::kernel(checked.device)?, boot::machine(checked.device)?);
         let changed = install_kernel(progress, config, checked.slot, &mut flasher)?;
@@ -515,7 +509,7 @@ fn route_unit(
         wait_gone(port, usb::ROM, seconds(15)).map_err(|_| {
             failure(
                 "the unit stayed on USB as the flasher: the kernel did not start. Hold the front panel button for \
-                 10 seconds to restart the unit; nothing was written to its root slot",
+                 10 seconds to restart the unit; the setup wrote nothing to its root slot",
             )
         })
     })?;
@@ -532,7 +526,7 @@ fn route_unit(
         }
         failure(format!(
             "{error}. Hold the front panel button for 10 seconds to restart the unit; \
-                                         nothing was written to its root slot"
+                                         the setup wrote nothing to its root slot"
         ))
     })?;
     progress.phase(Phase::SetUp);
@@ -618,15 +612,15 @@ fn check_panel(nlmodel: &str, unit: &str) -> Result<()> {
     if panel != expected {
         return Err(failure(format!(
             "the unit's kernel drives the {panel} panel, but LCD_ID reads {lcd_id}, the {expected}'s. Hold the \
-             front panel button for 10 seconds to restart the unit; nothing was written to its root slot"
+             front panel button for 10 seconds to restart the unit; the setup wrote nothing to its root slot"
         )));
     }
     Ok(())
 }
 
 /// Refuses Nest software older than the setup takes, by its installed
-/// image's name (Nest-Learning-Thermostat-4.3.3-diamond). A gen 2's is
-/// updated before this (stock::update_first); no gen 1 package is known.
+/// image's name (Nest-Learning-Thermostat-4.3.3-diamond): what is left of it
+/// after stock::update_first, on a board none of Nest's packages is for.
 fn check_software(image: &str) -> Result<()> {
     let version = image
         .strip_prefix("Nest-Learning-Thermostat-")
@@ -635,8 +629,8 @@ fn check_software(image: &str) -> Result<()> {
     match version {
         Some(version) if unfr0zen_core::j49::stock::older(Some(version), stock::OLDEST_SUPPORTED) => {
             Err(failure(format!(
-                "Nest software {version} is too old for the setup (it needs {} or later); nothing was written to \
-                 the unit's root slot",
+                "Nest software {version} is too old for the setup (it needs {} or later); the setup wrote \
+                 nothing to the unit's root slot",
                 stock::OLDEST_SUPPORTED
             )))
         }
@@ -722,6 +716,18 @@ fn unsupported(device: Device, options: &setup::Options) -> Result<()> {
     }
     if options.usb_shell {
         return Err(failure("Diamond needs its own kernel for --usb-shell"));
+    }
+    Ok(())
+}
+
+/// Refuses a generation this run's options or this build cannot set up.
+fn settable(device: Device, options: &setup::Options) -> Result<()> {
+    unsupported(device, options)?;
+    if initramfs_kernel(device).is_empty() {
+        return Err(failure(format!(
+            "this build has no {} kernel for the initramfs (it needs Docker to build)",
+            device.description()
+        )));
     }
     Ok(())
 }
@@ -815,7 +821,7 @@ fn check(config: &Config) -> Result<()> {
 /// Runs the recovery from whatever mode the unit is in, as the diamond3's
 /// does: run records under `work_dir`, the run log, the final status line.
 /// With `backup`, the whole NAND is backed up there first, through the same
-/// flasher. A gen 2 whose Nest software is older than the newest is offered
+/// flasher. A unit whose Nest software is older than the setup takes is offered
 /// the newest first (`offer`), from that backup.
 pub(crate) fn run(
     config: &Config,
@@ -859,6 +865,9 @@ pub(crate) fn run(
     )?;
     let silicon = omap::silicon(&asic, flasher.idcode);
     let before = (|| -> Result<()> {
+        // Before the update writes anything: the USB identity may not have
+        // told the generation.
+        settable(generation(config.omap, &read_environment(&mut flasher)?, usb), &config.options)?;
         if let Some(out) = backup {
             progress.phase(Phase::Backup);
             let line = nand::back_up_whole(&mut flasher, progress, out, &mut hand_back)?;

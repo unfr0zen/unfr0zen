@@ -529,7 +529,7 @@ enum Task {
     Restore(PathBuf),
     Uboot,
     Boot,
-    /// Nest's own software onto a gen 2, the whole NAND backed up to the
+    /// Nest's own software onto a gen 1 or gen 2, the whole NAND backed up to the
     /// file first.
     NestSoftware {
         backup: PathBuf,
@@ -1954,10 +1954,10 @@ impl App {
         self.uboot.ui(ui, idle);
     }
 
-    /// Rescue, and under it Nest's own software for a gen 2.
+    /// Rescue, and under it Nest's own software for a gen 1 or gen 2.
     fn boot_page(&mut self, ui: &mut egui::Ui) {
         self.command_page(ui, Task::Boot, tr!("boot.description"), tr!("task.boot"));
-        // Only with a gen 2 on USB, or while its install runs (the unit
+        // Only with one of them on USB, or while its install runs (the unit
         // leaves USB as it restarts).
         let probe = Task::NestSoftware { backup: PathBuf::new(), factory_reset: false };
         let installing = self.running() && matches!(self.task, Some(Task::NestSoftware { .. }));
@@ -2244,7 +2244,7 @@ impl App {
         }
     }
 
-    /// The setup's offer to update a gen 2's Nest software, too old for it,
+    /// The setup's offer to update a unit's Nest software, too old for it,
     /// first; Cancel stops the run.
     fn offer_ui(&mut self, ctx: &egui::Context) {
         let Some((outdated, _)) = &self.offer else { return };
@@ -2481,7 +2481,7 @@ fn nav_icon(painter: &egui::Painter, page: Page, c: egui::Pos2, color: egui::Col
 fn command_devices(task: &Task) -> &'static [Device] {
     match task {
         Task::Boot => &[Device::Diamond3, Device::J49, Device::Diamond, Device::Onyx],
-        Task::NestSoftware { .. } => &[Device::J49],
+        Task::NestSoftware { .. } => &[Device::Diamond, Device::J49],
         _ => &[Device::Diamond3, Device::Onyx],
     }
 }

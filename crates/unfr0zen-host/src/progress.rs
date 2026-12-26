@@ -22,7 +22,7 @@ pub enum Phase {
     Recovery,
     /// The whole NAND read and hashed, when a backup comes first.
     Backup,
-    /// A gen 2's Nest software, too old for the setup, replaced by the
+    /// A gen 1 or gen 2's Nest software, too old for the setup, replaced by the
     /// newest, when the person takes the offer.
     Upgrade,
     /// The boot order, the root volume and its firmware read.
