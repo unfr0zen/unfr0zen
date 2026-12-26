@@ -85,7 +85,7 @@ fn generation(wanted: Option<Device>, env: &Environment, usb: Device) -> Device 
 
 /// The x-loader for the unit's generation as known before the flasher runs:
 /// the gen 1's own (crate::diamond) when its application gadget or
-/// `--device` named it, else the j49's.
+/// `--device` named it, else the j49's, which serves USB on either.
 fn xloader(device: Device) -> &'static [u8] {
     if device == Device::Diamond {
         crate::diamond::XLOADER
