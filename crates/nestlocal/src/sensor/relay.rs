@@ -10,10 +10,28 @@ fn gtl_frame(input: &mut Vec<u8>) -> Option<Vec<u8>> {
     chip::take_frame(input, &[0x05], 0..=usize::from(u16::MAX))
 }
 
+// The DA14580 ROM subtracts the six-byte advertiser address without checking the length.
+// nlclient uses nl_ble_app_firmware.bin for scanning. Only hook the RX handler if the guard was written.
+const GUARDED_IMAGE: usize = 31520;
+const PATCHES: [(usize, &[u8], &[u8]); 2] = [
+    (
+        // In unused space, mark lengths outside 6..=37 with a type the ROM drops.
+        0x3e8,
+        &[0xff; 52],
+        &[
+            0x09, 0x48, 0x00, 0x68, 0x09, 0x49, 0x88, 0x42, 0x0c, 0xd3, 0x08, 0x21, 0x82, 0x88, 0x93, 0x04, 0x9b, 0x0e,
+            0x06, 0x3b, 0x1f, 0x2b, 0x02, 0xd9, 0x0f, 0x23, 0x1a, 0x43, 0x82, 0x80, 0x2e, 0x30, 0x01, 0x39, 0xf3, 0xd1,
+            0x02, 0x48, 0x00, 0x47, 0x40, 0x03, 0x08, 0x00, 0x00, 0x00, 0x08, 0x00, 0x5d, 0x6f, 0x00, 0x20,
+        ],
+    ),
+    // bl 0x20006f5c -> bl 0x200003e8
+    (0x2d4c, &[0x04, 0xf0, 0x06, 0xf9], &[0xfd, 0xf7, 0x4c, 0xfb]),
+];
+
 enum Phase {
     Header,
-    Upload { left: usize, xor: u8 },
-    Checksum(u8),
+    Upload { left: usize, xor: u8, xor_delta: u8, next_patch: usize },
+    Checksum { want: u8, xor_delta: u8 },
     Running,
 }
 struct Relay {
@@ -44,22 +62,47 @@ impl Relay {
                     send.extend(self.host.drain(..3));
                     // Nest's bootloader version query uses a reserved length.
                     if length != 0xff7f {
-                        self.phase = Phase::Upload { left: usize::from(length), xor: 0 };
+                        let left = usize::from(length);
+                        let next_patch = if left == GUARDED_IMAGE { 0 } else { PATCHES.len() };
+                        self.phase = Phase::Upload { left, xor: 0, xor_delta: 0, next_patch };
                     }
                 }
-                Phase::Upload { left, xor } => {
-                    let count = (*left).min(self.host.len());
-                    for b in self.host.drain(..count) {
-                        *xor ^= b;
-                        send.push(b);
+                Phase::Upload { left, xor, xor_delta, next_patch } => {
+                    let mut count = (*left).min(self.host.len());
+                    let mut patch = None;
+                    if let Some(&(at, from, to)) = PATCHES.get(*next_patch) {
+                        let offset = GUARDED_IMAGE - *left;
+                        if offset < at {
+                            count = count.min(at - offset);
+                        } else if self.host.len() < from.len() {
+                            break;
+                        } else {
+                            count = from.len();
+                            if self.host[..count] == *from {
+                                patch = Some(to);
+                                *next_patch += 1;
+                                if *next_patch == PATCHES.len() {
+                                    crate::logf!("BLE relay: guarded the chip firmware against short adverts");
+                                }
+                            } else {
+                                *next_patch = PATCHES.len();
+                            }
+                        }
+                    }
+                    for (i, b) in self.host.drain(..count).enumerate() {
+                        let out = patch.map_or(b, |to| to[i]);
+                        *xor ^= out;
+                        *xor_delta ^= b ^ out;
+                        send.push(out);
                     }
                     *left -= count;
-                    if *left > 0 {
+                    if *left == 0 {
+                        self.phase = Phase::Checksum { want: *xor, xor_delta: *xor_delta };
+                    } else if count == 0 {
                         break;
                     }
-                    self.phase = Phase::Checksum(*xor);
                 }
-                Phase::Checksum(_) => {
+                Phase::Checksum { .. } => {
                     // The loader waits for the XOR before sending its final ACK.
                     self.host.clear();
                     break;
@@ -90,7 +133,7 @@ impl Relay {
         for &byte in bytes {
             match self.phase {
                 Phase::Header => send.push(byte),
-                Phase::Upload { .. } | Phase::Checksum(_) if !self.header_acked => {
+                Phase::Upload { .. } | Phase::Checksum { .. } if !self.header_acked => {
                     if byte == NAK {
                         // Boot ROM NAK: the loader can retry the header.
                         self.phase = Phase::Header;
@@ -99,8 +142,9 @@ impl Relay {
                     self.header_acked = byte == ACK;
                     send.push(byte);
                 }
-                Phase::Checksum(want) => {
-                    send.push(byte);
+                Phase::Checksum { want, xor_delta } => {
+                    // nlclient checks the chip's XOR against the image it sent.
+                    send.push(byte ^ xor_delta);
                     if byte == want {
                         self.phase = Phase::Running;
                         reply = Some(ACK);
@@ -551,6 +595,39 @@ mod tests {
         assert!(!relay.chip_restarted(&chip::Chip::advertisement(&[1])));
         relay.radio_bytes(&chip::Chip::advertisement(&[1])[..5]);
         assert!(!relay.chip_restarted(&[STX_AT_FIRMWARE_SPEED]), "a byte inside a message");
+    }
+
+    #[test]
+    fn relay_guards_only_the_central_firmware() {
+        let xor = |b: &[u8]| b.iter().fold(0, |x, b| x ^ b);
+        let upload = |image: &[u8], error: u8| {
+            let mut relay = Relay::new();
+            relay.host_bytes(&[SOH, image.len() as u8, (image.len() >> 8) as u8]);
+            relay.radio_bytes(&[ACK]);
+            let sent: Vec<u8> = image.chunks(7).flat_map(|chunk| relay.host_bytes(chunk)).collect();
+            let reply = if error == 0 { ACK } else { NAK };
+            assert_eq!(relay.radio_bytes(&[xor(&sent) ^ error]), (vec![xor(image) ^ error], Some(reply)));
+            sent
+        };
+        let [(at, space, guard), (hook, original, call)] = PATCHES;
+        let mut image = vec![0; GUARDED_IMAGE];
+        image[at..at + space.len()].copy_from_slice(space);
+        image[hook..hook + original.len()].copy_from_slice(original);
+        let mut expected = image.clone();
+        expected[at..at + guard.len()].copy_from_slice(guard);
+        expected[hook..hook + call.len()].copy_from_slice(call);
+        assert!(upload(&image, 0) == expected);
+        assert!(upload(&image, 1) == expected);
+        let shorter = &image[..image.len() - 1];
+        assert!(upload(shorter, 0) == shorter);
+
+        image[at] = 0;
+        assert!(upload(&image, 0) == image);
+        // A mismatched hook leaves the guard in place but never calls it.
+        image[at] = space[0];
+        image[hook] ^= 1;
+        expected[hook..hook + original.len()].copy_from_slice(&image[hook..hook + original.len()]);
+        assert!(upload(&image, 0) == expected);
     }
 
     #[test]
