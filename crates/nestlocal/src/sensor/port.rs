@@ -39,6 +39,7 @@ use crate::logf;
 use crate::nlclient::settings_ui::DIR;
 
 const SLEEP_FIRMWARE: &str = "/usr/share/dialog/data/firmware/nl_ble_sleep_firmware.bin";
+const SCAN_FIRMWARE: &str = "/usr/share/dialog/data/firmware/nl_ble_app_firmware.bin";
 const DECOY: &str = "ble-reset";
 /// The PTY's holder, as an abstract socket's name.
 const HOLDER: &[u8] = b"nestlocal-ble-pty";
@@ -130,6 +131,24 @@ fn cover_reset(ble: &Da14580) -> io::Result<(OwnedFd, PathBuf)> {
     // SAFETY: inotify and the path are valid.
     check(unsafe { libc::inotify_add_watch(inotify.as_raw_fd(), value_c.as_ptr(), libc::IN_MODIFY) })?;
     Ok((inotify, value))
+}
+
+/// Covers the firmware nlclient scans for sensors with by the guarded one, for
+/// its loader to find.
+fn cover_scan_firmware() -> io::Result<()> {
+    let stock = c_path(Path::new(SCAN_FIRMWARE))?;
+    // A cover from an earlier run: nothing else mounts over this file.
+    // SAFETY: stock is a valid path; the result only says whether one was there.
+    while unsafe { libc::umount2(stock.as_ptr(), libc::MNT_DETACH) } == 0 {}
+    let image = super::guard::guarded(&fs::read(SCAN_FIRMWARE)?)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "not the one the guard fits"))?;
+    let cover = Path::new(DIR).join("ble-scan.bin");
+    fs::write(&cover, image)?;
+    let cover = c_path(&cover)?;
+    let none = std::ptr::null();
+    // SAFETY: both paths are valid C strings; a bind mount takes no data.
+    check(unsafe { libc::mount(cover.as_ptr(), stock.as_ptr(), none, libc::MS_BIND, std::ptr::null()) })?;
+    Ok(())
 }
 
 /// A new PTY's master and its other end, raw, with `link` pointing at it.
@@ -458,6 +477,9 @@ fn run(
 pub fn start(sensor: Option<Arc<Sensor>>, ble: &'static Da14580, keys: Keys) -> io::Result<()> {
     fs::create_dir_all(DIR)?;
     let (inotify, value) = cover_reset(ble)?;
+    if let Err(e) = cover_scan_firmware() {
+        logf!("BLE stand-in: scanning firmware left unguarded: {e}");
+    }
     let (master, had_one) = fetch_master()?;
     if had_one {
         write_all(master.as_raw_fd(), &[RESTART_BLE]);

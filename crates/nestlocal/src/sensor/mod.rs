@@ -10,6 +10,8 @@
 
 pub mod beacon;
 pub mod chip;
+#[cfg(any(target_os = "linux", test))]
+mod guard;
 pub mod hci;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod loader;
