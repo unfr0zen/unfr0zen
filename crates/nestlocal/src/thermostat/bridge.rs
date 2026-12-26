@@ -742,11 +742,12 @@ pub mod tests {
         Naming::load("/nonexistent/nestlocal-ha.json", "S", None, None)
     }
 
-    /// Waits up to 5 s for `done`, which a thread of the bridge's brings about.
+    /// Waits up to a minute for `done`, which a thread of the bridge's brings
+    /// about: its writes are synced, which a busy disk can hold for seconds.
     pub fn eventually(done: impl Fn() -> bool) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         while !done() {
-            assert!(std::time::Instant::now() < deadline, "not done in 5 s");
+            assert!(std::time::Instant::now() < deadline, "not done in 60 s");
             std::thread::sleep(Duration::from_millis(50));
         }
     }
