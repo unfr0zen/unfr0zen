@@ -323,10 +323,10 @@ impl Environment {
         let bootcmd = self.get("bootcmd").unwrap_or("");
         let numbers: Vec<u8> = bootcmd
             .match_indices("run nandboot")
-            .filter_map(|(at, _)| {
-                let rest = &bootcmd.as_bytes()[at + 12..];
+            .filter_map(|(at, name)| {
+                let rest = &bootcmd.as_bytes()[at + name.len()..];
                 let boundary = rest.get(1).is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_');
-                matches!(rest.first(), Some(b'0' | b'1')).then_some(rest[0] - b'0').filter(|_| boundary)
+                rest.first().filter(|c| matches!(c, b'0' | b'1') && boundary).map(|c| c - b'0')
             })
             .collect();
         if numbers.len() < 2 || numbers[0] == numbers[1] {
@@ -396,6 +396,19 @@ mod tests {
                 }
             }
             assert_eq!(correct_page(&damaged).unwrap(), (data.clone(), n), "{n} bits");
+        }
+    }
+
+    #[test]
+    fn a_bootcmd_that_does_not_name_both_slots_has_no_order() {
+        let order = |bootcmd: &str| {
+            Environment { generation: 0, values: vec![("bootcmd".into(), bootcmd.into())] }.boot_order().ok()
+        };
+        assert_eq!(order("run nandboot1 || run nandboot0"), Some([Slot::Root1, Slot::Root0]));
+        assert_eq!(order("run nandboot0acm || run nandboot0 || run nandboot1"), Some([Slot::Root0, Slot::Root1]));
+        for bootcmd in ["", "run nandboot", "run nandboot0 || run nandboot", "run nandboot0", "run nandboot2 || reset"]
+        {
+            assert_eq!(order(bootcmd), None, "{bootcmd:?}");
         }
     }
 
