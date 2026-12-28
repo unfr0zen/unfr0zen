@@ -1,8 +1,8 @@
 version: 2.1
 
 # The app: the workspace's tests, clippy, the Matter certification tests and
-# the app for one target of each operating system, each with every module of
-# what the app carries as build/. Its workflow, the only one building the
+# the app for one target of each operating system, each with the modules of
+# what the app carries as build/ (the firmware command). Its workflow, the only one building the
 # modules outside a release, runs on main, and on a branch when anything built
 # changes; a job in it runs when its inputs changed since it last passed. The
 # release workflow (.circleci/release.yml) runs the same jobs for a release
@@ -92,15 +92,23 @@ jobs:
   matter:
     machine:
       image: ubuntu-2404:current
-    resource_class: arm.medium
+    resource_class: arm.large
     working_directory: /tmp/project
     environment:
       MATTER_IMAGE: << pipeline.parameters.matter-image >>
+      SHARDS: "5"
     steps:
       - checkout
       - keys
       - wait-for-image:
           image: << pipeline.parameters.matter-image >>
+      # Pulled while the cache is restored: docker run waits for the pull.
+      - run:
+          name: Pull the Matter test image
+          background: true
+          command: |
+            [ -z "${DOCKERHUB_USER:-}" ] || echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USER" --password-stdin
+            docker pull -q "$MATTER_IMAGE"
       - restore_cache:
           keys:
             - matter-cargo-v1-{{ checksum "Cargo.lock" }}-{{ checksum "utils/ci/matter/Dockerfile" }}
@@ -109,18 +117,38 @@ jobs:
           no_output_timeout: 30m
           command: |
             [ -z "${DOCKERHUB_USER:-}" ] || echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USER" --password-stdin
-            docker network create --ipv6 --subnet fd00:5540::/64 matter
-            docker run --rm --network matter -v "$PWD:$PWD" -w "$PWD" -e CARGO_HOME="$PWD/.work/cargo" \
-              "$MATTER_IMAGE" python3 utils/matter/certify.py --out "$PWD/.work/matter-tests"
+            in_image() {
+              docker run --rm -v "$PWD:$PWD" -w "$PWD" -e CARGO_HOME="$PWD/.work/cargo" "$@"
+            }
+            in_image "$MATTER_IMAGE" cargo build --locked -p nestlocal --bin nestlocal --target-dir .work/matter-target
+            # Each shard on a network of its own: the units they serve announce
+            # the same discriminator.
+            pids=
+            for shard in $(seq "$SHARDS"); do
+              docker network create --ipv6 --subnet "fd00:5540:$shard::/64" "matter-$shard"
+              in_image --network "matter-$shard" "$MATTER_IMAGE" python3 utils/matter/certify.py --shard "$shard/$SHARDS" \
+                --nestlocal "$PWD/.work/matter-target/debug/nestlocal" --out "$PWD/.work/matter-tests/$shard" \
+                > ".work/matter-$shard.log" 2>&1 &
+              pids="$pids $!"
+            done
+            status=0
+            for pid in $pids; do wait "$pid" || status=1; done
+            cat .work/matter-[0-9]*.log
+            mkdir -p .work/matter-results .work/matter-logs
+            for shard in $(seq "$SHARDS"); do
+              cp -r ".work/matter-tests/$shard/results" ".work/matter-results/$shard"
+              cp -r ".work/matter-tests/$shard/logs/." .work/matter-logs/
+            done
+            exit $status
       - save_cache:
           key: matter-cargo-v1-{{ checksum "Cargo.lock" }}-{{ checksum "utils/ci/matter/Dockerfile" }}
           paths:
             - .work/cargo/registry
             - .work/matter-target
       - store_test_results:
-          path: .work/matter-tests/results
+          path: .work/matter-results
       - store_artifacts:
-          path: .work/matter-tests/logs
+          path: .work/matter-logs
       - passed:
           check: matter
 
@@ -145,7 +173,9 @@ jobs:
       - passed:
           check: clippy
 
-  # The app for one platform, into dist/. On Linux and macOS the same
+  # The app for one platform, into dist/. Outside a release, where the build
+  # shows that it compiles, links and packages, it is unoptimized, and what its
+  # dependencies compiled to comes from the cache. On Linux and macOS the same
   # executable is the command-line tool when given arguments. Linux builds
   # against glibc 2.28, so the binaries also run on older distributions; the
   # macOS build is universal2, both architectures merged, so the
@@ -181,7 +211,13 @@ jobs:
               echo "export UNFR0ZEN_BUILD_VERSION=$VERSION"
               echo "export TARGET=$TARGET"
               echo "export BUILD='$BUILD'"
+              [ -n "${CIRCLE_TAG:-}" ] || echo "export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_OPT_LEVEL=0 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16"
             } >> "$BASH_ENV"
+      - unless:
+          condition: << pipeline.git.tag >>
+          steps:
+            - cargo-target-restore:
+                cache: app-<< parameters.platform >>
       - run:
           name: Build unfr0zen
           no_output_timeout: 45m
@@ -217,6 +253,11 @@ jobs:
                 done ;;
             esac
             ls -l dist
+      - unless:
+          condition: << pipeline.git.tag >>
+          steps:
+            - cargo-target-store:
+                cache: app-<< parameters.platform >>
       - passed:
           check: app-<< parameters.platform >>
       - persist_to_workspace:
@@ -260,8 +301,7 @@ workflows:
           requires: [image-ready]
           context: [docker-hub, reference-images]
       - test:
-          requires:
-            &modules [recovery, j49, j49-kernel, diamond-xloader, zbwake, radio, thread, doom, nlclient, nestlocal]
+          requires: &modules [recovery, j49, j49-kernel, diamond-xloader, zbwake, radio, thread, doom, nlclient]
           context: docker-hub
       - clippy:
           requires: *modules
@@ -286,4 +326,4 @@ workflows:
           requires: *modules
           context: docker-hub
       - ci:
-          requires: [test, matter, app-linux-x86_64, app-windows-x86_64, app-macos]
+          requires: [nestlocal, test, matter, app-linux-x86_64, app-windows-x86_64, app-macos]

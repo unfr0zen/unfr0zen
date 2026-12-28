@@ -23,7 +23,9 @@ nestlocal_target_dir=${NESTLOCAL_TARGET_DIR:-.work/nestlocal-target}
 mkdir -p build/thread
 sh platform/common/wakefilter/build.sh build/wakefilter
 sh platform/common/localcloud/build.sh build/localcloud
-sh platform/common/theme/build.sh build/theme
+# Beside nestlocal's build: it has a target directory of its own.
+sh platform/common/theme/build.sh build/theme &
+theme=$!
 # For the Cortex-A8 (the gen 1's and gen 2's; the gen 3's A9 runs it too).
 # A fixed-address executable, bound lazily: their glibc 2.19 loader
 # crashes binding a Rust binary now, and its 2.6.37 kernel maps a PIE among
@@ -36,3 +38,4 @@ cargo zigbuild --locked -p nestlocal --bin nestlocal --bin thread-rcp --profile 
 cp "$nestlocal_target_dir"/$target/thermostat/thread-rcp build/thread/
 cp "$nestlocal_target_dir"/$target/thermostat/nestlocal build/thread/
 cp build/thread/nestlocal build/nestlocal-armv7
+wait $theme

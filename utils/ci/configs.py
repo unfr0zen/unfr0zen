@@ -154,7 +154,9 @@ MODULES = {
 }
 
 # The checks: the jobs that build nothing a later one takes. All compile the
-# workspace, which embeds every module and files of platform/ and assets/.
+# workspace, which embeds every module and files of platform/ and assets/. Of
+# nestlocal's they embed a placeholder outside a release (the firmware command
+# in COMMON), so they neither take the module nor wait for it.
 PLATFORMS = ["linux-x86_64", "linux-arm64", "linux-riscv64", "windows-x86_64", "windows-arm64", "macos"]
 CHECK = {
     "paths": [
@@ -169,9 +171,24 @@ CHECK = {
         ".config",
         "utils/make_macos_app.sh",
     ],
-    "needs": list(MODULES),
+    "needs": [module for module in MODULES if module != "nestlocal"],
 }
-CHECKS = dict.fromkeys(["test", "clippy"] + ["app-" + platform for platform in PLATFORMS], CHECK)
+# The app compiles its own crates, and embeds these files of nestlocal's.
+APP_CHECK = {
+    **CHECK,
+    "paths": [
+        "crates/.circleci/config.yml",
+        "crates/unfr0zen-cli",
+        "crates/unfr0zen-core",
+        "crates/unfr0zen-gui",
+        "crates/unfr0zen-host",
+        "crates/nestlocal/rootfs",
+        "crates/nestlocal/sensors",
+        "crates/nestlocal/themes",
+        *[path for path in CHECK["paths"] if path != "crates"],
+    ],
+}
+CHECKS = {"test": CHECK, "clippy": CHECK} | {"app-" + platform: APP_CHECK for platform in PLATFORMS}
 CHECKS["test"] = {**CHECK, "paths": [*CHECK["paths"], "integrations/zigbee2mqtt", "integrations/matter"]}
 # The Matter certification tests: nestlocal built for the host in the Matter
 # test image, whose Dockerfile is among the paths, so the build image's tag
@@ -244,14 +261,15 @@ def write_keys():
 def cached_jobs():
     """The jobs with nothing to do: the checks whose mark and the modules
     whose tarball the setup job restored, and the modules missing from the
-    cache that no job left to run takes."""
+    cache that no job left to run takes. nestlocal, which no check takes, runs
+    whenever it is missing."""
     table = inputs()
     found = {
         name
         for name in APP_JOBS
         if os.path.exists(f".work/passed/{name}" if name in CHECKS else f".work/cache/{name}.tar")
     }
-    run = {name for name in APP_JOBS if name in CHECKS and name not in found}
+    run = {name for name in APP_JOBS if (name in CHECKS or name == "nestlocal") and name not in found}
     pending = list(run)
     while pending:
         for need in table[pending.pop()].get("needs", []):

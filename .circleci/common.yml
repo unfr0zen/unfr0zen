@@ -129,7 +129,9 @@ commands:
             - .work/cache/<< parameters.module >>.tar
 
   # Every module from the cache, as build/: the jobs upstream stored the ones
-  # that were missing.
+  # that were missing. Outside a release the nestlocal module is a placeholder,
+  # the header of an ARM shared object, which is all the app's build and tests
+  # read of it: the jobs taking the firmware run beside nestlocal's build.
   firmware:
     steps:
       - restore_cache:
@@ -165,7 +167,17 @@ commands:
       - run:
           name: Unpack the firmware
           command: |
-            for module in recovery j49 j49-kernel diamond-xloader zbwake radio thread doom nlclient nestlocal; do
+            modules="recovery j49 j49-kernel diamond-xloader zbwake radio thread doom nlclient"
+            if [ -n "${CIRCLE_TAG:-}" ]; then
+              modules="$modules nestlocal"
+            else
+              mkdir -p build/thread build/wakefilter build/localcloud build/theme
+              for file in nestlocal-armv7 unfr0zen-apply-armv7 thread/nestlocal thread/thread-rcp \
+                wakefilter/libwakefilter.so localcloud/liblocalcloud.so theme/libunfr0zen-theme.so theme/libnestlocal_theme.so; do
+                printf '\177ELF\001\001\001\000\000\000\000\000\000\000\000\000\003\000\050\000' > "build/$file"
+              done
+            fi
+            for module in $modules; do
               tar xf .work/cache/$module.tar || { echo "$module is not in the cache"; exit 1; }
             done
             find build -type f | sort
@@ -299,8 +311,8 @@ jobs:
       - run: echo "nothing to do, its inputs are those of an earlier run"
 
   # The one check GitHub requires of a pull request: in the app workflow it
-  # follows the tests and the apps; without that workflow (.circleci/none.yml)
-  # it runs alone, as nothing built changed.
+  # follows nestlocal, the tests and the apps; without that workflow
+  # (.circleci/none.yml) it runs alone, as nothing built changed.
   ci:
     docker:
       - image: cimg/base:current
