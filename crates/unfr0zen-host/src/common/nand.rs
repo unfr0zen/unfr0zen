@@ -20,19 +20,19 @@
 //! cannot capture, and the last four blocks, which hold this chip's own bad
 //! block table. The current FCB is kept when it points at the image's U-Boot
 //! copies; otherwise the FCB and DBBT are regenerated from the copies' IVTs.
-//! This chip's bad blocks are skipped, and must be erased in the image, but
-//! in the UBI partition: there UBI finds a block by its headers, so one a
-//! volume holds is written to a block the image holds free instead, and a
-//! free one is dropped. A verify then finds the moved blocks differ.
+//! This chip's bad blocks are skipped, those a Thermostat E turns out to have
+//! under the restore marked bad first, and what the image holds there goes
+//! elsewhere or is done without: `unfr0zen_core::common::restore`. A verify
+//! then finds the moved blocks differ.
 
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
+use unfr0zen_core::common::restore::Restore;
 pub use unfr0zen_core::diamond3::nand::NAND_SIZE;
 use unfr0zen_core::diamond3::nand::{
-    chunks_with_limit, fcb_matches, image_firmware, relocate_ubi, restore_chunks, Peb, BLOCK, BOOT_CONTROL, BOOT_SIZE,
-    UBI_END,
+    chunks_with_limit, fcb_matches, image_firmware, restore_chunks, BLOCK, BOOT_CONTROL, BOOT_SIZE,
 };
 use unfr0zen_core::shell::sha256_hex;
 use unfr0zen_core::Result;
@@ -131,8 +131,8 @@ pub(crate) fn run(
             format!("NAND matches {}{left_out}", image.display())
         }
         Job::Restore(image) => {
-            restore(&mut unit, progress, image, &copies, confirm)?;
-            format!("NAND restored from {}", image.display())
+            let worn = restore(&mut unit, progress, image, &copies, confirm)?;
+            format!("NAND restored from {}{worn}", image.display())
         }
     };
     let Unit { board, port, .. } = unit;
@@ -245,18 +245,6 @@ fn erase_blocks(data: &mut [u8], offset: u32, blocks: &[u32]) {
     }
 }
 
-/// The image's `offset..offset + size` as a restore writes it: each moved
-/// block in its new place, and this chip's `bad` blocks erased.
-fn chunk_to_write(image: &Path, offset: u32, size: u32, moves: &[(u32, u32)], bad: &[u32]) -> Result<Vec<u8>> {
-    let mut data = read_at(image, offset.into(), size as usize)?;
-    for &(from, to) in moves.iter().filter(|(_, to)| (offset..offset + size).contains(to)) {
-        let at = (to - offset) as usize;
-        data[at..at + BLOCK as usize].copy_from_slice(&read_at(image, from.into(), BLOCK as usize)?);
-    }
-    erase_blocks(&mut data, offset, bad);
-    Ok(data)
-}
-
 /// Compares NAND with the image but for the blocks its list names and those
 /// that read uncorrectable now, which it returns.
 fn verify(unit: &mut Unit, progress: &mut dyn Progress, image: &Path) -> Result<Vec<u32>> {
@@ -306,13 +294,25 @@ fn verify(unit: &mut Unit, progress: &mut dyn Progress, image: &Path) -> Result<
     Ok(found)
 }
 
+/// What a restore says of the blocks that failed under it, and of the U-Boot
+/// copy they took.
+fn worn_blocks(count: usize, copy: Option<u32>) -> String {
+    let lost = copy.map_or_else(String::new, |copy| format!("; the U-Boot copy at {copy:#x} is lost with them"));
+    match count {
+        0 => String::new(),
+        1 => format!(". 1 block failed and was marked bad{lost}"),
+        _ => format!(". {count} blocks failed and were marked bad{lost}"),
+    }
+}
+
+/// Returns what became of the blocks that failed under it.
 fn restore(
     unit: &mut Unit,
     progress: &mut dyn Progress,
     image: &Path,
     copies: &[(u32, u32)],
     confirm: &mut dyn FnMut(&str) -> bool,
-) -> Result<()> {
+) -> Result<String> {
     let fcb = stage(progress, "Read the FCB", || unit.board.fcb_firmware())?;
     let keep = fcb.as_deref().is_some_and(|fcb| fcb_matches(fcb, copies));
     if keep {
@@ -330,66 +330,61 @@ fn restore(
     let end = ranges.last().map_or(start, |(offset, size)| offset + size);
     let chunks = chunks_with_limit(start, end, unit.board.buffer_capacity().min(0x400_0000) as u32);
     let (start, end) = (chunks[0].0, chunks.last().map_or(0, |c| c.0 + c.1));
-    let (mut lost, mut in_ubi) = (Vec::new(), false);
-    for &block in unit.bad.iter().filter(|&&block| (start..end).contains(&block)) {
-        if read_at(image, block.into(), BLOCK as usize)?.iter().any(|&b| b != 0xff) {
-            if (BOOT_SIZE..UBI_END).contains(&block) {
-                in_ubi = true;
-            } else {
-                lost.push(block);
-            }
-        }
-    }
-    if !lost.is_empty() {
-        return Err(failure(format!(
-            "NAND blocks {lost:#x?} are bad on this chip but hold data in {}: \
-                                    it is another unit's backup, or they went bad since",
-            image.display()
-        )));
-    }
     let listed = read_bad_blocks(&bad_blocks_path(image))?.unwrap_or_default();
-    let moves = if in_ubi {
-        let kinds = (BOOT_SIZE..UBI_END)
-            .step_by(BLOCK as usize)
-            .map(|block| read_at(image, block.into(), Peb::HEADERS).map(|headers| Peb::of(&headers)))
-            .collect::<Result<Vec<_>>>()?;
-        relocate_ubi(&kinds, &unit.bad, &listed)?
-    } else {
-        Vec::new()
-    };
-    let moved = match moves.len() {
-        0 => String::new(),
-        count => {
+    let read = |offset: u32, size: usize| read_at(image, offset.into(), size);
+    let mut plan = Restore::plan(&read, copies, &listed, unit.bad.clone())?;
+    let moved = match plan.moves() {
+        [] => String::new(),
+        moves => {
             log::info!("UBI blocks moved off this chip's bad blocks (from, to): {moves:#x?}");
-            format!(". {count} UBI blocks fall on this chip's bad blocks and are written to free ones instead")
+            format!(". {} UBI blocks fall on this chip's bad blocks and are written to free ones instead", moves.len())
         }
     };
+    let lost_before = plan.lost_copy();
+    let lost = lost_before.map_or_else(String::new, |copy| {
+        format!(". The U-Boot copy at {copy:#x} falls on a bad block; the unit is left with the other one")
+    });
     let damage = match listed.iter().filter(|block| (start..end).contains(*block) && !unit.bad.contains(*block)).count() {
         0 => String::new(),
         count => format!(". {count} blocks had uncorrectable pages when this backup was taken; they are written as read, any damage included"),
     };
-    if !confirm(&format!("Erase and write NAND {start:#x}-{end:#x} from {}{moved}{damage}", image.display())) {
+    if !confirm(&format!("Erase and write NAND {start:#x}-{end:#x} from {}{moved}{lost}{damage}", image.display())) {
         return Err(failure("restore not confirmed; NAND untouched"));
     }
-    each_chunk(
+    let known = unit.bad.len();
+    let written = each_chunk(
         progress,
         "Restore",
         &chunks,
         |_, _| false,
-        |offset, size| {
-            unit.board.write_nand(offset, &chunk_to_write(image, offset, size, &moves, &unit.bad)?, &unit.bad)
-        },
-    )?;
-    if !keep {
-        stage(progress, "Regenerate the FCB and DBBT", || unit.board.write_boot_control(copies))?;
+        |offset, size| plan.write(&mut unit.board, offset, size),
+    )
+    .and_then(|()| {
+        if keep {
+            return Ok(());
+        }
+        stage(progress, "Regenerate the FCB and DBBT", || {
+            plan.erase_boot_control(&mut unit.board)?;
+            unit.board.write_boot_control(&plan.copies())
+        })
+    });
+    let worn = plan.bad().len() - known;
+    if worn > 0 {
+        log::warn!(
+            "Blocks marked bad in this restore: {:#x?}; moved (from, to): {:#x?}",
+            &plan.bad()[known..],
+            plan.moves()
+        );
     }
+    written?;
     stage(progress, "Check the FCB against the restored U-Boot copies", || match unit.board.fcb_firmware()? {
         None => Err(failure("no valid FCB after the restore; the boot ROM will not boot from NAND")),
         Some(fcb) if !fcb_matches(&fcb, copies) => {
             Err(failure(format!("the FCB points at {fcb:#x?}, the image has U-Boot at {copies:#x?}")))
         }
         Some(_) => Ok(()),
-    })
+    })?;
+    Ok(worn_blocks(worn, plan.lost_copy().filter(|_| lost_before.is_none())))
 }
 
 #[cfg(test)]
@@ -399,20 +394,13 @@ mod tests {
     use unfr0zen_core::Error;
 
     #[test]
-    fn a_moved_block_is_written_in_its_new_place_and_bad_blocks_erased() {
-        let block = |i: u32| BOOT_SIZE + i * BLOCK;
-        let image = std::env::temp_dir().join(format!("unfr0zen-moved-{}.bin", std::process::id()));
-        let data: Vec<u8> = (0..block(4)).map(|at| (at / BLOCK) as u8).collect();
-        fs::write(&image, &data).unwrap();
-        // Block 1 is bad here and moves to block 3; block 2 is bad and dropped.
-        let written = chunk_to_write(&image, BOOT_SIZE, 4 * BLOCK, &[(block(1), block(3))], &[block(1), block(2)]);
-        fs::remove_file(&image).unwrap();
-        let written = written.unwrap();
-        let blocks: Vec<&[u8]> = written.chunks(BLOCK as usize).collect();
-        let first = (BOOT_SIZE / BLOCK) as u8;
-        assert!(blocks[0].iter().all(|&b| b == first));
-        assert!(blocks[1].iter().chain(blocks[2]).all(|&b| b == 0xff));
-        assert!(blocks[3].iter().all(|&b| b == first + 1));
+    fn a_restore_tells_of_the_blocks_that_failed_under_it() {
+        assert_eq!(worn_blocks(0, None), "");
+        assert_eq!(worn_blocks(1, None), ". 1 block failed and was marked bad");
+        assert_eq!(
+            worn_blocks(2, Some(0x10_0000)),
+            ". 2 blocks failed and were marked bad; the U-Boot copy at 0x100000 is lost with them"
+        );
     }
 
     #[test]

@@ -27,6 +27,7 @@ pub(crate) fn board<S: Serial>() -> Board<S> {
         fit_configuration: None,
         before_chainload: |_| Ok(()),
         power_cycle: None,
+        keeps_bad_blocks: false,
     }
 }
 

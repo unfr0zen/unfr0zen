@@ -310,6 +310,8 @@ pub struct Board<S: Serial> {
     /// chainload: the unit boots from NAND after a power-on reset, which
     /// leaves nothing of the recovery session for a later warm reset.
     pub power_cycle: Option<fn(UBoot<S>) -> Result<()>>,
+    /// The recovery keeps the bad block table the stock system has on the chip.
+    pub keeps_bad_blocks: bool,
 }
 
 /// A session with an i.MX6 board's recovery U-Boot: the installed
@@ -353,6 +355,11 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
 
     pub fn fit_address(&self) -> u32 {
         FIT_ADDR
+    }
+
+    /// Whether a block marked bad is bad for the unit's own system too.
+    pub fn keeps_bad_blocks(&self) -> bool {
+        self.board.keeps_bad_blocks
     }
 
     pub fn buffer_capacity(&self) -> usize {
@@ -730,8 +737,10 @@ pub(crate) mod tests {
         pub(crate) flaky_reads: usize,
         /// `nand write` flips a bit on its way to NAND.
         pub(crate) corrupt_writes: bool,
-        /// `nand erase` fails on its blocks (and reports OK anyway).
-        pub(crate) failed_erases: bool,
+        /// Worn blocks: what fails on them and how many more times.
+        pub(crate) worn: BTreeMap<u32, (Wear, usize)>,
+        /// The blocks marked bad.
+        pub(crate) marked: BTreeSet<u32>,
         /// The onyx recovery found no ECC layout that reads the UBI partition.
         pub(crate) unverified_nand: bool,
         /// `ubi part` cannot attach the UBI partition.
@@ -755,6 +764,15 @@ pub(crate) mod tests {
         pub(crate) loads: usize,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Wear {
+        Erase,
+        Program,
+        Read,
+    }
+
+    pub(crate) const FAULT: usize = usize::MAX;
+
     /// A FIT of 900 bytes.
     fn fit() -> Vec<u8> {
         let mut fit = b"FIT image".repeat(100);
@@ -763,6 +781,30 @@ pub(crate) mod tests {
     }
 
     impl Unit {
+        /// Whether an operation on `offset..offset + length` meets a block worn
+        /// so, and the first such block.
+        fn wears(&mut self, offset: u32, length: u32, wear: Wear) -> Option<u32> {
+            let (&block, (_, left)) = self.worn.iter_mut().find(|(&block, (kind, left))| {
+                block < offset + length && offset <= block && *kind == wear && *left > 0
+            })?;
+            if *left != FAULT {
+                *left -= 1;
+            }
+            Some(block)
+        }
+
+        fn nand_at(&self, offset: u32, length: usize) -> Vec<u8> {
+            let mut read = vec![0xff; length];
+            for (&start, data) in &self.nand {
+                let (from, to) = (start.max(offset), (start + data.len() as u32).min(offset + length as u32));
+                if from < to {
+                    read[(from - offset) as usize..(to - offset) as usize]
+                        .copy_from_slice(&data[(from - start) as usize..(to - start) as usize]);
+                }
+            }
+            read
+        }
+
         fn peek(&self, address: u32, length: usize) -> Vec<u8> {
             (0..length as u32)
                 .map(|i| {
@@ -905,13 +947,15 @@ pub(crate) mod tests {
                 }
                 ["nand", "read", address, offset, length] => {
                     let (address, offset, length) = (hex(address), hex(offset), hex(length) as usize);
-                    let mut data = self.nand.get(&offset).cloned().unwrap_or_default();
-                    data.resize(length, 0xff);
-                    self.ram.push((address, data));
+                    self.ram.push((address, self.nand_at(offset, length)));
                     let end = offset + length as u32;
                     let flaky = self.flaky_reads > 0;
                     self.flaky_reads = self.flaky_reads.saturating_sub(1);
-                    if self.ecc_errors || flaky || self.uncorrectable.iter().any(|&b| b < end && offset < b + 0x2_0000)
+                    let worn = self.wears(offset, length as u32, Wear::Read).is_some();
+                    if self.ecc_errors
+                        || flaky
+                        || worn
+                        || self.uncorrectable.iter().any(|&b| b < end && offset < b + 0x2_0000)
                     {
                         return format!(
                             "\nNAND read: device 0 offset {offset:#x}, size {length:#x}\n\
@@ -924,21 +968,29 @@ pub(crate) mod tests {
                     self.ram.push((hex(address), vec![hex(value) as u8; hex(count) as usize]));
                     String::new()
                 }
-                ["nand", "erase", offset, length] if self.failed_erases => {
-                    format!(
-                        "\nNAND erase: device 0 offset {offset}, size {length}\n\nnand0: MTD Erase failure: -5\n\nOK\n"
-                    )
-                }
                 ["nand", "erase", offset, length] => {
-                    self.nand.remove(&hex(offset));
-                    format!("\nNAND erase: device 0 offset {offset}, size {length}\nErasing at {offset} -- 100% complete.\nOK\n")
+                    let (at, size) = (hex(offset), hex(length));
+                    let worn = self.wears(at, size, Wear::Erase);
+                    self.nand.retain(|block, _| !(at..at + size).contains(block) || worn == Some(*block));
+                    let failure = if worn.is_some() { "\nnand0: MTD Erase failure: -5\n" } else { "" };
+                    format!("\nNAND erase: device 0 offset {offset}, size {length}\n{failure}\nOK\n")
+                }
+                ["nand", "markbad", offset] => {
+                    self.marked.insert(hex(offset));
+                    format!("block {:#010x} successfully marked as bad\n", hex(offset))
                 }
                 ["nand", "write.trimffs", address, offset, length] => {
+                    if let Some(block) = self.wears(hex(offset), hex(length), Wear::Program) {
+                        let end = block + 0x2_0000;
+                        return format!("NAND write to offset {end:x} failed -5\n 0 bytes written: ERROR\n");
+                    }
                     let mut data = self.peek(hex(address), hex(length) as usize);
                     if self.corrupt_writes {
                         data[0] ^= 1;
                     }
-                    self.nand.insert(hex(offset), data);
+                    for (i, block) in data.chunks(0x2_0000).enumerate() {
+                        self.nand.insert(hex(offset) + i as u32 * 0x2_0000, block.to_vec());
+                    }
                     format!(
                         "\nNAND write: device 0 offset {offset}, size {length}\n {} bytes written: OK\n",
                         hex(length)

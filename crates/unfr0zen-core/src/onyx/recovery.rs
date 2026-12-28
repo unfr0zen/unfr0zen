@@ -30,6 +30,7 @@ pub(crate) fn board<S: Serial>() -> Board<S> {
         fit_configuration: Some(fit_configuration),
         before_chainload,
         power_cycle: Some(power_cycle),
+        keeps_bad_blocks: true,
     }
 }
 
