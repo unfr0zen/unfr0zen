@@ -717,6 +717,8 @@ pub(crate) mod tests {
         pub(crate) flaky_reads: usize,
         /// `nand write` flips a bit on its way to NAND.
         pub(crate) corrupt_writes: bool,
+        /// `nand erase` fails on its blocks (and reports OK anyway).
+        pub(crate) failed_erases: bool,
         /// The onyx recovery found no ECC layout that reads the UBI partition.
         pub(crate) unverified_nand: bool,
         /// `ubi part` cannot attach the UBI partition.
@@ -886,6 +888,11 @@ pub(crate) mod tests {
                 ["mw.b", address, value, count] => {
                     self.ram.push((hex(address), vec![hex(value) as u8; hex(count) as usize]));
                     String::new()
+                }
+                ["nand", "erase", offset, length] if self.failed_erases => {
+                    format!(
+                        "\nNAND erase: device 0 offset {offset}, size {length}\n\nnand0: MTD Erase failure: -5\n\nOK\n"
+                    )
                 }
                 ["nand", "erase", offset, length] => {
                     self.nand.remove(&hex(offset));

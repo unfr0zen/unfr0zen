@@ -208,6 +208,9 @@ pub fn fcb_matches(fcb: &[(u32, u32)], copies: &[(u32, u32)]) -> bool {
     fcb.iter().all(|(offset, size)| copies.iter().any(|(o, s)| o == offset && size >= s))
 }
 
+/// What U-Boot prints for each block that fails to erase.
+const ERASE_FAILURE: &str = "MTD Erase failure";
+
 impl<S: Serial, F: Fastboot> Recovery<S, F> {
     /// The bad blocks recovery's in-memory table found.
     pub fn bad_blocks(&mut self) -> Result<Vec<u32>> {
@@ -301,10 +304,7 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
             if is_bad {
                 continue;
             }
-            let response = self.console.command(&format!("nand erase {at:#x} {size:#x}"), seconds(120))?;
-            if !response.contains("OK") {
-                return device(format!("nand erase at {at:#x} failed: {}", response.trim()));
-            }
+            self.erase_nand(at, size)?;
             let address = ram_base + (at - offset);
             let response =
                 self.console.command(&format!("nand write.trimffs {address:#x} {at:#x} {size:#x}"), seconds(300))?;
@@ -318,6 +318,15 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
                 "NAND {offset:#x}+{size:#x} reads back as CRC32 {actual:08x}, \
                                    the image has {expected:08x}"
             ));
+        }
+        Ok(())
+    }
+
+    /// U-Boot goes on past a block that fails to erase, and ends with OK.
+    fn erase_nand(&mut self, offset: u32, size: u32) -> Result<()> {
+        let response = self.console.command(&format!("nand erase {offset:#x} {size:#x}"), seconds(120))?;
+        if !response.contains("OK") || response.contains(ERASE_FAILURE) {
+            return device(format!("nand erase at {offset:#x} failed: {}", response.trim()));
         }
         Ok(())
     }
@@ -336,15 +345,13 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
         let &[(fw1, size1), (fw2, size2)] = copies else {
             return device(format!("the FCB needs two U-Boot copies; the image has {}", copies.len()));
         };
-        let response = self.console.command(&format!("nand erase 0 {FIRMWARE:#x}"), seconds(60))?;
-        if !response.contains("OK") {
-            return device(format!("boot control erase failed: {}", response.trim()));
-        }
+        self.erase_nand(0, FIRMWARE)?;
         let response = self.console.command_allow_failure(
             &format!("nandbcb bcbonly 0 {fw1:#x} {size1:#x} {fw2:#x} {size2:#x}"),
             seconds(60),
         )?;
-        if response.contains("ERROR") {
+        // It erases the FCB's and DBBT's blocks itself before it writes them.
+        if response.contains("ERROR") || response.contains(ERASE_FAILURE) {
             return device(format!("nandbcb bcbonly failed: {}", response.trim()));
         }
         Ok(())
@@ -462,8 +469,18 @@ mod tests {
         let lines = &unit.borrow().lines;
         assert_eq!(
             &lines[lines.len() - 2..],
-            ["nand erase 0 0x100000", "nandbcb bcbonly 0 0x100000 0x66800 0x200000 0x66800"]
+            ["nand erase 0x0 0x100000", "nandbcb bcbonly 0 0x100000 0x66800 0x200000 0x66800"]
         );
+    }
+
+    #[test]
+    fn a_failed_erase_stops_the_write() {
+        let (mut board, unit) = board(Unit { failed_erases: true, ..Unit::default() });
+        let error = board.write_nand(BOOT_SIZE, &[1u8; 0x1000], &[]).unwrap_err().to_string();
+        assert!(error.contains("nand erase at 0x400000 failed"), "{error}");
+        let error = board.write_boot_control(&[(0x10_0000, 0x66800), (0x20_0000, 0x66800)]).unwrap_err().to_string();
+        assert!(error.contains("nand erase at 0x0 failed"), "{error}");
+        assert!(!unit.borrow().lines.iter().any(|l| l.starts_with("nand write") || l.starts_with("nandbcb")));
     }
 
     #[test]
