@@ -400,9 +400,12 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
         let mut candidates = Vec::new();
         for volume in ["env0", "env1"] {
             let mut read = || -> Result<Environment> {
-                let response = self
-                    .console
-                    .command(&format!("ubi read {ram_base:#x} {volume} 0x10000 && printenv filesize"), seconds(60))?;
+                // The echo ends a line some failures leave open, as the prompt
+                // is recognized only at the start of one.
+                let response = self.console.command(
+                    &format!("ubi read {ram_base:#x} {volume} 0x10000 && printenv filesize; echo"),
+                    seconds(60),
+                )?;
                 // U-Boot sets filesize once it has read everything; a read
                 // that fails leaves the buffer's earlier contents in place.
                 if !response.lines().any(|line| line.trim() == format!("filesize={ENV_SIZE:x}")) {
@@ -761,6 +764,9 @@ pub(crate) mod tests {
         }
 
         fn reply(&mut self, line: &str) -> String {
+            if let Some(line) = line.strip_suffix("; echo") {
+                return self.reply(line) + "\n";
+            }
             if line.contains(" && ") {
                 let mut replies = String::new();
                 for cmd in line.split(" && ") {
@@ -1048,6 +1054,17 @@ pub(crate) mod tests {
             unit.borrow_mut().ubi_reads = [("env0", (printed, true)), ("env1", (printed, true))].into();
             assert!(board.read_installed_environment().is_err(), "{printed}");
         }
+    }
+
+    #[test]
+    fn an_environment_left_mid_update_does_not_hold_up_the_other_copy() {
+        let mut unit = Unit::default();
+        unit.volumes.insert("env1".into(), environment((1, 0), 61));
+        unit.ubi_reads.insert("env0", ("damaged volume, update marker is set", true));
+        let (mut board, _) = board(unit);
+        let started = std::time::Instant::now();
+        assert_eq!(board.read_installed_environment().unwrap().volume, "env1");
+        assert!(started.elapsed() < seconds(10));
     }
 
     #[test]
