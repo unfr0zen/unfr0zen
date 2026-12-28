@@ -102,7 +102,7 @@ jobs:
             }
             (executables) > .work/executables.log 2>&1 &
             executables=$!
-            cargo test --release --locked -p unfr0zen-core --lib -- nlclient:: setup::tests::a_radio_nestlocal_holds \
+            cargo test --release --locked -p unfr0zen-core --lib -- nlclient:: setup::tests::a_held_radio_or_no_heat_link \
               setup::tests::a_thermostat_e_nestlocal_serves > .work/lib.log 2>&1 &
             lib=$!
             status=0
