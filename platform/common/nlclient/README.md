@@ -203,8 +203,11 @@ switch (`crates/unfr0zen-core/src/nlclient/phoenix.rs`): the check is
 `cmp r0, #0` on the model test, then `beq` past the switch (6.1-9), which
 becomes `b`, or `bne` to it (6.3-5, 6.5-14), which becomes a no-op; the
 switch is `mov r1, #1`, `mov r0, rN` and a call to the setter that loads
-`isonphoenix` at its start. Gen 3 builds from 6.0-6 test the same model,
-which a gen 3 never is, and are left as they are.
+`isonphoenix` at its start. Another 6.1-9 build inlines the model test,
+`cmp rN, #4` and `beq` to the switch, after branching to the virtual test
+instead for a class overriding it, which goes to the same switch: there the
+call becomes the no-op. Gen 3 builds from 6.0-6 test the same model, which a
+gen 3 never is, and are left as they are.
 
 ## Screen hand-over
 

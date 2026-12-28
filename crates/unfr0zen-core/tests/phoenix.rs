@@ -7,9 +7,11 @@ const PAIRED: &[u8] = b"client globals: Paired to Phoenix: %d\0";
 /// A longer log every Thermostat E build has once.
 const OTHER: &[u8] = b"\0nlCZFetchFrontdoor: checking REGISTER software update parameters\0";
 /// (sample, file offset, stock branch, replacement): `beq` made `b` on
-/// 6.1-9, `bne` made `mov r0, r0` on 6.3-5 and 6.5-14.
-const KNOWN: [(&str, usize, u32, u32); 3] = [
+/// 6.1-9, `bne` made `mov r0, r0` on 6.3-5 and 6.5-14, and so is the `bl` to
+/// the setter on the 6.1-9 build with the model test inlined.
+const KNOWN: [(&str, usize, u32, u32); 4] = [
     ("nlclient-genE-6.1-9", 0x60ec8, 0x0a00_09dc, 0xea00_09dc),
+    ("nlclient-genE-6.1-9-2", 0x5eb38, 0xeb00_3bd0, 0xe1a0_0000),
     ("nlclient-genE-6.3-5", 0xc9520, 0x1a00_0d61, 0xe1a0_0000),
     ("nlclient-genE-6.5-14", 0xcc920, 0x1a00_0e0e, 0xe1a0_0000),
 ];
@@ -48,7 +50,7 @@ fn every_thermostat_e_executable_has_its_display5_switch_made_to_stay() {
         assert!(phoenix::site(&twice).is_err(), "{name}");
         let mut output = stock.clone();
         phoenix::patch(&stock, &mut output).unwrap();
-        // One word, the check's branch.
+        // One word, the check's branch or its switch's call.
         let changed = (0..stock.len() / 4).filter(|i| stock[4 * i..4 * i + 4] != output[4 * i..4 * i + 4]).count();
         assert_eq!(changed, 1, "{name}");
         // Applied twice nothing is written; the journal takes it back.

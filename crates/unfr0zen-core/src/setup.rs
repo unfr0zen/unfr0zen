@@ -3057,7 +3057,7 @@ esac
         let object = std::env::var_os("NLCLIENT_OBJECT")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| root.join("build/custom-screen.o"));
-        let samples = ["nlclient-genE-6.1-9", "nlclient-genE-6.3-5", "nlclient-genE-6.5-14"];
+        let samples = ["nlclient-genE-6.1-9", "nlclient-genE-6.1-9-2", "nlclient-genE-6.3-5", "nlclient-genE-6.5-14"];
         let (Ok(sources), Ok(object)) = (
             samples.iter().map(|name| std::fs::read(firmware.join(name))).collect::<std::io::Result<Vec<_>>>(),
             std::fs::read(object),
