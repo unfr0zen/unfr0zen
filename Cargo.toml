@@ -45,3 +45,7 @@ opt-level = 3
 
 [profile.dev.package.lzma-rs]
 opt-level = 3
+
+# Recompresses a kernel for the dark boot logo.
+[profile.dev.package.zopfli]
+opt-level = 3
