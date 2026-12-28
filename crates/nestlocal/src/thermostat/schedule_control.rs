@@ -64,7 +64,8 @@ fn set_learning(device: &mut Object, learning: Value, restored: bool) {
     }
 }
 
-fn clock_ready(now: i64) -> bool {
+/// Whether `now`, Unix seconds, is from a clock that has been set.
+pub(crate) fn clock_ready(now: i64) -> bool {
     (1_577_836_800..4_102_444_800).contains(&now)
 }
 

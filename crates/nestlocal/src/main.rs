@@ -19,7 +19,7 @@ mod zigbee;
 use nestlocal::device;
 
 use cloud::{liveness, store, structure, weather};
-use nlclient::{band, brightness, calibration, doom, eventlog, screen, settings_ui, theme};
+use nlclient::{band, brightness, calibration, doom, eventlog, screen, settings_ui, settle, theme};
 use system::{clock, entropy, logger, network, power, wake};
 use thermostat::{bridge, heatlink, motion, naming, remote};
 use update::scratch;
@@ -314,12 +314,14 @@ async fn run(config: flags::Config) {
     }
     // nestlocal.init holds nlclient back until here; its first commit takes
     // the screen timeout, brightness and maintenance band, and the
-    // backplate's first reading the calibration.
+    // backplate's first reading the calibration and the last one before the
+    // unit's restart.
     if std::fs::create_dir_all(settings_ui::DIR).is_ok() {
         screen::republish(&store, &config.serial);
         brightness::republish(&store, &config.serial);
         band::republish(&store, &config.serial);
         calibration::republish(&store, &config.serial);
+        settle::start(std::path::Path::new(&config.update_store));
         let _ = std::fs::write(std::path::Path::new(settings_ui::DIR).join(NLCLIENT_MAY_START), b"");
     }
     // Before anything looks a name up: until it has read connman's services,
