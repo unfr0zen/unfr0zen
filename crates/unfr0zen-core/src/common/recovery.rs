@@ -126,6 +126,14 @@ pub fn firmware_version(modules: &str) -> Option<&str> {
     VERSION.captures(modules).and_then(|found| found.get(1).map(|name| name.as_str()))
 }
 
+/// What `printenv filesize` reports after a load: U-Boot sets it once the
+/// load is complete. None for an empty file, which leaves RAM as it was.
+fn loaded_size(response: &str) -> Option<usize> {
+    static SIZE: LazyLock<Regex> = LazyLock::new(|| regex(r"(?m)^filesize=([0-9a-fA-F]+)\s*$"));
+    let size = usize::from_str_radix(&SIZE.captures(response)?[1], 16).ok()?;
+    (size > 0).then_some(size)
+}
+
 pub fn parse_crc(response: &str) -> Option<u32> {
     static CRC: LazyLock<Regex> = LazyLock::new(|| regex(r"==> ([0-9a-fA-F]{8})"));
     CRC.captures(response).map(|c| u32::from_str_radix(&c[1], 16).unwrap())
@@ -294,8 +302,7 @@ pub struct Board<S: Serial> {
     /// Loads and checks the slot's FIT in one command line.
     pub chain_fit_load: bool,
     /// The FIT configuration bootm selects for the model, from iminfo's
-    /// report. Without it, the model's own, and iminfo only for a FIT not
-    /// verified before.
+    /// report. Without it, the model's own.
     pub fit_configuration: Option<FitConfiguration>,
     /// Hands the hardware back to the stock U-Boot before the chainload.
     pub before_chainload: fn(&mut UBoot<S>) -> Result<()>,
@@ -406,9 +413,8 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
                     &format!("ubi read {ram_base:#x} {volume} 0x10000 && printenv filesize; echo"),
                     seconds(60),
                 )?;
-                // U-Boot sets filesize once it has read everything; a read
-                // that fails leaves the buffer's earlier contents in place.
-                if !response.lines().any(|line| line.trim() == format!("filesize={ENV_SIZE:x}")) {
+                // A read that fails leaves the buffer's earlier contents in place.
+                if loaded_size(&response) != Some(ENV_SIZE) {
                     let reason = response.lines().map(str::trim).rfind(|line| line.to_lowercase().contains("error"));
                     return device(format!(
                         "UBI did not return the full environment: {}",
@@ -438,9 +444,11 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
     pub fn select_slot(&mut self, order: [Slot; 2]) -> Result<Slot> {
         let fit_addr = self.fit_address();
         for slot in order {
-            let mounted = self.console.command_allow_failure(&format!("ubifsmount ubi0:{slot}"), seconds(60))?;
-            let lower = mounted.to_lowercase();
-            if ["error", "fail", "not found"].iter().any(|word| lower.contains(word)) {
+            // By the commands' results: NAND reads that succeed on a retry
+            // print errors too.
+            let mounted =
+                self.console.command_allow_failure(&format!("ubifsmount ubi0:{slot} && echo mounted"), seconds(60))?;
+            if !mounted.lines().any(|line| line.trim() == "mounted") {
                 log::info!("{slot}: UBIFS mount failed; checking fallback");
                 continue;
             }
@@ -452,24 +460,16 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
                 }
                 self.firmware = Some(found.to_string());
             }
+            let load = format!("ubifsload {fit_addr:#x} /boot/kernel_fdt.itb && printenv filesize");
             let loaded = if self.board.chain_fit_load {
-                self.console.command_allow_failure(
-                    &format!("ubifsload {fit_addr:#x} /boot/kernel_fdt.itb && ubifsumount && iminfo {fit_addr:#x}"),
-                    seconds(60),
-                )?
+                self.console
+                    .command_allow_failure(&format!("{load} && ubifsumount && iminfo {fit_addr:#x}"), seconds(60))?
             } else {
-                let r = self
-                    .console
-                    .command_allow_failure(&format!("ubifsload {fit_addr:#x} /boot/kernel_fdt.itb"), seconds(60))?;
+                let r = self.console.command_allow_failure(&load, seconds(60))?;
                 self.console.command_allow_failure("ubifsumount", seconds(30))?;
                 r
             };
-            let lower = loaded.to_lowercase();
-            if loaded.contains("Loading file '/boot/kernel_fdt.itb'")
-                && loaded.contains("Done")
-                && !lower.contains("error")
-                && !lower.contains("fail")
-            {
+            if let Some(size) = loaded_size(&loaded) {
                 let image = if self.board.chain_fit_load {
                     &loaded
                 } else {
@@ -478,7 +478,6 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
                 if verified_fit(image) {
                     // What boot_initramfs checks the FIT against, instead of
                     // loading and hashing it again.
-                    let size = self.loaded_size()?;
                     self.fit = Some((slot, size, self.checked_crc(fit_addr, size)?));
                     log::info!("Selected {slot}: first bootable volume in stock boot order");
                     return Ok(slot);
@@ -488,15 +487,6 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
         }
         let firmware = self.firmware.as_deref().map(|firmware| format!(" (firmware {firmware})")).unwrap_or_default();
         device(format!("neither root0 nor root1 has a verified bootable FIT{firmware}"))
-    }
-
-    /// The size of the file the last ubifsload loaded.
-    fn loaded_size(&mut self) -> Result<usize> {
-        static SIZE: LazyLock<Regex> = LazyLock::new(|| regex(r"filesize=([0-9a-fA-F]+)"));
-        let response = self.console.command("printenv filesize", seconds(10))?;
-        SIZE.captures(&response)
-            .and_then(|c| usize::from_str_radix(&c[1], 16).ok())
-            .map_or_else(|| device("U-Boot did not report the loaded file's size"), Ok)
     }
 
     /// Puts data in the fastboot buffer and checks it there: (length, CRC32).
@@ -514,8 +504,9 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
         Ok((data.len(), expected))
     }
 
-    /// Boots the slot's own verified FIT with the initramfs stage() put at
-    /// ram_base and checked there; nothing writes that RAM in between.
+    /// Boots the slot's FIT, verified by select_slot, with the initramfs
+    /// stage() put at ram_base and checked there; nothing writes that RAM in
+    /// between.
     pub fn boot_initramfs(mut self, slot: Slot, environment: &Environment, length: usize) -> Result<()> {
         let ram_base = self.buffer_address();
         let fit_addr = self.fit_address();
@@ -533,24 +524,17 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
                     return device(format!("{slot} FIT changed in RAM since it was verified"));
                 }
             }
-            _ => {
-                self.console.command(&format!("ubifsmount ubi0:{slot}"), seconds(60))?;
-                self.console.command(&format!("ubifsload {fit_addr:#x} /boot/kernel_fdt.itb"), seconds(60))?;
-                self.console.command("ubifsumount", seconds(30))?;
-            }
+            _ => return device(format!("{slot} FIT was not verified before boot")),
         }
-        let configuration = self.board.fit_configuration;
-        let config = if configuration.is_some() || !self.fit.is_some_and(|(verified, _, _)| verified == slot) {
-            let report = self.console.command_allow_failure(&format!("iminfo {fit_addr:#x}"), seconds(30))?;
-            if !verified_fit(&report) {
-                return device(format!("{slot} FIT failed verification before boot"));
+        let config = match self.board.fit_configuration {
+            Some(configuration) => {
+                let report = self.console.command_allow_failure(&format!("iminfo {fit_addr:#x}"), seconds(30))?;
+                if !verified_fit(&report) {
+                    return device(format!("{slot} FIT failed verification before boot"));
+                }
+                configuration(&report, model)?
             }
-            match configuration {
-                Some(configuration) => configuration(&report, model)?,
-                None => Some(model),
-            }
-        } else {
-            Some(model)
+            None => Some(model),
         };
         let fit = config.map_or_else(|| format!("{fit_addr:#x}"), |name| format!("{fit_addr:#x}#{name}"));
         // Boot the initramfs where it is: it already lies in the checked DRAM.
@@ -741,6 +725,10 @@ pub(crate) mod tests {
         pub(crate) attached: bool,
         /// What `ubi read` prints for a volume, and whether it then fails.
         pub(crate) ubi_reads: HashMap<&'static str, (&'static str, bool)>,
+        /// What mounting a UBIFS volume and loading from it print besides.
+        pub(crate) ubifs_prints: &'static str,
+        /// The kernel files are empty.
+        pub(crate) empty_kernels: bool,
         /// The latest command failed.
         pub(crate) failed: bool,
         pub(crate) filesize: usize,
@@ -832,17 +820,22 @@ pub(crate) mod tests {
                 }
                 ["ubifsmount", volume] => {
                     let slot = volume.trim_start_matches("ubi0:");
-                    if self.bootable.contains(slot) {
-                        "UBIFS mounted\n".into()
+                    self.failed = !self.bootable.contains(slot);
+                    if self.failed {
+                        format!("Error reading superblock on volume '{volume}' errno=-22!\n")
                     } else {
-                        "UBIFS error (ubi0:0)\n".into()
+                        self.ubifs_prints.into()
                     }
                 }
+                ["echo", text] => format!("{text}\n"),
                 ["ubifsload", ..] => {
                     self.loads += 1;
-                    self.ram.push((FIT_ADDR, b"FIT image".repeat(100)));
-                    self.filesize = 900;
-                    "Loading file '/boot/kernel_fdt.itb' to addr 0x83000000...\nDone\n".into()
+                    self.filesize = 0;
+                    if !self.empty_kernels {
+                        self.ram.push((FIT_ADDR, b"FIT image".repeat(100)));
+                        self.filesize = 900;
+                    }
+                    format!("Loading file '/boot/kernel_fdt.itb' to addr 0x83000000...\n{}Done\n", self.ubifs_prints)
                 }
                 ["ubifsls", _] => "<DIR>\t        32  Wed Nov  5 07:22:11 2025  4.1.15-6.4-8\n".into(),
                 ["printenv", "filesize"] => format!("filesize={:x}\n", self.filesize),
@@ -1101,6 +1094,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_slot_read_on_a_retry_is_not_passed_over() {
+        for target in [Device::Diamond3, Device::Onyx] {
+            let unit = Unit {
+                dram: 0x0800_0000,
+                bootable: ["root0".to_string(), "root1".to_string()].into(),
+                ubifs_prints: "MXS NAND: DMA read error\n",
+                ..Unit::default()
+            };
+            let (mut board, _) = board_for(unit, target);
+            assert_eq!(board.select_slot([Slot::Root1, Slot::Root0]).unwrap(), Slot::Root1);
+        }
+    }
+
+    /// iminfo reports the FIT an earlier load left in RAM.
+    #[test]
+    fn an_empty_kernel_file_is_not_taken_for_the_fit_in_ram() {
+        for target in [Device::Diamond3, Device::Onyx] {
+            let unit = Unit {
+                dram: 0x0800_0000,
+                bootable: ["root0".to_string()].into(),
+                empty_kernels: true,
+                ..Unit::default()
+            };
+            let (mut board, _) = board_for(unit, target);
+            assert!(board.select_slot([Slot::Root0, Slot::Root1]).is_err());
+        }
+    }
+
+    #[test]
+    fn a_slot_whose_fit_was_not_verified_is_not_booted() {
+        let unit =
+            Unit { dram: 0x2000_0000, bootable: ["root0".to_string(), "root1".to_string()].into(), ..Unit::default() };
+        let (mut board, unit) = board(unit);
+        board.select_slot([Slot::Root1, Slot::Root0]).unwrap();
+        let (length, _) = board.stage(&[7u8; 0x1234]).unwrap();
+        let error = board.boot_initramfs(Slot::Root0, &installed_environment(), length).unwrap_err();
+        assert!(error.to_string().contains("not verified"), "{error}");
+        assert!(!unit.borrow().lines.iter().any(|l| l.contains("bootm")));
+    }
+
+    #[test]
     fn the_rootfs_names_its_firmware_version() {
         assert_eq!(firmware_version("<DIR>\t        32  Wed Nov  5 07:22:11 2025  4.1.15-6.4-8\n"), Some("6.4-8"));
         assert_eq!(firmware_version("<DIR>\t        32  Wed Nov  5 07:22:11 2016  4.1.15-5.9.4-5\n"), Some("5.9.4-5"));
@@ -1170,6 +1204,7 @@ pub(crate) mod tests {
     fn boot_line_carries_the_initramfs_and_powers_down_usb() {
         let unit = Unit { dram: 0x2000_0000, bootable: ["root0".to_string()].into(), ..Unit::default() };
         let (mut board, unit) = board(unit);
+        board.select_slot([Slot::Root0, Slot::Root1]).unwrap();
         let (length, _) = board.stage(&[7u8; 0x1234]).unwrap();
         board.boot_initramfs(Slot::Root0, &installed_environment(), length).unwrap();
         let lines = &unit.borrow().lines;
