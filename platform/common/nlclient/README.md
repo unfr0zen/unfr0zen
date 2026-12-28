@@ -173,7 +173,10 @@ error by its index in nlclient's wiring error names, from
 Its first check, the thermostat's power (`errorheatlinkconnectionnopower`),
 stays: with Zigbee or Thread the setup makes the function return where that
 check's paths meet (`crates/unfr0zen-core/src/nlclient/heat_link.rs`), where
-6.4-8 returns for a Works With Nest boiler; 6.5-14 has no such mode. One
+6.4-8 returns for a Works With Nest boiler; 6.5-14 has no such mode. On a
+remote thermostat, whatever its radio, it returns before the power check too,
+right after the collector call: that check only looks for C and Rh among the
+terminals, which are simulated there, and nlclient's 1H and 1C have no C. One
 word, `pop` or, in a frame pointer build, `ldmdb r11`, restoring what its
 prologue saved; discovery checks nothing between moves sp (or, with a frame
 pointer, r11 and the r12 it is set from) before that point.
