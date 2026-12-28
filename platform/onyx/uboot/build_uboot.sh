@@ -12,6 +12,7 @@ upstream="$repo_dir/platform/diamond3/uboot/upstream"
 mkdir -p "$repo_dir/.work" "$repo_dir/build/onyx"
 git -C "$repo_dir" submodule update --init -- platform/diamond3/uboot/upstream
 test "$(git -C "$upstream" rev-parse HEAD)" = "$revision"
+python3 "$dir/tests/test_nand.py"
 
 if [ ! -d "$tree/.git" ]; then
     git clone --no-hardlinks "$upstream" "$tree"
