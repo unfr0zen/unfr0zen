@@ -10,7 +10,9 @@
 //! thermostat's power (errorheatlinkconnectionnopower), which stays: the
 //! setup makes the function return where that check's paths meet, as
 //! firmware 6.4-8 does there for a Works With Nest boiler, so it raises none
-//! of the others.
+//! of the others. A remote thermostat's wiring is simulated and says nothing
+//! of its power: there the function returns before that check too, right
+//! after the collector call.
 use super::{
     discovery,
     elf::{word, Elf},
@@ -19,8 +21,9 @@ use crate::{device, Result};
 
 /// The first of nlclient's wiring error names: the table's index 0.
 const FIRST: &[u8] = b"\0errornone\0";
-/// The Heat Link errors the check's function raises: its first, H71, and
-/// the third after it, OpenTherm without a wireless Heat Link (H74).
+/// Two of the Heat Link errors the check's function raises, by their place in
+/// the table: H71, and the third after it, OpenTherm without a wireless Heat
+/// Link (H74). The power warning (H72) is H71's next.
 const NO_HEAT: &[u8] = b"\0errorheatlinkconnectionnoheat\0";
 const WITHOUT_WIRELESS: &[u8] = b"\0errorheatlinkotwithoutwireless\0";
 
@@ -110,8 +113,9 @@ fn forward_branch(at: usize, w: u32) -> Option<usize> {
 }
 
 /// The check's word to change and what it becomes: the instruction where the
-/// power check's paths meet, made the function's return.
-pub fn site(stock: &[u8]) -> Result<(u32, u32)> {
+/// power check's paths meet, or on a `remote` the one before that check, made
+/// the function's return.
+pub fn site(stock: &[u8], remote: bool) -> Result<(u32, u32)> {
     let elf = &Elf::parse(stock)?;
     let (no_heat, without_wireless) = (index(elf, NO_HEAT)?, index(elf, WITHOUT_WIRELESS)?);
     if without_wireless != no_heat + 3 {
@@ -170,7 +174,8 @@ pub fn site(stock: &[u8]) -> Result<(u32, u32)> {
             let Some(ret) = return_for(frame, word(push)) else {
                 return device("Heat Link check: unexpected prologue");
             };
-            found.push((section.address + 4 * join as u32, ret));
+            let at = if remote { call + 1 } else { join };
+            found.push((section.address + 4 * at as u32, ret));
         }
     }
     match found[..] {
@@ -180,9 +185,9 @@ pub fn site(stock: &[u8]) -> Result<(u32, u32)> {
 }
 
 /// Makes the Heat Link check in `output` (`stock`, patched) raise nothing but
-/// the power warning.
-pub fn patch(stock: &[u8], output: &mut [u8]) -> Result<()> {
-    let (address, ret) = site(stock)?;
+/// the power warning, nor that on a `remote`.
+pub fn patch(stock: &[u8], output: &mut [u8], remote: bool) -> Result<()> {
+    let (address, ret) = site(stock, remote)?;
     let offset = Elf::parse(stock)?.offset(address)?;
     if word(output, offset)? != word(stock, offset)? {
         return device("the Heat Link check's patch site changed");
@@ -243,7 +248,7 @@ mod tests {
     #[test]
     fn unknown_firmware_is_rejected_without_changing_output() {
         let mut output = b"linked screen".to_vec();
-        assert!(patch(b"unknown firmware", &mut output).is_err());
+        assert!(patch(b"unknown firmware", &mut output, false).is_err());
         assert_eq!(output, b"linked screen");
     }
 }

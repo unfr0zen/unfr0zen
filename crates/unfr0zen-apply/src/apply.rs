@@ -153,13 +153,19 @@ fn check_nlclient(objects: &Path, stock: &Path) -> Result<()> {
         }
         checked += 1;
     }
-    // The Heat Link check a radio nestlocal holds silences, over the screen.
-    let built = link_screen(&source, &modern, legacy.as_deref(), &[], false)?;
-    let mut output = built.output.clone();
-    nlclient::heat_link::patch(&source, &mut output).map_err(|e| failure(format!("Heat Link check: {e}")))?;
-    let patch = nlclient::Patch::parse(&nlclient::Patch::journal(&source, &output)?)?;
-    if output == built.output || patch.apply(&source, false)? != output || patch.apply_owned(output, true)? != source {
-        return Err(failure("Heat Link check: patch or undo differs"));
+    // The Heat Link check silenced, as for a radio nestlocal holds and as for a remote, over each one's screen.
+    for remote in [false, true] {
+        let built = link_screen(&source, &modern, legacy.as_deref(), &[], remote)?;
+        let mut output = built.output.clone();
+        nlclient::heat_link::patch(&source, &mut output, remote)
+            .map_err(|e| failure(format!("Heat Link check: {e}")))?;
+        let patch = nlclient::Patch::parse(&nlclient::Patch::journal(&source, &output)?)?;
+        if output == built.output
+            || patch.apply(&source, false)? != output
+            || patch.apply_owned(output, true)? != source
+        {
+            return Err(failure("Heat Link check: patch or undo differs"));
+        }
     }
     println!("{}: {checked} settings configurations and the Heat Link check passed", stock.display());
     Ok(())
@@ -451,7 +457,7 @@ fn run(
             // The Heat Link check is patched after the screen: a build it
             // refuses fails here, where its stock executable is saved.
             if heat_link {
-                nlclient::heat_link::site(source)?;
+                nlclient::heat_link::site(source, settings.remote)?;
             }
             // So is the Display-5 switch to Phoenix.
             if phoenix {
