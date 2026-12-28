@@ -30,6 +30,8 @@ jobs:
             /tmp/band-test
             clang -std=c11 -Wall -Wextra -Werror platform/common/nlclient/tests/calibration_test.c -o /tmp/calibration-test
             /tmp/calibration-test
+            clang -std=c11 -Wall -Wextra -Werror platform/common/nlclient/tests/settle_test.c -o /tmp/settle-test
+            /tmp/settle-test
             clang -std=c11 -Wall -Wextra -Werror platform/common/nlclient/tests/remote_test.c -o /tmp/remote-test
             /tmp/remote-test
 

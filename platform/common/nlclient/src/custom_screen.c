@@ -840,6 +840,7 @@ DECLARE_BAND_SITE(cool_low_add);
  * temperatures the backplate wakes the unit at. */
 extern void native_backplate_temperature(void *, int);
 extern int native_wake_thresholds(void *, int, int, int, void *);
+#include "settle.h"
 #include "calibration.h"
 
 extern int native_switch_set(void *, u32, int);

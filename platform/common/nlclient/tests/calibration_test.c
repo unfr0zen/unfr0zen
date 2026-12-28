@@ -33,6 +33,7 @@ static int native_wake_thresholds(void *controller, int duration, int low, int h
     return 1;
 }
 
+static int settle(int reading) { return reading; }
 #include "../src/calibration.h"
 
 static void ask(const char *text) {
