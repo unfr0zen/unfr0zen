@@ -376,7 +376,9 @@ impl Drop for Unbound {
     }
 }
 
-/// The 64 MB units prepare nlclient before loading the installation payload.
+/// The 64 MB units and the Thermostat E, whose kernel reserves 32 of its 128 MB,
+/// prepare nlclient before loading the installation payload: both at once can
+/// run them out of memory.
 fn run(
     (bundle_path, options, root, out): (&Path, &Path, &Path, &Path),
     dry_run: bool,
@@ -389,7 +391,7 @@ fn run(
     let split = !remove_bundle
         && matches!(
             device(&Bundle::read_manifest(fs::File::open(bundle_path)?)?.device)?,
-            Device::J49 | Device::Diamond
+            Device::J49 | Device::Diamond | Device::Onyx
         );
     let mut bundle = Bundle::read_some(fs::File::open(bundle_path)?, |name| {
         if split {
