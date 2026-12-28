@@ -1,4 +1,4 @@
-"""Exercise the recovery's bad block marking."""
+"""Exercise the recovery's NAND geometry detection and bad block marking."""
 
 import subprocess
 import tempfile
@@ -27,6 +27,87 @@ typedef uint32_t u32;
 typedef uint8_t u8;
 typedef long long test_loff_t;
 #define loff_t test_loff_t
+"""
+
+GEOMETRY = r"""
+#define SZ_512 512
+#define MXS_NAND_METADATA_SIZE 10
+#define MTD_WRITEABLE 0x400
+#define NAND_SKIP_BBTSCAN 0x10000
+#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+struct bch_geometry { unsigned ecc_strength, ecc_chunkn_size; };
+struct mxs_nand_info { struct bch_geometry bch_geometry; };
+struct nand_chip { struct mxs_nand_info *info; unsigned options; struct { unsigned size, strength; } ecc; };
+struct mtd_info {
+    unsigned writesize, erasesize, oobsize, flags, ecc_step_size, ecc_strength, bitflip_threshold;
+    struct nand_chip *chip;
+};
+#define mtd_to_nand(mtd) ((mtd)->chip)
+#define nand_get_controller_data(nand) ((nand)->info)
+static void mxs_nand_program_bch(struct mtd_info *mtd) { (void)mtd; }
+static int mxs_nand_calc_ecc_layout_by_info(struct bch_geometry *geo, struct mtd_info *mtd, unsigned strength,
+                                            unsigned size)
+{
+    (void)mtd;
+    geo->ecc_strength = strength;
+    geo->ecc_chunkn_size = size;
+    return 0;
+}
+static u32 crc32(u32 crc, const u8 *p, unsigned len)
+{
+    for (crc = ~crc; len--; p++) {
+        crc ^= *p;
+        for (int i = 0; i < 8; i++) crc = crc >> 1 ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+    return ~crc;
+}
+static u32 get_unaligned_be32(const u8 *p) { return (u32)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+static u32 get_unaligned_le32(const u8 *p) { return (u32)p[3] << 24 | p[2] << 16 | p[1] << 8 | p[0]; }
+
+/* The NAND: what each block's first page holds, and the strength it was written with. */
+enum { BLANK, HEADER, FIRMWARE, WORN };
+static int blocks[4096];
+static unsigned written;
+static int mtd_read(struct mtd_info *mtd, loff_t offs, size_t len, size_t *retlen, u8 *buf)
+{
+    int holds = blocks[offs / mtd->erasesize];
+
+    *retlen = len;
+    memset(buf, 0xff, len);
+    if (holds == BLANK) return 0;
+    if (holds == WORN || mtd->ecc_strength != written) {
+        memset(buf, 0x5a, len);
+        return -EBADMSG;
+    }
+    if (holds == HEADER) {
+        memset(buf, 0, len);
+        memcpy(buf, "UBI#\1", 5);
+        u32 crc = ~crc32(0, buf, 60);
+        for (int i = 0; i < 4; i++) buf[60 + i] = crc >> (24 - 8 * i);
+    } else {
+        memcpy(buf + 0x400, "\xd1\x00\x20\x40", 4);
+    }
+    return -EUCLEAN;
+}
+"""
+
+GEOMETRY_MAIN = r"""
+int main(int argc, char **argv)
+{
+    /* STRENGTH, then FIRST COUNT KIND for each run of blocks. */
+    struct mxs_nand_info info = { .bch_geometry = { 4, 512 } };
+    struct nand_chip chip = { .info = &info };
+    struct mtd_info mtd = { .writesize = 2048, .erasesize = 0x20000, .oobsize = 128, .flags = MTD_WRITEABLE,
+                            .ecc_strength = 4, .chip = &chip };
+    written = atoi(argv[1]);
+    for (int i = 2; i + 2 < argc; i += 3)
+        for (int j = 0; j < atoi(argv[i + 1]); j++) blocks[atoi(argv[i]) + j] = atoi(argv[i + 2]);
+    mxs_nand_verify_geometry(&mtd, 0x400000);
+    assert(!(mtd.flags & MTD_WRITEABLE) == !!(chip.options & NAND_SKIP_BBTSCAN));
+    printf("state=%s strength=%u %s\n", mxs_nand_geometry, info.bch_geometry.ecc_strength,
+           mtd.flags & MTD_WRITEABLE ? "rw" : "ro");
+    return 0;
+}
 """
 
 MARKBAD = r"""
@@ -97,9 +178,39 @@ class NandTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         cls.addClassCleanup(directory.cleanup)
         work = Path(directory.name)
+        source = patched(work, "mxs_nand.c")
+        start = source.index("#define MXS_NAND_UBI_EC_MAGIC")
+        probe = source[start : source.index("int mxs_nand_init_ctrl(", start)]
+        cls.geometry = build(work, "geometry", STUBS + GEOMETRY + probe + GEOMETRY_MAIN)
         source = patched(work, "nand_base.c")
         marking = function(source, "nand_block_markbad_lowlevel")
         cls.markbad = build(work, "markbad", STUBS + MARKBAD + marking + MARKBAD_MAIN)
+
+    def geometry_of(self, strength, *runs):
+        kinds = {"header": 1, "firmware": 2, "worn": 3}
+        return run(self.geometry, strength, *(a for first, n, kind in runs for a in (first, n, kinds[kind])))
+
+    def test_the_ubi_headers_tell_the_geometry(self):
+        for strength in (4, 18, 8):
+            out = self.geometry_of(strength, (32, 4000, "header"), (8, 1, "firmware"))
+            self.assertIn(f"state=verified bch{strength}/512 by UBI strength={strength} rw", out)
+
+    def test_worn_blocks_among_the_headers_do_not_hide_the_geometry(self):
+        out = self.geometry_of(18, (32, 4000, "header"), (32, 56, "worn"))
+        self.assertIn("state=verified bch18/512 by UBI strength=18 rw", out)
+
+    def test_a_blank_ubi_partition_leaves_it_to_a_u_boot_copy(self):
+        for copy in (8, 20):
+            out = self.geometry_of(18, (copy, 1, "firmware"))
+            self.assertIn("state=verified bch18/512 by U-Boot strength=18 rw", out)
+
+    def test_too_few_headers_leave_it_to_a_u_boot_copy(self):
+        out = self.geometry_of(18, (32, 7, "header"), (20, 1, "firmware"), (8, 1, "worn"))
+        self.assertIn("state=verified bch18/512 by U-Boot strength=18 rw", out)
+
+    def test_a_nand_that_tells_nothing_stays_read_only(self):
+        for runs in ((), ((0, 4096, "worn"),), ((32, 7, "header"),)):
+            self.assertIn("state=unverified: oob 128, bch2-18/512 tried strength=4 ro", self.geometry_of(18, *runs))
 
     def test_a_worn_block_is_bad_once_the_table_on_flash_records_it(self):
         self.assertEqual(run(self.markbad, -5, 0, 1), "0\n")
