@@ -469,7 +469,20 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
                 self.console.command_allow_failure("ubifsumount", seconds(30))?;
                 r
             };
-            if let Some(size) = loaded_size(&loaded) {
+            let size = loaded_size(&loaded);
+            if self.board.chain_fit_load && size.is_none() {
+                // The line stopped short of it, and the next attach fails to
+                // detach UBI under a mounted volume.
+                self.console.command_allow_failure("ubifsumount", seconds(30))?;
+            }
+            if let Some(size) = size.filter(|&size| size >= 8) {
+                // iminfo goes by the size in the FIT, not by what was loaded:
+                // the rest could be an earlier load's.
+                let fit = self.words(fit_addr, 2)?;
+                if fit[1].swap_bytes() as usize > size {
+                    log::info!("{slot}: FIT cut short at {size} bytes; checking fallback");
+                    continue;
+                }
                 let image = if self.board.chain_fit_load {
                     &loaded
                 } else {
@@ -729,14 +742,24 @@ pub(crate) mod tests {
         pub(crate) ubi_reads: HashMap<&'static str, (&'static str, bool)>,
         /// What mounting a UBIFS volume and loading from it print besides.
         pub(crate) ubifs_prints: &'static str,
-        /// The kernel files are empty.
-        pub(crate) empty_kernels: bool,
+        /// How much of root0's kernel file is there, in bytes.
+        pub(crate) kernel_cut: Option<usize>,
+        /// root0's kernel file is missing.
+        pub(crate) no_kernel: bool,
+        pub(crate) mounted: Option<String>,
         /// The latest command failed.
         pub(crate) failed: bool,
         pub(crate) filesize: usize,
         pub(crate) dram: u64,
         pub(crate) lines: Vec<String>,
         pub(crate) loads: usize,
+    }
+
+    /// A FIT of 900 bytes.
+    fn fit() -> Vec<u8> {
+        let mut fit = b"FIT image".repeat(100);
+        fit[..8].copy_from_slice(&[0xd0, 0x0d, 0xfe, 0xed, 0, 0, 0x03, 0x84]);
+        fit
     }
 
     impl Unit {
@@ -823,6 +846,7 @@ pub(crate) mod tests {
                 ["ubifsmount", volume] => {
                     let slot = volume.trim_start_matches("ubi0:");
                     self.failed = !self.bootable.contains(slot);
+                    self.mounted = (!self.failed).then(|| slot.to_string());
                     if self.failed {
                         format!("Error reading superblock on volume '{volume}' errno=-22!\n")
                     } else {
@@ -832,12 +856,22 @@ pub(crate) mod tests {
                 ["echo", text] => format!("{text}\n"),
                 ["ubifsload", ..] => {
                     self.loads += 1;
-                    self.filesize = 0;
-                    if !self.empty_kernels {
-                        self.ram.push((FIT_ADDR, b"FIT image".repeat(100)));
-                        self.filesize = 900;
+                    let first = self.mounted.as_deref() == Some("root0");
+                    if first && self.no_kernel {
+                        self.failed = true;
+                        return "** File not found /boot/kernel_fdt.itb **\n".into();
                     }
+                    let mut fit = fit();
+                    if first {
+                        fit.truncate(self.kernel_cut.unwrap_or(fit.len()));
+                    }
+                    self.filesize = fit.len();
+                    self.ram.push((FIT_ADDR, fit));
                     format!("Loading file '/boot/kernel_fdt.itb' to addr 0x83000000...\n{}Done\n", self.ubifs_prints)
+                }
+                ["ubifsumount"] => {
+                    self.mounted = None;
+                    String::new()
                 }
                 ["ubifsls", _] => "<DIR>\t        32  Wed Nov  5 07:22:11 2025  4.1.15-6.4-8\n".into(),
                 ["printenv", "filesize"] => format!("filesize={:x}\n", self.filesize),
@@ -852,6 +886,7 @@ pub(crate) mod tests {
                     "ubi0: attached mtd2 (name \"ubipart\", size 500 MiB)\n".into()
                 }
                 ["ubi", "detach"] => {
+                    assert_eq!(self.mounted, None, "UBI detached under a mounted volume");
                     self.attached = false;
                     String::new()
                 }
@@ -1114,18 +1149,36 @@ pub(crate) mod tests {
         }
     }
 
-    /// iminfo reports the FIT an earlier load left in RAM.
+    /// The slot chosen on a unit whose FIT an earlier run left in RAM.
+    fn slot_after_an_earlier_run(target: Device, change: fn(&mut Unit)) -> Slot {
+        let unit =
+            Unit { dram: 0x0800_0000, bootable: ["root0".to_string(), "root1".to_string()].into(), ..Unit::default() };
+        let (mut board, unit) = board_for(unit, target);
+        assert_eq!(board.select_slot([Slot::Root0, Slot::Root1]).unwrap(), Slot::Root0);
+        change(&mut unit.borrow_mut());
+        board.select_slot([Slot::Root0, Slot::Root1]).unwrap()
+    }
+
     #[test]
-    fn an_empty_kernel_file_is_not_taken_for_the_fit_in_ram() {
+    fn a_kernel_file_cut_short_is_not_made_whole_by_the_fit_in_ram() {
         for target in [Device::Diamond3, Device::Onyx] {
-            let unit = Unit {
-                dram: 0x0800_0000,
-                bootable: ["root0".to_string()].into(),
-                empty_kernels: true,
-                ..Unit::default()
-            };
-            let (mut board, _) = board_for(unit, target);
-            assert!(board.select_slot([Slot::Root0, Slot::Root1]).is_err());
+            assert_eq!(slot_after_an_earlier_run(target, |unit| unit.kernel_cut = Some(0)), Slot::Root1);
+            assert_eq!(slot_after_an_earlier_run(target, |unit| unit.kernel_cut = Some(4)), Slot::Root1);
+            assert_eq!(slot_after_an_earlier_run(target, |unit| unit.kernel_cut = Some(899)), Slot::Root1);
+            assert_eq!(slot_after_an_earlier_run(target, |unit| unit.kernel_cut = Some(900)), Slot::Root0);
+        }
+    }
+
+    #[test]
+    fn a_slot_without_a_kernel_is_unmounted_before_ubi_is_attached_again() {
+        for target in [Device::Diamond3, Device::Onyx] {
+            let bootable = ["root0".to_string()].into();
+            let unit = Unit { dram: 0x0800_0000, bootable, no_kernel: true, ..Unit::default() };
+            let (mut board, unit) = board_for(unit, target);
+            board.attach_ubi().unwrap();
+            assert!(board.select_slot([Slot::Root1, Slot::Root0]).is_err());
+            assert_eq!(unit.borrow().mounted, None);
+            board.attach_ubi().unwrap();
         }
     }
 
