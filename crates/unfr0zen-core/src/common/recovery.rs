@@ -355,6 +355,9 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
     pub fn attach_ubi(&mut self) -> Result<()> {
         self.console
             .command("setenv mtdparts 'mtdparts=gpmi-nand:4m(boot),500m(ubipart),8m(oopsdata)'", seconds(60))?;
+        // `ubi part` neither scans nor reports an attach while the partition
+        // is attached, as it is when an earlier run left the recovery running.
+        self.console.command("ubi detach", seconds(60))?;
         let response = self.console.command("ubi part ubipart", seconds(90))?;
         if !response.contains("attached mtd") {
             let reason = response.lines().map(str::trim).rfind(|line| line.to_lowercase().contains("error"));
@@ -397,10 +400,17 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
         let mut candidates = Vec::new();
         for volume in ["env0", "env1"] {
             let mut read = || -> Result<Environment> {
-                let response =
-                    self.console.command(&format!("ubi read {ram_base:#x} {volume} 0x10000"), seconds(60))?;
-                if !response.contains(&format!("Read 65536 bytes from volume {volume}")) {
-                    return device("UBI did not return the full environment");
+                let response = self
+                    .console
+                    .command(&format!("ubi read {ram_base:#x} {volume} 0x10000 && printenv filesize"), seconds(60))?;
+                // U-Boot sets filesize once it has read everything; a read
+                // that fails leaves the buffer's earlier contents in place.
+                if !response.lines().any(|line| line.trim() == format!("filesize={ENV_SIZE:x}")) {
+                    let reason = response.lines().map(str::trim).rfind(|line| line.to_lowercase().contains("error"));
+                    return device(format!(
+                        "UBI did not return the full environment: {}",
+                        reason.unwrap_or("no error reported")
+                    ));
                 }
                 let (generation, values) = parse_environment(&self.upload_ram(ENV_SIZE)?)?;
                 let order = boot_order(&values)?;
@@ -724,6 +734,13 @@ pub(crate) mod tests {
         pub(crate) unverified_nand: bool,
         /// `ubi part` cannot attach the UBI partition.
         pub(crate) unattached: bool,
+        /// The UBI partition is attached.
+        pub(crate) attached: bool,
+        /// What `ubi read` prints for a volume, and whether it then fails.
+        pub(crate) ubi_reads: HashMap<&'static str, (&'static str, bool)>,
+        /// The latest command failed.
+        pub(crate) failed: bool,
+        pub(crate) filesize: usize,
         pub(crate) dram: u64,
         pub(crate) lines: Vec<String>,
         pub(crate) loads: usize,
@@ -745,7 +762,15 @@ pub(crate) mod tests {
 
         fn reply(&mut self, line: &str) -> String {
             if line.contains(" && ") {
-                return line.split(" && ").map(|cmd| self.reply(cmd.trim())).collect::<Vec<_>>().join("");
+                let mut replies = String::new();
+                for cmd in line.split(" && ") {
+                    self.failed = false;
+                    replies += &self.reply(cmd.trim());
+                    if self.failed {
+                        break;
+                    }
+                }
+                return replies;
             }
             self.lines.push(line.to_string());
             let words: Vec<&str> = line.split_whitespace().collect();
@@ -753,11 +778,16 @@ pub(crate) mod tests {
             match words.as_slice() {
                 ["ubi", "read", address, volume, length] => {
                     let (address, length) = (hex(address), hex(length) as usize);
-                    let data = self.volumes.get(*volume).cloned().unwrap_or_default();
-                    let mut read = data[..length.min(data.len())].to_vec();
-                    read.resize(length, 0xff);
-                    self.ram.push((address, read));
-                    format!("Read {length} bytes from volume {volume} to {address:08x}\n")
+                    let (printed, fails) = self.ubi_reads.get(volume).copied().unwrap_or_default();
+                    self.failed = fails;
+                    if !fails {
+                        let data = self.volumes.get(*volume).cloned().unwrap_or_default();
+                        let mut read = data[..length.min(data.len())].to_vec();
+                        read.resize(length, 0xff);
+                        self.ram.push((address, read));
+                        self.filesize = length;
+                    }
+                    format!("Read {length} bytes from volume {volume} to {address:08x}\n{printed}")
                 }
                 ["crc32", address, length] => {
                     let crc = crc32fast::hash(&self.peek(hex(address), hex(length) as usize));
@@ -805,16 +835,25 @@ pub(crate) mod tests {
                 ["ubifsload", ..] => {
                     self.loads += 1;
                     self.ram.push((FIT_ADDR, b"FIT image".repeat(100)));
+                    self.filesize = 900;
                     "Loading file '/boot/kernel_fdt.itb' to addr 0x83000000...\nDone\n".into()
                 }
                 ["ubifsls", _] => "<DIR>\t        32  Wed Nov  5 07:22:11 2025  4.1.15-6.4-8\n".into(),
-                ["printenv", "filesize"] => "filesize=384\n".into(),
+                ["printenv", "filesize"] => format!("filesize={:x}\n", self.filesize),
                 ["printenv", "nand_geometry"] if self.unverified_nand => "nand_geometry=unverified\n".into(),
                 ["printenv", "nand_geometry"] => "nand_geometry=verified bch4/512\n".into(),
                 ["ubi", "part", "ubipart"] if self.unattached => {
                     "ubi0 error: process_lvol: both volume tables are corrupted\nUBI init error 22\n".into()
                 }
-                ["ubi", "part", "ubipart"] => "ubi0: attached mtd2 (name \"ubipart\", size 500 MiB)\n".into(),
+                ["ubi", "part", "ubipart"] if self.attached => "UBI partition 'ubipart' already selected\n".into(),
+                ["ubi", "part", "ubipart"] => {
+                    self.attached = true;
+                    "ubi0: attached mtd2 (name \"ubipart\", size 500 MiB)\n".into()
+                }
+                ["ubi", "detach"] => {
+                    self.attached = false;
+                    String::new()
+                }
                 ["iminfo", _] => format!("{}{}", iminfo(10, 11), self.fit_configurations),
                 ["bdinfo"] => {
                     format!("DRAM bank   = 0x00000000\n-> start    = 0x80000000\n-> size     = {:#010x}\n", self.dram)
@@ -920,6 +959,13 @@ pub(crate) mod tests {
         assert!(error.contains("UBI init error 22"), "{error}");
     }
 
+    #[test]
+    fn a_ubi_partition_left_attached_is_attached_again() {
+        let (mut board, _) = board(Unit { attached: true, ..Unit::default() });
+        board.attach_ubi().unwrap();
+        board.attach_ubi().unwrap();
+    }
+
     pub(crate) fn environment(order: (u8, u8), generation: u8) -> Vec<u8> {
         let entries = [
             ("nandboot0".to_string(), "ubifsmount ubi0:root0 && root=ubi0:root0".to_string()),
@@ -985,6 +1031,35 @@ pub(crate) mod tests {
         let (mut board, _) = board(unit);
         let found = board.read_installed_environment().unwrap();
         assert_eq!((found.volume, found.order), ("env1", [Slot::Root1, Slot::Root0]));
+    }
+
+    const ECC_ERROR: &str = "ubi0 error: ubi_io_read: error -74 (ECC error) while reading 65536 bytes from \
+                             PEB 3518:4096, read 65536 bytes\nread err ffffffb6\n";
+
+    #[test]
+    fn an_environment_ubi_cannot_read_is_not_taken_from_the_buffer() {
+        for printed in [ECC_ERROR, "NO MEM\n"] {
+            let mut unit = Unit::default();
+            unit.volumes.insert("env0".into(), environment((0, 1), 60));
+            unit.volumes.insert("env1".into(), environment((0, 1), 59));
+            let (mut board, unit) = board(unit);
+            board.read_installed_environment().unwrap();
+            // The buffer now holds a valid environment.
+            unit.borrow_mut().ubi_reads = [("env0", (printed, true)), ("env1", (printed, true))].into();
+            assert!(board.read_installed_environment().is_err(), "{printed}");
+        }
+    }
+
+    #[test]
+    fn an_environment_read_on_a_retry_is_used() {
+        let mut unit = Unit::default();
+        unit.volumes.insert("env0".into(), environment((0, 1), 60));
+        unit.volumes.insert("env1".into(), environment((1, 0), 61));
+        let retried = "MXS NAND: DMA read error\nubi0 warning: ubi_io_read: error -110 while reading 65536 bytes from \
+                       PEB 3586:4096, read only 0 bytes, retry\n";
+        unit.ubi_reads.insert("env1", (retried, false));
+        let (mut board, _) = board(unit);
+        assert_eq!(board.read_installed_environment().unwrap().volume, "env1");
     }
 
     #[test]
