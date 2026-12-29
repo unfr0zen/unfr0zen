@@ -746,6 +746,8 @@ pub(crate) mod tests {
         pub(crate) unmarkable: bool,
         /// The onyx recovery found no ECC layout that reads the UBI partition.
         pub(crate) unverified_nand: bool,
+        /// The words of the NAND chip's ID still to be read from the GPMI.
+        pub(crate) nand_id: Vec<u32>,
         /// `ubi part` cannot attach the UBI partition.
         pub(crate) unattached: bool,
         /// The UBI partition is attached.
@@ -873,6 +875,9 @@ pub(crate) mod tests {
                     let address = hex(address);
                     let word = u16::from_le_bytes(self.peek(address, 2).try_into().unwrap());
                     format!("{address:08x}: {word:04x}                                     ..\n")
+                }
+                ["md.l", "0x18060a0", "1"] if !self.nand_id.is_empty() => {
+                    format!("018060a0: {:08x}                             ....\n", self.nand_id.remove(0))
                 }
                 ["md.l", address, count] => {
                     let (address, count) = (hex(address), hex(count) as usize);

@@ -57,7 +57,9 @@ fn connect<S: Serial>(console: &mut UBoot<S>) -> Result<()> {
     let start = u64::from(BUFFER);
     check_ram_at(&console.command("bdinfo", seconds(30))?, start, start + CAPACITY as u64)?;
     crate::onyx::display::log_state(console)?;
-    crate::onyx::nand::check_geometry(console)
+    crate::onyx::nand::check_geometry(console)?;
+    crate::onyx::nand::log_chip_id(console);
+    Ok(())
 }
 
 fn before_chainload<S: Serial>(console: &mut UBoot<S>) -> Result<()> {
