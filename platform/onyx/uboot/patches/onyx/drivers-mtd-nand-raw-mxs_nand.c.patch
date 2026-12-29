@@ -1,5 +1,5 @@
 diff --git a/drivers/mtd/nand/raw/mxs_nand.c b/drivers/mtd/nand/raw/mxs_nand.c
-index bfc65b80b13..eae06fa7193 100644
+index bfc65b80b13..799b6acccc0 100644
 --- a/drivers/mtd/nand/raw/mxs_nand.c
 +++ b/drivers/mtd/nand/raw/mxs_nand.c
 @@ -33,6 +33,8 @@
@@ -82,7 +82,7 @@ index bfc65b80b13..eae06fa7193 100644
  
  	return 0;
  }
-@@ -1604,6 +1615,123 @@ int mxs_nand_init_spl(struct nand_chip *nand)
+@@ -1604,6 +1615,137 @@ int mxs_nand_init_spl(struct nand_chip *nand)
  	return 0;
  }
  
@@ -91,8 +91,9 @@ index bfc65b80b13..eae06fa7193 100644
 +/* Erase counter headers a geometry must decode, of the blocks scanned. */
 +#define MXS_NAND_PROBE_HEADERS	8
 +#define MXS_NAND_PROBE_BLOCKS	64
-+/* Pages that fail any geometry: factory bad blocks among those scanned. */
-+#define MXS_NAND_PROBE_FAILURES	2
++/* Where U-Boot's copies may start, after the FCB and DBBT search areas. */
++#define MXS_NAND_PROBE_FIRMWARE	0x100000
++#define MXS_NAND_IVT_OFFSET	0x400
 +
 +static char mxs_nand_geometry[64] = "unchecked";
 +
@@ -101,29 +102,47 @@ index bfc65b80b13..eae06fa7193 100644
 +	return mxs_nand_geometry;
 +}
 +
-+/*
-+ * The first page of the block at @offs: 1 when it decodes cleanly into a
-+ * UBI erase counter header, 0 when it is erased, -1 otherwise.
-+ */
-+static int mxs_nand_probe_block(struct mtd_info *mtd, loff_t offs, u8 *buf)
++static bool mxs_nand_probe_page(struct mtd_info *mtd, loff_t offs, u8 *buf)
 +{
 +	size_t len = 0;
-+	u32 i;
-+	int ret;
++	int ret = mtd_read(mtd, offs, mtd->writesize, &len, buf);
 +
-+	ret = mtd_read(mtd, offs, mtd->writesize, &len, buf);
-+	if ((ret < 0 && ret != -EUCLEAN) || len != mtd->writesize)
-+		return -1;
-+	for (i = 0; i < mtd->writesize && buf[i] == 0xff; i++)
-+		;
-+	if (i == mtd->writesize)
-+		return 0;
-+	if (get_unaligned_be32(buf) != MXS_NAND_UBI_EC_MAGIC)
-+		return -1;
-+	if ((crc32(0, buf, MXS_NAND_UBI_EC_CRC_LEN) ^ 0xffffffff) !=
-+	    get_unaligned_be32(buf + MXS_NAND_UBI_EC_CRC_LEN))
-+		return -1;
-+	return 1;
++	return (!ret || ret == -EUCLEAN) && len == mtd->writesize;
++}
++
++/*
++ * Whether enough blocks from @start decode into a UBI erase counter header.
++ * Blocks that do not are no evidence against the geometry: a worn chip has
++ * unreadable ones, and no other geometry gives a header its CRC.
++ */
++static bool mxs_nand_reads_ubi(struct mtd_info *mtd, loff_t start, u8 *buf)
++{
++	unsigned int block, headers = 0;
++
++	for (block = 0; block < MXS_NAND_PROBE_BLOCKS; block++) {
++		if (!mxs_nand_probe_page(mtd, start + (loff_t)block *
++					 mtd->erasesize, buf) ||
++		    get_unaligned_be32(buf) != MXS_NAND_UBI_EC_MAGIC ||
++		    (crc32(0, buf, MXS_NAND_UBI_EC_CRC_LEN) ^ 0xffffffff) !=
++		    get_unaligned_be32(buf + MXS_NAND_UBI_EC_CRC_LEN))
++			continue;
++		if (++headers == MXS_NAND_PROBE_HEADERS)
++			return true;
++	}
++	return false;
++}
++
++/* Whether a block before @end decodes into the start of a U-Boot copy. */
++static bool mxs_nand_reads_firmware(struct mtd_info *mtd, loff_t end, u8 *buf)
++{
++	loff_t offs;
++
++	for (offs = MXS_NAND_PROBE_FIRMWARE; offs < end; offs += mtd->erasesize)
++		if (mxs_nand_probe_page(mtd, offs, buf) &&
++		    (get_unaligned_le32(buf + MXS_NAND_IVT_OFFSET) &
++		     0xf0ffffff) == 0x402000d1)
++			return true;
++	return false;
 +}
 +
 +static void mxs_nand_use_geometry(struct mtd_info *mtd,
@@ -145,10 +164,11 @@ index bfc65b80b13..eae06fa7193 100644
 + * Keeps the BCH geometry the unit's own system wrote with: the chip's
 + * reported ECC requirement is not always the one its kernel decoded, and a
 + * mismatched layout reads every page as uncorrectable and writes pages the
-+ * system cannot read. Each candidate must decode the UBI partition's erase
-+ * counter headers cleanly. Without one that does, the NAND is left
-+ * read-only and its bad block table untouched, since rebuilding it needs a
-+ * readable one.
++ * system cannot read. The UBI partition's erase counter headers tell; where
++ * no geometry decodes them, as after a restore cut short, the U-Boot copies
++ * do, which the unit's system writes with the same geometry. Without either,
++ * the NAND is left read-only and its bad block table untouched, since
++ * rebuilding it needs a readable one.
 + */
 +static void mxs_nand_verify_geometry(struct mtd_info *mtd, loff_t start)
 +{
@@ -158,38 +178,32 @@ index bfc65b80b13..eae06fa7193 100644
 +	/* The most the OOB holds: the legacy layout. */
 +	const unsigned int most = ((mtd->oobsize - MXS_NAND_METADATA_SIZE) * 8 /
 +				   (13 * (mtd->writesize / SZ_512))) & ~1U;
++	const unsigned int tries = most / 2 + 1;
 +	struct bch_geometry geo;
-+	unsigned int i, strength, block, headers, failures;
++	unsigned int i, strength;
 +	u8 *buf;
 +
 +	buf = malloc(mtd->writesize);
-+	/* The chip's reported layout, then the legacy one, then the rest. */
-+	for (i = 0; buf && i <= most / 2; i++) {
-+		strength = i ? most + 2 - 2 * i : chosen.ecc_strength;
-+		if (i && strength == chosen.ecc_strength)
++	/* Each by the UBI partition, then each by the U-Boot copies. */
++	for (i = 0; buf && i < 2 * tries; i++) {
++		const bool firmware = i >= tries;
++
++		/* The chip's reported layout, the legacy one, the rest. */
++		strength = i % tries ? most + 2 - 2 * (i % tries) :
++				       chosen.ecc_strength;
++		if (i % tries && strength == chosen.ecc_strength)
 +			continue;
 +		geo = chosen;
 +		if (mxs_nand_calc_ecc_layout_by_info(&geo, mtd, strength,
 +						     SZ_512))
 +			continue;
 +		mxs_nand_use_geometry(mtd, &geo);
-+		headers = 0;
-+		failures = 0;
-+		for (block = 0; block < MXS_NAND_PROBE_BLOCKS &&
-+		     headers < MXS_NAND_PROBE_HEADERS &&
-+		     failures <= MXS_NAND_PROBE_FAILURES; block++) {
-+			int found = mxs_nand_probe_block(mtd,
-+				start + (loff_t)block * mtd->erasesize, buf);
-+
-+			headers += found > 0;
-+			failures += found < 0;
-+		}
-+		printf("NAND: BCH%u/512: %u UBI headers, %u unreadable\n",
-+		       geo.ecc_strength, headers, failures);
-+		if (headers >= MXS_NAND_PROBE_HEADERS &&
-+		    failures <= MXS_NAND_PROBE_FAILURES) {
++		if (firmware ? mxs_nand_reads_firmware(mtd, start, buf) :
++			       mxs_nand_reads_ubi(mtd, start, buf)) {
 +			snprintf(mxs_nand_geometry, sizeof(mxs_nand_geometry),
-+				 "verified bch%u/512", geo.ecc_strength);
++				 "verified bch%u/512 by %s", geo.ecc_strength,
++				 firmware ? "U-Boot" : "UBI");
++			printf("NAND: %s\n", mxs_nand_geometry);
 +			free(buf);
 +			return;
 +		}
@@ -200,13 +214,13 @@ index bfc65b80b13..eae06fa7193 100644
 +	nand->options |= NAND_SKIP_BBTSCAN;
 +	snprintf(mxs_nand_geometry, sizeof(mxs_nand_geometry),
 +		 "unverified: oob %u, bch2-%u/512 tried", mtd->oobsize, most);
-+	printf("NAND: no geometry reads the UBI partition; read-only\n");
++	printf("NAND: no geometry reads the UBI partition or U-Boot; read-only\n");
 +}
 +
  int mxs_nand_init_ctrl(struct mxs_nand_info *nand_info)
  {
  	struct mtd_info *mtd;
-@@ -1684,6 +1812,17 @@ int mxs_nand_init_ctrl(struct mxs_nand_info *nand_info)
+@@ -1684,6 +1826,17 @@ int mxs_nand_init_ctrl(struct mxs_nand_info *nand_info)
  		mtd->_block_markbad = mxs_nand_hook_block_markbad;
  	}
  

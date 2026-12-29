@@ -1,7 +1,8 @@
 //! The NAND ECC layout the Onyx recovery U-Boot uses: before registering
 //! the NAND it tries the chip's reported layout and the other BCH strengths
-//! against the UBI partition's erase counter headers, and keeps the one the
-//! unit's own system wrote with. Without one it leaves the NAND read-only.
+//! against the UBI partition's erase counter headers, then against the U-Boot
+//! copies, and keeps the one the unit's own system wrote with. Without one it
+//! leaves the NAND read-only.
 
 use crate::common::recovery::seconds;
 use crate::console::{Serial, UBoot};
@@ -32,7 +33,10 @@ mod tests {
 
     #[test]
     fn reads_the_layout_the_recovery_reports() {
-        assert_eq!(reported("printenv nand_geometry\nnand_geometry=verified bch4/512\n=> "), Some("verified bch4/512"));
+        assert_eq!(
+            reported("printenv nand_geometry\nnand_geometry=verified bch4/512 by UBI\n=> "),
+            Some("verified bch4/512 by UBI")
+        );
         assert_eq!(reported("nand_geometry=unverified\r\n=> "), Some("unverified"));
         assert_eq!(reported("## Error: \"nand_geometry\" not defined\n=> "), None);
     }

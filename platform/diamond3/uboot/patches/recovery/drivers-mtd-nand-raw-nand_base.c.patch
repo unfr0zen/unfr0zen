@@ -1,0 +1,17 @@
+diff --git a/drivers/mtd/nand/raw/nand_base.c b/drivers/mtd/nand/raw/nand_base.c
+index 9eba360d55f..f68cb146ac4 100644
+--- a/drivers/mtd/nand/raw/nand_base.c
++++ b/drivers/mtd/nand/raw/nand_base.c
+@@ -472,7 +472,11 @@ static int nand_block_markbad_lowlevel(struct mtd_info *mtd, loff_t ofs)
+ 	/* Mark block bad in BBT */
+ 	if (chip->bbt) {
+ 		res = nand_markbad_bbt(mtd, ofs);
+-		if (!ret)
++		/*
++		 * A block that no longer programs refuses the marker; the
++		 * table on flash, which the system goes by, records it.
++		 */
++		if (!ret || (chip->bbt_options & NAND_BBT_USE_FLASH))
+ 			ret = res;
+ 	}
+ #endif

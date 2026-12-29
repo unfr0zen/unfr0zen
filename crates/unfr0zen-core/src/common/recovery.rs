@@ -126,6 +126,14 @@ pub fn firmware_version(modules: &str) -> Option<&str> {
     VERSION.captures(modules).and_then(|found| found.get(1).map(|name| name.as_str()))
 }
 
+/// What `printenv filesize` reports after a load: U-Boot sets it once the
+/// load is complete. None for an empty file, which leaves RAM as it was.
+fn loaded_size(response: &str) -> Option<usize> {
+    static SIZE: LazyLock<Regex> = LazyLock::new(|| regex(r"(?m)^filesize=([0-9a-fA-F]+)\s*$"));
+    let size = usize::from_str_radix(&SIZE.captures(response)?[1], 16).ok()?;
+    (size > 0).then_some(size)
+}
+
 pub fn parse_crc(response: &str) -> Option<u32> {
     static CRC: LazyLock<Regex> = LazyLock::new(|| regex(r"==> ([0-9a-fA-F]{8})"));
     CRC.captures(response).map(|c| u32::from_str_radix(&c[1], 16).unwrap())
@@ -294,8 +302,7 @@ pub struct Board<S: Serial> {
     /// Loads and checks the slot's FIT in one command line.
     pub chain_fit_load: bool,
     /// The FIT configuration bootm selects for the model, from iminfo's
-    /// report. Without it, the model's own, and iminfo only for a FIT not
-    /// verified before.
+    /// report. Without it, the model's own.
     pub fit_configuration: Option<FitConfiguration>,
     /// Hands the hardware back to the stock U-Boot before the chainload.
     pub before_chainload: fn(&mut UBoot<S>) -> Result<()>,
@@ -355,6 +362,9 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
     pub fn attach_ubi(&mut self) -> Result<()> {
         self.console
             .command("setenv mtdparts 'mtdparts=gpmi-nand:4m(boot),500m(ubipart),8m(oopsdata)'", seconds(60))?;
+        // `ubi part` neither scans nor reports an attach while the partition
+        // is attached, as it is when an earlier run left the recovery running.
+        self.console.command("ubi detach", seconds(60))?;
         let response = self.console.command("ubi part ubipart", seconds(90))?;
         if !response.contains("attached mtd") {
             let reason = response.lines().map(str::trim).rfind(|line| line.to_lowercase().contains("error"));
@@ -397,10 +407,19 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
         let mut candidates = Vec::new();
         for volume in ["env0", "env1"] {
             let mut read = || -> Result<Environment> {
-                let response =
-                    self.console.command(&format!("ubi read {ram_base:#x} {volume} 0x10000"), seconds(60))?;
-                if !response.contains(&format!("Read 65536 bytes from volume {volume}")) {
-                    return device("UBI did not return the full environment");
+                // The echo ends a line some failures leave open, as the prompt
+                // is recognized only at the start of one.
+                let response = self.console.command(
+                    &format!("ubi read {ram_base:#x} {volume} 0x10000 && printenv filesize; echo"),
+                    seconds(60),
+                )?;
+                // A read that fails leaves the buffer's earlier contents in place.
+                if loaded_size(&response) != Some(ENV_SIZE) {
+                    let reason = response.lines().map(str::trim).rfind(|line| line.to_lowercase().contains("error"));
+                    return device(format!(
+                        "UBI did not return the full environment: {}",
+                        reason.unwrap_or("no error reported")
+                    ));
                 }
                 let (generation, values) = parse_environment(&self.upload_ram(ENV_SIZE)?)?;
                 let order = boot_order(&values)?;
@@ -425,9 +444,11 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
     pub fn select_slot(&mut self, order: [Slot; 2]) -> Result<Slot> {
         let fit_addr = self.fit_address();
         for slot in order {
-            let mounted = self.console.command_allow_failure(&format!("ubifsmount ubi0:{slot}"), seconds(60))?;
-            let lower = mounted.to_lowercase();
-            if ["error", "fail", "not found"].iter().any(|word| lower.contains(word)) {
+            // By the commands' results: NAND reads that succeed on a retry
+            // print errors too.
+            let mounted =
+                self.console.command_allow_failure(&format!("ubifsmount ubi0:{slot} && echo mounted"), seconds(60))?;
+            if !mounted.lines().any(|line| line.trim() == "mounted") {
                 log::info!("{slot}: UBIFS mount failed; checking fallback");
                 continue;
             }
@@ -439,24 +460,29 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
                 }
                 self.firmware = Some(found.to_string());
             }
+            let load = format!("ubifsload {fit_addr:#x} /boot/kernel_fdt.itb && printenv filesize");
             let loaded = if self.board.chain_fit_load {
-                self.console.command_allow_failure(
-                    &format!("ubifsload {fit_addr:#x} /boot/kernel_fdt.itb && ubifsumount && iminfo {fit_addr:#x}"),
-                    seconds(60),
-                )?
+                self.console
+                    .command_allow_failure(&format!("{load} && ubifsumount && iminfo {fit_addr:#x}"), seconds(60))?
             } else {
-                let r = self
-                    .console
-                    .command_allow_failure(&format!("ubifsload {fit_addr:#x} /boot/kernel_fdt.itb"), seconds(60))?;
+                let r = self.console.command_allow_failure(&load, seconds(60))?;
                 self.console.command_allow_failure("ubifsumount", seconds(30))?;
                 r
             };
-            let lower = loaded.to_lowercase();
-            if loaded.contains("Loading file '/boot/kernel_fdt.itb'")
-                && loaded.contains("Done")
-                && !lower.contains("error")
-                && !lower.contains("fail")
-            {
+            let size = loaded_size(&loaded);
+            if self.board.chain_fit_load && size.is_none() {
+                // The line stopped short of it, and the next attach fails to
+                // detach UBI under a mounted volume.
+                self.console.command_allow_failure("ubifsumount", seconds(30))?;
+            }
+            if let Some(size) = size.filter(|&size| size >= 8) {
+                // iminfo goes by the size in the FIT, not by what was loaded:
+                // the rest could be an earlier load's.
+                let fit = self.words(fit_addr, 2)?;
+                if fit[1].swap_bytes() as usize > size {
+                    log::info!("{slot}: FIT cut short at {size} bytes; checking fallback");
+                    continue;
+                }
                 let image = if self.board.chain_fit_load {
                     &loaded
                 } else {
@@ -465,7 +491,6 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
                 if verified_fit(image) {
                     // What boot_initramfs checks the FIT against, instead of
                     // loading and hashing it again.
-                    let size = self.loaded_size()?;
                     self.fit = Some((slot, size, self.checked_crc(fit_addr, size)?));
                     log::info!("Selected {slot}: first bootable volume in stock boot order");
                     return Ok(slot);
@@ -475,15 +500,6 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
         }
         let firmware = self.firmware.as_deref().map(|firmware| format!(" (firmware {firmware})")).unwrap_or_default();
         device(format!("neither root0 nor root1 has a verified bootable FIT{firmware}"))
-    }
-
-    /// The size of the file the last ubifsload loaded.
-    fn loaded_size(&mut self) -> Result<usize> {
-        static SIZE: LazyLock<Regex> = LazyLock::new(|| regex(r"filesize=([0-9a-fA-F]+)"));
-        let response = self.console.command("printenv filesize", seconds(10))?;
-        SIZE.captures(&response)
-            .and_then(|c| usize::from_str_radix(&c[1], 16).ok())
-            .map_or_else(|| device("U-Boot did not report the loaded file's size"), Ok)
     }
 
     /// Puts data in the fastboot buffer and checks it there: (length, CRC32).
@@ -501,8 +517,9 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
         Ok((data.len(), expected))
     }
 
-    /// Boots the slot's own verified FIT with the initramfs stage() put at
-    /// ram_base and checked there; nothing writes that RAM in between.
+    /// Boots the slot's FIT, verified by select_slot, with the initramfs
+    /// stage() put at ram_base and checked there; nothing writes that RAM in
+    /// between.
     pub fn boot_initramfs(mut self, slot: Slot, environment: &Environment, length: usize) -> Result<()> {
         let ram_base = self.buffer_address();
         let fit_addr = self.fit_address();
@@ -520,24 +537,17 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
                     return device(format!("{slot} FIT changed in RAM since it was verified"));
                 }
             }
-            _ => {
-                self.console.command(&format!("ubifsmount ubi0:{slot}"), seconds(60))?;
-                self.console.command(&format!("ubifsload {fit_addr:#x} /boot/kernel_fdt.itb"), seconds(60))?;
-                self.console.command("ubifsumount", seconds(30))?;
-            }
+            _ => return device(format!("{slot} FIT was not verified before boot")),
         }
-        let configuration = self.board.fit_configuration;
-        let config = if configuration.is_some() || !self.fit.is_some_and(|(verified, _, _)| verified == slot) {
-            let report = self.console.command_allow_failure(&format!("iminfo {fit_addr:#x}"), seconds(30))?;
-            if !verified_fit(&report) {
-                return device(format!("{slot} FIT failed verification before boot"));
+        let config = match self.board.fit_configuration {
+            Some(configuration) => {
+                let report = self.console.command_allow_failure(&format!("iminfo {fit_addr:#x}"), seconds(30))?;
+                if !verified_fit(&report) {
+                    return device(format!("{slot} FIT failed verification before boot"));
+                }
+                configuration(&report, model)?
             }
-            match configuration {
-                Some(configuration) => configuration(&report, model)?,
-                None => Some(model),
-            }
-        } else {
-            Some(model)
+            None => Some(model),
         };
         let fit = config.map_or_else(|| format!("{fit_addr:#x}"), |name| format!("{fit_addr:#x}#{name}"));
         // Boot the initramfs where it is: it already lies in the checked DRAM.
@@ -720,16 +730,76 @@ pub(crate) mod tests {
         pub(crate) flaky_reads: usize,
         /// `nand write` flips a bit on its way to NAND.
         pub(crate) corrupt_writes: bool,
+        /// Worn blocks: what fails on them and how many more times.
+        pub(crate) worn: BTreeMap<u32, (Wear, usize)>,
+        /// The blocks marked bad.
+        pub(crate) marked: BTreeSet<u32>,
+        /// `nand markbad` fails.
+        pub(crate) unmarkable: bool,
         /// The onyx recovery found no ECC layout that reads the UBI partition.
         pub(crate) unverified_nand: bool,
         /// `ubi part` cannot attach the UBI partition.
         pub(crate) unattached: bool,
+        /// The UBI partition is attached.
+        pub(crate) attached: bool,
+        /// What `ubi read` prints for a volume, and whether it then fails.
+        pub(crate) ubi_reads: HashMap<&'static str, (&'static str, bool)>,
+        /// What mounting a UBIFS volume and loading from it print besides.
+        pub(crate) ubifs_prints: &'static str,
+        /// How much of root0's kernel file is there, in bytes.
+        pub(crate) kernel_cut: Option<usize>,
+        /// root0's kernel file is missing.
+        pub(crate) no_kernel: bool,
+        pub(crate) mounted: Option<String>,
+        /// The latest command failed.
+        pub(crate) failed: bool,
+        pub(crate) filesize: usize,
         pub(crate) dram: u64,
         pub(crate) lines: Vec<String>,
         pub(crate) loads: usize,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Wear {
+        Erase,
+        Program,
+        Read,
+    }
+
+    pub(crate) const FAULT: usize = usize::MAX;
+
+    /// A FIT of 900 bytes.
+    fn fit() -> Vec<u8> {
+        let mut fit = b"FIT image".repeat(100);
+        fit[..8].copy_from_slice(&[0xd0, 0x0d, 0xfe, 0xed, 0, 0, 0x03, 0x84]);
+        fit
+    }
+
     impl Unit {
+        /// Whether an operation on `offset..offset + length` meets a block worn
+        /// so, and the first such block.
+        fn wears(&mut self, offset: u32, length: u32, wear: Wear) -> Option<u32> {
+            let (&block, (_, left)) = self.worn.iter_mut().find(|(&block, (kind, left))| {
+                block < offset + length && offset <= block && *kind == wear && *left > 0
+            })?;
+            if *left != FAULT {
+                *left -= 1;
+            }
+            Some(block)
+        }
+
+        fn nand_at(&self, offset: u32, length: usize) -> Vec<u8> {
+            let mut read = vec![0xff; length];
+            for (&start, data) in &self.nand {
+                let (from, to) = (start.max(offset), (start + data.len() as u32).min(offset + length as u32));
+                if from < to {
+                    read[(from - offset) as usize..(to - offset) as usize]
+                        .copy_from_slice(&data[(from - start) as usize..(to - start) as usize]);
+                }
+            }
+            read
+        }
+
         fn peek(&self, address: u32, length: usize) -> Vec<u8> {
             (0..length as u32)
                 .map(|i| {
@@ -744,8 +814,19 @@ pub(crate) mod tests {
         }
 
         fn reply(&mut self, line: &str) -> String {
+            if let Some(line) = line.strip_suffix("; echo") {
+                return self.reply(line) + "\n";
+            }
             if line.contains(" && ") {
-                return line.split(" && ").map(|cmd| self.reply(cmd.trim())).collect::<Vec<_>>().join("");
+                let mut replies = String::new();
+                for cmd in line.split(" && ") {
+                    self.failed = false;
+                    replies += &self.reply(cmd.trim());
+                    if self.failed {
+                        break;
+                    }
+                }
+                return replies;
             }
             self.lines.push(line.to_string());
             let words: Vec<&str> = line.split_whitespace().collect();
@@ -753,11 +834,16 @@ pub(crate) mod tests {
             match words.as_slice() {
                 ["ubi", "read", address, volume, length] => {
                     let (address, length) = (hex(address), hex(length) as usize);
-                    let data = self.volumes.get(*volume).cloned().unwrap_or_default();
-                    let mut read = data[..length.min(data.len())].to_vec();
-                    read.resize(length, 0xff);
-                    self.ram.push((address, read));
-                    format!("Read {length} bytes from volume {volume} to {address:08x}\n")
+                    let (printed, fails) = self.ubi_reads.get(volume).copied().unwrap_or_default();
+                    self.failed = fails;
+                    if !fails {
+                        let data = self.volumes.get(*volume).cloned().unwrap_or_default();
+                        let mut read = data[..length.min(data.len())].to_vec();
+                        read.resize(length, 0xff);
+                        self.ram.push((address, read));
+                        self.filesize = length;
+                    }
+                    format!("Read {length} bytes from volume {volume} to {address:08x}\n{printed}")
                 }
                 ["crc32", address, length] => {
                     let crc = crc32fast::hash(&self.peek(hex(address), hex(length) as usize));
@@ -796,25 +882,51 @@ pub(crate) mod tests {
                 }
                 ["ubifsmount", volume] => {
                     let slot = volume.trim_start_matches("ubi0:");
-                    if self.bootable.contains(slot) {
-                        "UBIFS mounted\n".into()
+                    self.failed = !self.bootable.contains(slot);
+                    self.mounted = (!self.failed).then(|| slot.to_string());
+                    if self.failed {
+                        format!("Error reading superblock on volume '{volume}' errno=-22!\n")
                     } else {
-                        "UBIFS error (ubi0:0)\n".into()
+                        self.ubifs_prints.into()
                     }
                 }
+                ["echo", text] => format!("{text}\n"),
                 ["ubifsload", ..] => {
                     self.loads += 1;
-                    self.ram.push((FIT_ADDR, b"FIT image".repeat(100)));
-                    "Loading file '/boot/kernel_fdt.itb' to addr 0x83000000...\nDone\n".into()
+                    let first = self.mounted.as_deref() == Some("root0");
+                    if first && self.no_kernel {
+                        self.failed = true;
+                        return "** File not found /boot/kernel_fdt.itb **\n".into();
+                    }
+                    let mut fit = fit();
+                    if first {
+                        fit.truncate(self.kernel_cut.unwrap_or(fit.len()));
+                    }
+                    self.filesize = fit.len();
+                    self.ram.push((FIT_ADDR, fit));
+                    format!("Loading file '/boot/kernel_fdt.itb' to addr 0x83000000...\n{}Done\n", self.ubifs_prints)
+                }
+                ["ubifsumount"] => {
+                    self.mounted = None;
+                    String::new()
                 }
                 ["ubifsls", _] => "<DIR>\t        32  Wed Nov  5 07:22:11 2025  4.1.15-6.4-8\n".into(),
-                ["printenv", "filesize"] => "filesize=384\n".into(),
+                ["printenv", "filesize"] => format!("filesize={:x}\n", self.filesize),
                 ["printenv", "nand_geometry"] if self.unverified_nand => "nand_geometry=unverified\n".into(),
                 ["printenv", "nand_geometry"] => "nand_geometry=verified bch4/512\n".into(),
                 ["ubi", "part", "ubipart"] if self.unattached => {
                     "ubi0 error: process_lvol: both volume tables are corrupted\nUBI init error 22\n".into()
                 }
-                ["ubi", "part", "ubipart"] => "ubi0: attached mtd2 (name \"ubipart\", size 500 MiB)\n".into(),
+                ["ubi", "part", "ubipart"] if self.attached => "UBI partition 'ubipart' already selected\n".into(),
+                ["ubi", "part", "ubipart"] => {
+                    self.attached = true;
+                    "ubi0: attached mtd2 (name \"ubipart\", size 500 MiB)\n".into()
+                }
+                ["ubi", "detach"] => {
+                    assert_eq!(self.mounted, None, "UBI detached under a mounted volume");
+                    self.attached = false;
+                    String::new()
+                }
                 ["iminfo", _] => format!("{}{}", iminfo(10, 11), self.fit_configurations),
                 ["bdinfo"] => {
                     format!("DRAM bank   = 0x00000000\n-> start    = 0x80000000\n-> size     = {:#010x}\n", self.dram)
@@ -830,13 +942,15 @@ pub(crate) mod tests {
                 }
                 ["nand", "read", address, offset, length] => {
                     let (address, offset, length) = (hex(address), hex(offset), hex(length) as usize);
-                    let mut data = self.nand.get(&offset).cloned().unwrap_or_default();
-                    data.resize(length, 0xff);
-                    self.ram.push((address, data));
+                    self.ram.push((address, self.nand_at(offset, length)));
                     let end = offset + length as u32;
                     let flaky = self.flaky_reads > 0;
                     self.flaky_reads = self.flaky_reads.saturating_sub(1);
-                    if self.ecc_errors || flaky || self.uncorrectable.iter().any(|&b| b < end && offset < b + 0x2_0000)
+                    let worn = self.wears(offset, length as u32, Wear::Read).is_some();
+                    if self.ecc_errors
+                        || flaky
+                        || worn
+                        || self.uncorrectable.iter().any(|&b| b < end && offset < b + 0x2_0000)
                     {
                         return format!(
                             "\nNAND read: device 0 offset {offset:#x}, size {length:#x}\n\
@@ -850,15 +964,31 @@ pub(crate) mod tests {
                     String::new()
                 }
                 ["nand", "erase", offset, length] => {
-                    self.nand.remove(&hex(offset));
-                    format!("\nNAND erase: device 0 offset {offset}, size {length}\nErasing at {offset} -- 100% complete.\nOK\n")
+                    let (at, size) = (hex(offset), hex(length));
+                    let worn = self.wears(at, size, Wear::Erase);
+                    self.nand.retain(|block, _| !(at..at + size).contains(block) || worn == Some(*block));
+                    let failure = if worn.is_some() { "\nnand0: MTD Erase failure: -5\n" } else { "" };
+                    format!("\nNAND erase: device 0 offset {offset}, size {length}\n{failure}\nOK\n")
+                }
+                ["nand", "markbad", offset] if self.unmarkable => {
+                    format!("block {:#010x} NOT marked as bad! ERROR -5\n", hex(offset))
+                }
+                ["nand", "markbad", offset] => {
+                    self.marked.insert(hex(offset));
+                    format!("block {:#010x} successfully marked as bad\n", hex(offset))
                 }
                 ["nand", "write.trimffs", address, offset, length] => {
+                    if let Some(block) = self.wears(hex(offset), hex(length), Wear::Program) {
+                        let end = block + 0x2_0000;
+                        return format!("NAND write to offset {end:x} failed -5\n 0 bytes written: ERROR\n");
+                    }
                     let mut data = self.peek(hex(address), hex(length) as usize);
                     if self.corrupt_writes {
                         data[0] ^= 1;
                     }
-                    self.nand.insert(hex(offset), data);
+                    for (i, block) in data.chunks(0x2_0000).enumerate() {
+                        self.nand.insert(hex(offset) + i as u32 * 0x2_0000, block.to_vec());
+                    }
                     format!(
                         "\nNAND write: device 0 offset {offset}, size {length}\n {} bytes written: OK\n",
                         hex(length)
@@ -918,6 +1048,13 @@ pub(crate) mod tests {
         let (mut board, _) = board(Unit { unattached: true, ..Unit::default() });
         let error = board.attach_ubi().unwrap_err().to_string();
         assert!(error.contains("UBI init error 22"), "{error}");
+    }
+
+    #[test]
+    fn a_ubi_partition_left_attached_is_attached_again() {
+        let (mut board, _) = board(Unit { attached: true, ..Unit::default() });
+        board.attach_ubi().unwrap();
+        board.attach_ubi().unwrap();
     }
 
     pub(crate) fn environment(order: (u8, u8), generation: u8) -> Vec<u8> {
@@ -987,6 +1124,46 @@ pub(crate) mod tests {
         assert_eq!((found.volume, found.order), ("env1", [Slot::Root1, Slot::Root0]));
     }
 
+    const ECC_ERROR: &str = "ubi0 error: ubi_io_read: error -74 (ECC error) while reading 65536 bytes from \
+                             PEB 3518:4096, read 65536 bytes\nread err ffffffb6\n";
+
+    #[test]
+    fn an_environment_ubi_cannot_read_is_not_taken_from_the_buffer() {
+        for printed in [ECC_ERROR, "NO MEM\n"] {
+            let mut unit = Unit::default();
+            unit.volumes.insert("env0".into(), environment((0, 1), 60));
+            unit.volumes.insert("env1".into(), environment((0, 1), 59));
+            let (mut board, unit) = board(unit);
+            board.read_installed_environment().unwrap();
+            // The buffer now holds a valid environment.
+            unit.borrow_mut().ubi_reads = [("env0", (printed, true)), ("env1", (printed, true))].into();
+            assert!(board.read_installed_environment().is_err(), "{printed}");
+        }
+    }
+
+    #[test]
+    fn an_environment_left_mid_update_does_not_hold_up_the_other_copy() {
+        let mut unit = Unit::default();
+        unit.volumes.insert("env1".into(), environment((1, 0), 61));
+        unit.ubi_reads.insert("env0", ("damaged volume, update marker is set", true));
+        let (mut board, _) = board(unit);
+        let started = std::time::Instant::now();
+        assert_eq!(board.read_installed_environment().unwrap().volume, "env1");
+        assert!(started.elapsed() < seconds(10));
+    }
+
+    #[test]
+    fn an_environment_read_on_a_retry_is_used() {
+        let mut unit = Unit::default();
+        unit.volumes.insert("env0".into(), environment((0, 1), 60));
+        unit.volumes.insert("env1".into(), environment((1, 0), 61));
+        let retried = "MXS NAND: DMA read error\nubi0 warning: ubi_io_read: error -110 while reading 65536 bytes from \
+                       PEB 3586:4096, read only 0 bytes, retry\n";
+        unit.ubi_reads.insert("env1", (retried, false));
+        let (mut board, _) = board(unit);
+        assert_eq!(board.read_installed_environment().unwrap().volume, "env1");
+    }
+
     #[test]
     fn a_corrupt_upload_is_refused() {
         let mut unit = Unit { corrupt_uploads: true, ..Unit::default() };
@@ -1006,6 +1183,65 @@ pub(crate) mod tests {
         unit.borrow_mut().bootable.clear();
         let error = board.select_slot([Slot::Root0, Slot::Root1]).err().unwrap().to_string();
         assert!(error.contains("firmware 6.4-8"), "{error}");
+    }
+
+    #[test]
+    fn a_slot_read_on_a_retry_is_not_passed_over() {
+        for target in [Device::Diamond3, Device::Onyx] {
+            let unit = Unit {
+                dram: 0x0800_0000,
+                bootable: ["root0".to_string(), "root1".to_string()].into(),
+                ubifs_prints: "MXS NAND: DMA read error\n",
+                ..Unit::default()
+            };
+            let (mut board, _) = board_for(unit, target);
+            assert_eq!(board.select_slot([Slot::Root1, Slot::Root0]).unwrap(), Slot::Root1);
+        }
+    }
+
+    /// The slot chosen on a unit whose FIT an earlier run left in RAM.
+    fn slot_after_an_earlier_run(target: Device, change: fn(&mut Unit)) -> Slot {
+        let unit =
+            Unit { dram: 0x0800_0000, bootable: ["root0".to_string(), "root1".to_string()].into(), ..Unit::default() };
+        let (mut board, unit) = board_for(unit, target);
+        assert_eq!(board.select_slot([Slot::Root0, Slot::Root1]).unwrap(), Slot::Root0);
+        change(&mut unit.borrow_mut());
+        board.select_slot([Slot::Root0, Slot::Root1]).unwrap()
+    }
+
+    #[test]
+    fn a_kernel_file_cut_short_is_not_made_whole_by_the_fit_in_ram() {
+        for target in [Device::Diamond3, Device::Onyx] {
+            assert_eq!(slot_after_an_earlier_run(target, |unit| unit.kernel_cut = Some(0)), Slot::Root1);
+            assert_eq!(slot_after_an_earlier_run(target, |unit| unit.kernel_cut = Some(4)), Slot::Root1);
+            assert_eq!(slot_after_an_earlier_run(target, |unit| unit.kernel_cut = Some(899)), Slot::Root1);
+            assert_eq!(slot_after_an_earlier_run(target, |unit| unit.kernel_cut = Some(900)), Slot::Root0);
+        }
+    }
+
+    #[test]
+    fn a_slot_without_a_kernel_is_unmounted_before_ubi_is_attached_again() {
+        for target in [Device::Diamond3, Device::Onyx] {
+            let bootable = ["root0".to_string()].into();
+            let unit = Unit { dram: 0x0800_0000, bootable, no_kernel: true, ..Unit::default() };
+            let (mut board, unit) = board_for(unit, target);
+            board.attach_ubi().unwrap();
+            assert!(board.select_slot([Slot::Root1, Slot::Root0]).is_err());
+            assert_eq!(unit.borrow().mounted, None);
+            board.attach_ubi().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_slot_whose_fit_was_not_verified_is_not_booted() {
+        let unit =
+            Unit { dram: 0x2000_0000, bootable: ["root0".to_string(), "root1".to_string()].into(), ..Unit::default() };
+        let (mut board, unit) = board(unit);
+        board.select_slot([Slot::Root1, Slot::Root0]).unwrap();
+        let (length, _) = board.stage(&[7u8; 0x1234]).unwrap();
+        let error = board.boot_initramfs(Slot::Root0, &installed_environment(), length).unwrap_err();
+        assert!(error.to_string().contains("not verified"), "{error}");
+        assert!(!unit.borrow().lines.iter().any(|l| l.contains("bootm")));
     }
 
     #[test]
@@ -1078,6 +1314,7 @@ pub(crate) mod tests {
     fn boot_line_carries_the_initramfs_and_powers_down_usb() {
         let unit = Unit { dram: 0x2000_0000, bootable: ["root0".to_string()].into(), ..Unit::default() };
         let (mut board, unit) = board(unit);
+        board.select_slot([Slot::Root0, Slot::Root1]).unwrap();
         let (length, _) = board.stage(&[7u8; 0x1234]).unwrap();
         board.boot_initramfs(Slot::Root0, &installed_environment(), length).unwrap();
         let lines = &unit.borrow().lines;
