@@ -1,5 +1,5 @@
 diff --git a/arch/arm/dts/imx6sx-14x14-val.dts b/arch/arm/dts/imx6sx-14x14-val.dts
-index 527ee558d94..9d39010e066 100644
+index 527ee558d94..d2c014e91cd 100644
 --- a/arch/arm/dts/imx6sx-14x14-val.dts
 +++ b/arch/arm/dts/imx6sx-14x14-val.dts
 @@ -229,9 +229,9 @@
@@ -10,7 +10,7 @@ index 527ee558d94..9d39010e066 100644
 -	nand-on-flash-bbt;
 -	fsl,use-minimum-ecc;
 +	status = "okay";
-+	/* Recovery: use an in-memory BBT; never create one on flash. */
++	/* Recovery: mxs_nand.c uses a BBT found on flash and never creates one. */
 +	/* Stock Nest NAND uses legacy BCH18/512, not minimum BCH4. */
  };
  

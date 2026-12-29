@@ -1,14 +1,67 @@
 diff --git a/drivers/mtd/nand/raw/mxs_nand.c b/drivers/mtd/nand/raw/mxs_nand.c
-index bfc65b80b13..3f5174888e7 100644
+index bfc65b80b13..c7afb985ad6 100644
 --- a/drivers/mtd/nand/raw/mxs_nand.c
 +++ b/drivers/mtd/nand/raw/mxs_nand.c
-@@ -1684,6 +1684,10 @@ int mxs_nand_init_ctrl(struct mxs_nand_info *nand_info)
+@@ -1604,10 +1604,50 @@ int mxs_nand_init_spl(struct nand_chip *nand)
+ 	return 0;
+ }
+ 
++static bool mxs_nand_probe_page(struct mtd_info *mtd, loff_t offs, u8 *buf)
++{
++	size_t len = 0;
++	int ret = mtd_read(mtd, offs, mtd->writesize, &len, buf);
++
++	return (!ret || ret == -EUCLEAN) && len == mtd->writesize;
++}
++
++/* Whether a copy of the system's bad block table, in the last blocks, reads. */
++static bool mxs_nand_reads_bbt(struct mtd_info *mtd, u8 *buf)
++{
++	unsigned int block;
++
++	for (block = 1; block <= NAND_BBT_SCAN_MAXBLOCKS; block++)
++		if (mxs_nand_probe_page(mtd, mtd->size - (loff_t)block *
++					mtd->erasesize, buf) &&
++		    (!memcmp(buf, "Bbt0", 4) || !memcmp(buf, "1tbB", 4)))
++			return true;
++	return false;
++}
++
++/*
++ * Goes by the system's bad block table, which lists blocks that no longer
++ * take a marker. Where none reads, one is kept in memory: the system creates
++ * its own from the markers, and one written here could take the place of a
++ * table this geometry does not read.
++ */
++static bool mxs_nand_use_bbt(struct mtd_info *mtd)
++{
++	u8 *buf = malloc(mtd->writesize);
++	const bool found = buf && mxs_nand_reads_bbt(mtd, buf);
++
++	free(buf);
++	if (found)
++		mtd_to_nand(mtd)->bbt_options |= NAND_BBT_USE_FLASH |
++						 NAND_BBT_NO_OOB;
++	return found;
++}
++
+ int mxs_nand_init_ctrl(struct mxs_nand_info *nand_info)
+ {
+ 	struct mtd_info *mtd;
+ 	struct nand_chip *nand;
++	bool on_flash;
+ 	int err;
+ 
+ 	nand = &nand_info->chip;
+@@ -1684,6 +1724,12 @@ int mxs_nand_init_ctrl(struct mxs_nand_info *nand_info)
  		mtd->_block_markbad = mxs_nand_hook_block_markbad;
  	}
  
++	on_flash = mxs_nand_use_bbt(mtd);
 +	/* Report the ECC layout used for recovery reads and writes. */
-+	printf("Recovery NAND: RW, BCH%u/%u\n",
-+	       nand->ecc.strength, nand->ecc.size);
++	printf("Recovery NAND: RW, BCH%u/%u, bad block table %s\n",
++	       nand->ecc.strength, nand->ecc.size,
++	       on_flash ? "on flash" : "in memory");
 +
  	err = nand_register(0, mtd);
  	if (err)
