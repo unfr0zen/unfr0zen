@@ -21,6 +21,8 @@ pub struct Entry {
     pub taken: String,
     /// The SHA-256 in the sidecar beside it, when there is one.
     pub checksum: Option<String>,
+    /// Too much of the NAND was unreadable when it was taken.
+    pub damaged: bool,
 }
 
 impl Entry {
@@ -106,6 +108,7 @@ pub fn scan(dir: &Path) -> Vec<Entry> {
                 checksum: std::fs::read_to_string(nand::checksum_path(&path))
                     .ok()
                     .and_then(|text| text.split_whitespace().next().map(str::to_string)),
+                damaged: nand::is_damaged(&path),
                 path,
                 size: metadata.len(),
                 device: Some(device),
