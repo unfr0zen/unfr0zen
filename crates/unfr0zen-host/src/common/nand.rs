@@ -20,10 +20,10 @@
 //! cannot capture, and the last four blocks, which hold this chip's own bad
 //! block table. The current FCB is kept when it points at the image's U-Boot
 //! copies; otherwise the FCB and DBBT are regenerated from the copies' IVTs.
-//! This chip's bad blocks are skipped, those a Thermostat E turns out to have
-//! under the restore marked bad first, and what the image holds there goes
-//! elsewhere or is done without: `unfr0zen_core::common::restore`. A verify
-//! then finds the moved blocks differ.
+//! This chip's bad blocks are skipped, those that fail under the restore
+//! marked bad first, and what the image holds there goes elsewhere or is done
+//! without: `unfr0zen_core::common::restore`. A verify then finds the moved
+//! blocks differ.
 
 use std::fs::{self, File};
 use std::io;
@@ -32,7 +32,7 @@ use std::path::Path;
 use unfr0zen_core::common::restore::Restore;
 pub use unfr0zen_core::diamond3::nand::NAND_SIZE;
 use unfr0zen_core::diamond3::nand::{
-    chunks_with_limit, fcb_matches, image_firmware, restore_chunks, BLOCK, BOOT_CONTROL, BOOT_SIZE,
+    chunks_with_limit, fcb_matches, image_firmware, restore_chunks, BBT_AREA, BLOCK, BOOT_CONTROL, BOOT_SIZE,
 };
 use unfr0zen_core::shell::sha256_hex;
 use unfr0zen_core::Result;
@@ -144,11 +144,10 @@ pub(crate) fn run(
 /// The chip's bad blocks, as recovery U-Boot reads them, reported.
 fn bad_blocks(progress: &mut dyn Progress, board: &mut Board) -> Result<Vec<u32>> {
     let bad = stage(progress, "Check for bad blocks", || board.bad_blocks())?;
-    if bad.is_empty() {
-        progress.status("NAND has no bad blocks");
-    } else {
-        log::info!("Bad blocks: {bad:#x?}");
-        progress.status(&format!("NAND has {} bad blocks; they are skipped and kept as erased", bad.len()));
+    log::info!("Bad blocks, the bad block table's own among them: {bad:#x?}");
+    match bad.iter().filter(|block| !table_blocks().any(|own| own == **block)).count() {
+        0 => progress.status("NAND has no bad blocks"),
+        count => progress.status(&format!("NAND has {count} bad blocks; they are skipped and kept as erased")),
     }
     Ok(bad)
 }
@@ -245,10 +244,24 @@ fn erase_blocks(data: &mut [u8], offset: u32, blocks: &[u32]) {
     }
 }
 
-/// Compares NAND with the image but for the blocks its list names and those
-/// that read uncorrectable now, which it returns.
+/// The blocks that hold the chip's own bad block table, which U-Boot lists as
+/// bad where it uses the table.
+fn table_blocks() -> impl Iterator<Item = u32> {
+    (NAND_SIZE - BBT_AREA..NAND_SIZE).step_by(BLOCK as usize)
+}
+
+/// The blocks a verify leaves out: those the image's list names, and the
+/// chip's bad block table, which changes as blocks go bad.
+fn left_out(image: &Path) -> Result<Vec<u32>> {
+    let mut blocks = read_bad_blocks(&bad_blocks_path(image))?.unwrap_or_default();
+    blocks.extend(table_blocks());
+    Ok(blocks)
+}
+
+/// Compares NAND with the image but for the blocks [`left_out`] and those that
+/// read uncorrectable now, which it returns.
 fn verify(unit: &mut Unit, progress: &mut dyn Progress, image: &Path) -> Result<Vec<u32>> {
-    let listed = read_bad_blocks(&bad_blocks_path(image))?.unwrap_or_default();
+    let listed = left_out(image)?;
     let skipped = [unit.bad.as_slice(), listed.as_slice()].concat();
     let mut found = Vec::new();
     each_chunk(
@@ -392,6 +405,18 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use unfr0zen_core::Error;
+
+    #[test]
+    fn a_verify_leaves_out_the_listed_blocks_and_the_chips_table() {
+        let dir = std::env::temp_dir().join(format!("unfr0zen-left-out-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("nand.bin");
+        let table = [0x1ff8_0000, 0x1ffa_0000, 0x1ffc_0000, 0x1ffe_0000];
+        assert_eq!(left_out(&image).unwrap(), table);
+        write_bad_blocks(&bad_blocks_path(&image), &[0x7d0_0000]).unwrap();
+        assert_eq!(left_out(&image).unwrap(), [&[0x7d0_0000][..], &table].concat());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_restore_tells_of_the_blocks_that_failed_under_it() {

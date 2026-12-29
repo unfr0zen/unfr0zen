@@ -269,19 +269,21 @@ mod tests {
 
     #[test]
     fn a_block_that_dies_is_marked_bad_and_its_data_moved() {
-        for wear in [Wear::Erase, Wear::Program, Wear::Read] {
-            let image = image(5);
-            let (mut board, unit) = board_for(worn(&[(ubi(3), wear)]), Device::Onyx);
-            let mut restore = Restore::plan(&image, &COPIES, &[], vec![]).unwrap();
-            restore.write(&mut board, BOOT_SIZE, 8 * BLOCK).unwrap();
-            assert_eq!(unit.borrow().marked, [ubi(3)].into(), "{wear:?}");
-            // Its new place, the partition's last block, comes with its chunk.
-            assert_eq!(restore.moves(), [(ubi(3), ubi(3999))]);
-            restore.write(&mut board, ubi(3992), 8 * BLOCK).unwrap();
-            let unit = unit.borrow();
-            assert_eq!(unit.nand[&ubi(3999)], image_block(ubi(3), 5), "{wear:?}");
-            for i in [0, 1, 2, 4, 5] {
-                assert_eq!(unit.nand[&ubi(i)], image_block(ubi(i), 5), "{wear:?}, block {i}");
+        for target in [Device::Diamond3, Device::Onyx] {
+            for wear in [Wear::Erase, Wear::Program, Wear::Read] {
+                let image = image(5);
+                let (mut board, unit) = board_for(worn(&[(ubi(3), wear)]), target);
+                let mut restore = Restore::plan(&image, &COPIES, &[], vec![]).unwrap();
+                restore.write(&mut board, BOOT_SIZE, 8 * BLOCK).unwrap();
+                assert_eq!(unit.borrow().marked, [ubi(3)].into(), "{wear:?}");
+                // Its new place, the partition's last block, comes with its chunk.
+                assert_eq!(restore.moves(), [(ubi(3), ubi(3999))]);
+                restore.write(&mut board, ubi(3992), 8 * BLOCK).unwrap();
+                let unit = unit.borrow();
+                assert_eq!(unit.nand[&ubi(3999)], image_block(ubi(3), 5), "{wear:?}");
+                for i in [0, 1, 2, 4, 5] {
+                    assert_eq!(unit.nand[&ubi(i)], image_block(ubi(i), 5), "{wear:?}, block {i}");
+                }
             }
         }
     }
@@ -396,13 +398,14 @@ mod tests {
     }
 
     #[test]
-    fn a_recovery_without_the_chips_table_stops_at_a_dead_block() {
+    fn a_dead_block_that_cannot_be_marked_stops_the_restore() {
         let image = image(5);
-        let (mut board, unit) = board_for(worn(&[(ubi(3), Wear::Erase)]), Device::Diamond3);
+        let unit = Unit { unmarkable: true, ..worn(&[(ubi(3), Wear::Erase)]) };
+        let (mut board, unit) = board_for(unit, Device::Onyx);
         let mut restore = Restore::plan(&image, &COPIES, &[], vec![]).unwrap();
         let error = restore.write(&mut board, BOOT_SIZE, 8 * BLOCK).unwrap_err().to_string();
         assert!(error.contains(&format!("{:#x}", ubi(3))), "{error}");
-        assert!(unit.borrow().marked.is_empty());
+        assert!(restore.moves().is_empty() && restore.bad().is_empty());
         assert_eq!(unit.borrow().nand[&ubi(5)], image_block(ubi(5), 5), "the rest of the chunk is written");
     }
 }

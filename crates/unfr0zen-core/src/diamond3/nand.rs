@@ -235,7 +235,7 @@ const ERASE_FAILURE: &str = "MTD Erase failure: -5";
 const WRITE_FAILURE: &str = " failed -5";
 
 impl<S: Serial, F: Fastboot> Recovery<S, F> {
-    /// The bad blocks recovery's in-memory table found.
+    /// The bad blocks, those of the chip's own bad block table among them.
     pub fn bad_blocks(&mut self) -> Result<Vec<u32>> {
         bad_blocks(&self.console.command("nand bad", seconds(60))?)
     }
@@ -377,14 +377,12 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
     /// Records a block as bad in the chip's bad block table, which the unit's
     /// own system goes by.
     pub fn mark_bad(&mut self, block: u32) -> Result<()> {
-        if !self.keeps_bad_blocks() {
-            return device(format!(
-                "NAND block {block:#x} fails to erase or to hold data, and this unit's recovery cannot mark it bad"
-            ));
-        }
         let response = self.console.command(&format!("nand markbad {block:#x}"), seconds(60))?;
         if !response.contains("successfully marked as bad") {
-            return device(format!("NAND block {block:#x} could not be marked bad: {}", response.trim()));
+            return device(format!(
+                "NAND block {block:#x} fails to erase or to hold data, and could not be marked bad: {}",
+                response.trim()
+            ));
         }
         Ok(())
     }
@@ -558,13 +556,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_recovery_that_keeps_the_chips_table_marks_blocks_bad() {
-        let (mut onyx, unit) = board_for(Unit { dram: 0x0800_0000, ..Unit::default() }, Device::Onyx);
-        onyx.mark_bad(BOOT_SIZE).unwrap();
-        assert_eq!(unit.borrow().marked, [BOOT_SIZE].into());
-        let (mut diamond3, unit) = board(Unit::default());
-        assert!(diamond3.mark_bad(BOOT_SIZE).unwrap_err().to_string().contains("cannot mark it bad"));
-        assert!(unit.borrow().marked.is_empty());
+    fn a_block_is_bad_only_once_u_boot_says_so() {
+        for (target, dram) in [(Device::Diamond3, 0x2000_0000), (Device::Onyx, 0x0800_0000)] {
+            let (mut board, unit) = board_for(Unit { dram, ..Unit::default() }, target);
+            board.mark_bad(BOOT_SIZE).unwrap();
+            assert_eq!(unit.borrow().marked, [BOOT_SIZE].into());
+            unit.borrow_mut().unmarkable = true;
+            assert!(board.mark_bad(BOOT_SIZE + BLOCK).unwrap_err().to_string().contains("could not be marked bad"));
+        }
     }
 
     #[test]

@@ -310,8 +310,6 @@ pub struct Board<S: Serial> {
     /// chainload: the unit boots from NAND after a power-on reset, which
     /// leaves nothing of the recovery session for a later warm reset.
     pub power_cycle: Option<fn(UBoot<S>) -> Result<()>>,
-    /// The recovery keeps the bad block table the stock system has on the chip.
-    pub keeps_bad_blocks: bool,
 }
 
 /// A session with an i.MX6 board's recovery U-Boot: the installed
@@ -355,11 +353,6 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
 
     pub fn fit_address(&self) -> u32 {
         FIT_ADDR
-    }
-
-    /// Whether a block marked bad is bad for the unit's own system too.
-    pub fn keeps_bad_blocks(&self) -> bool {
-        self.board.keeps_bad_blocks
     }
 
     pub fn buffer_capacity(&self) -> usize {
@@ -741,6 +734,8 @@ pub(crate) mod tests {
         pub(crate) worn: BTreeMap<u32, (Wear, usize)>,
         /// The blocks marked bad.
         pub(crate) marked: BTreeSet<u32>,
+        /// `nand markbad` fails.
+        pub(crate) unmarkable: bool,
         /// The onyx recovery found no ECC layout that reads the UBI partition.
         pub(crate) unverified_nand: bool,
         /// `ubi part` cannot attach the UBI partition.
@@ -974,6 +969,9 @@ pub(crate) mod tests {
                     self.nand.retain(|block, _| !(at..at + size).contains(block) || worn == Some(*block));
                     let failure = if worn.is_some() { "\nnand0: MTD Erase failure: -5\n" } else { "" };
                     format!("\nNAND erase: device 0 offset {offset}, size {length}\n{failure}\nOK\n")
+                }
+                ["nand", "markbad", offset] if self.unmarkable => {
+                    format!("block {:#010x} NOT marked as bad! ERROR -5\n", hex(offset))
                 }
                 ["nand", "markbad", offset] => {
                     self.marked.insert(hex(offset));
