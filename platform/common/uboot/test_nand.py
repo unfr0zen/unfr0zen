@@ -1,4 +1,4 @@
-"""Exercise the i.MX6 recoveries' NAND geometry detection and bad block tables."""
+"""Exercise the i.MX6 recoveries' NAND geometry detection, bad block tables and UBIFS commands."""
 
 import subprocess
 import tempfile
@@ -172,11 +172,71 @@ int main(int argc, char **argv)
 }
 """
 
+UBIFS = r"""
+#define PAGE_SIZE 4096
+#define UBIFS_BLOCK_SIZE 4096
+#define UBIFS_BLOCK_SHIFT 12
+#define UBI_READONLY 1
+#define IS_ERR(p) (!(p))
+#define PTR_ERR(p) (-EIO)
+struct ubi_volume_desc { int open; };
+struct ubifs_info { struct ubi_volume_desc *ubi; struct { int ubi_num, vol_id; } vi; };
+struct super_block { struct ubifs_info *s_fs_info; };
+struct inode { struct super_block *i_sb; unsigned long i_ino; loff_t i_size; };
+struct dentry { struct dentry *d_parent; struct inode *d_inode; };
+struct file { struct { struct dentry *dentry; } f_path; loff_t f_pos; void *private_data; };
+struct page { void *addr; unsigned long index; struct inode *inode; };
+static struct ubifs_info info;
+static struct super_block super = { &info }, *ubifs_sb = &super;
+static struct inode file_inode = { .i_size = 5000 };
+static int damaged;
+static struct ubi_volume_desc *ubi_open_volume(int ubi_num, int vol_id, int mode)
+{
+    struct ubi_volume_desc *desc = malloc(sizeof(*desc));
+    (void)ubi_num; (void)vol_id; (void)mode;
+    desc->open = 1;
+    return desc;
+}
+/* Leaks the handle, for a second close to find it closed. */
+static void ubi_close_volume(struct ubi_volume_desc *desc) { assert(desc->open); desc->open = 0; }
+static void *kzalloc(size_t size, int flags) { (void)flags; return calloc(1, size); }
+static unsigned long ubifs_findfile(struct super_block *sb, char *name) { assert(sb->s_fs_info->ubi->open); return !strcmp(name, "/kernel"); }
+static struct inode *ubifs_iget(struct super_block *sb, unsigned long inum) { (void)sb; (void)inum; return damaged ? NULL : &file_inode; }
+static void ubifs_iput(struct inode *inode) { (void)inode; }
+static int ubifs_printdir(struct file *file, void *dirent) { (void)file; (void)dirent; return 0; }
+static int do_readpage(struct ubifs_info *c, struct inode *inode, struct page *page, int last)
+{
+    (void)inode; (void)page; (void)last;
+    assert(c->ubi->open);
+    return 0;
+}
+"""
 
-def patched(work, patches, name):
-    out = work / f"{patches.name}-{name}"
-    patch = patches / f"drivers-mtd-nand-raw-{name}.patch"
-    subprocess.run(["patch", "-s", "-o", str(out), str(UPSTREAM / RAW / name), str(patch)], check=True)
+UBIFS_MAIN = r"""
+int main(void)
+{
+    static char buf[8192];
+    struct ubi_volume_desc *mounted = info.ubi = ubi_open_volume(0, 0, UBI_READONLY);
+    loff_t size = 0, read = 0;
+
+    for (damaged = 0; damaged < 2; damaged++) {
+        assert(!ubifs_ls("/kernel") && ubifs_ls("/none"));
+        assert(ubifs_exists("/kernel") && !ubifs_exists("/none"));
+        assert(!ubifs_size("/kernel", &size) == !damaged && ubifs_size("/none", &size));
+        assert(!ubifs_read("/kernel", buf, 0, 0, &read) == !damaged && ubifs_read("/none", buf, 0, 0, &read));
+        assert(info.ubi == mounted && mounted->open);
+    }
+    /* What the unmount does. */
+    ubi_close_volume(info.ubi);
+    return size != 5000;
+}
+"""
+
+
+def patched(work, patches, path):
+    out = work / f"{patches.name}-{path.name}"
+    patch = patches / f"{str(path).replace('/', '-')}.patch"
+    subprocess.run(["patch", "-s", "-o", str(out), str(UPSTREAM / path), str(patch)], check=True)
     return out.read_text()
 
 
@@ -208,17 +268,17 @@ class NandTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         cls.addClassCleanup(directory.cleanup)
         work = Path(directory.name)
-        source = patched(work, ONYX, "mxs_nand.c")
+        source = patched(work, ONYX, RAW / "mxs_nand.c")
         start = source.index("#define MXS_NAND_UBI_EC_MAGIC")
         probe = source[start : source.index("int mxs_nand_init_ctrl(", start)]
         cls.geometry = build(work, "geometry", STUBS + CHIP + GEOMETRY + probe + GEOMETRY_MAIN)
-        source = patched(work, DIAMOND3, "mxs_nand.c")
+        source = patched(work, DIAMOND3, RAW / "mxs_nand.c")
         names = ["mxs_nand_probe_page", "mxs_nand_reads_bbt", "mxs_nand_use_bbt"]
         bbt = "\n".join(function(source, name) for name in names)
         cls.bbt = build(work, "bbt", STUBS + CHIP + bbt + BBT_MAIN)
         cls.markbad = {}
         for patches in (DIAMOND3, ONYX):
-            marking = function(patched(work, patches, "nand_base.c"), "nand_block_markbad_lowlevel")
+            marking = function(patched(work, patches, RAW / "nand_base.c"), "nand_block_markbad_lowlevel")
             cls.markbad[patches] = build(work, f"markbad-{patches.name}", STUBS + MARKBAD + marking + MARKBAD_MAIN)
 
     def chip(self, binary, strength, *runs):
@@ -279,6 +339,18 @@ class NandTests(unittest.TestCase):
         self.assertIn("CONFIG_SYS_NAND_USE_FLASH_BBT=y", config)
         enabled = (UPSTREAM / RAW / "mxs_nand.c").read_text().split("#ifdef CONFIG_SYS_NAND_USE_FLASH_BBT", 1)[1]
         self.assertIn("NAND_BBT_USE_FLASH | NAND_BBT_NO_OOB", enabled.split("#endif", 1)[0])
+
+
+class UbifsTests(unittest.TestCase):
+    def test_reading_a_volume_leaves_the_mount_its_handle(self):
+        # The unmount closes it: a handle closed before is freed memory.
+        names = ["ubifs_ls", "ubifs_exists", "ubifs_size", "ubifs_read"]
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            for patches in (DIAMOND3, ONYX):
+                source = patched(work, patches, Path("fs/ubifs/ubifs.c"))
+                commands = "\n".join(function(source, name) for name in names)
+                run(build(work, f"ubifs-{patches.name}", STUBS + UBIFS + commands + UBIFS_MAIN))
 
 
 if __name__ == "__main__":
