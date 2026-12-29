@@ -37,17 +37,17 @@ fn fail<T>(what: &str) -> Result<T> {
     device(format!("Phoenix switch: {what}"))
 }
 
-/// Whether `code` (three instructions) switches to Phoenix: r1 set to 1 and
-/// r0 to a register, in either order, then a call to a function loading
-/// isonphoenix's address (`setting`, where that load completes) at its start.
-fn switches(code: &[Ins], setting: &[u32]) -> bool {
-    let [a, b, call] = code else { return false };
+/// The setter `code` (three instructions) calls if it switches to Phoenix: r1
+/// set to 1 and r0 to a register, in either order, then a call to a function
+/// loading isonphoenix's address (`setting`, where that load completes) at its
+/// start.
+fn switches(code: &[Ins], setting: &[u32]) -> Option<u32> {
+    let [a, b, call] = code else { return None };
     let one = |i: &Ins| i.name == "mov" && i.text == "r1, #1";
     let this = |i: &Ins| i.name == "mov" && i.text.starts_with("r0, r") && i.ops.get(1).and_then(|o| o.reg()).is_some();
     let setter = |target: u32| setting.iter().any(|&at| (target..target + SETTER_HEAD).contains(&at));
-    call.name == "bl"
-        && call.ops.first().and_then(|o| o.imm()).is_some_and(setter)
-        && ((one(a) && this(b)) || (this(a) && one(b)))
+    let target = call.ops.first().and_then(|o| o.imm()).filter(|&target| call.name == "bl" && setter(target));
+    target.filter(|_| (one(a) && this(b)) || (this(a) && one(b)))
 }
 
 /// A conditional branch's word taken always.
@@ -55,10 +55,24 @@ fn always(branch: u32) -> u32 {
     branch & 0x0fff_ffff | 0xe000_0000
 }
 
+/// The check in a build that has it.
+pub(super) struct Check {
+    /// Its branch, or its switch's call, and the word that makes it never switch.
+    pub address: u32,
+    pub replacement: u32,
+    /// The function storing isonphoenix, which the switch calls.
+    pub setter: u32,
+}
+
 /// The check's branch, or its switch's call (the offset in the file), and the
 /// word that makes it never switch, if the build has the check.
 pub fn site(stock: &[u8]) -> Result<Option<(usize, u32)>> {
     let elf = &Elf::parse(stock)?;
+    let Some(check) = check(stock, elf)? else { return Ok(None) };
+    Ok(Some((elf.offset(check.address)?, check.replacement)))
+}
+
+pub(super) fn check(stock: &[u8], elf: &Elf) -> Result<Option<Check>> {
     let Some(log) = string_address(elf, PAIRED) else {
         // A build that logs it more than once, or elsewhere, may have the
         // check all the same.
@@ -93,17 +107,18 @@ pub fn site(stock: &[u8]) -> Result<Option<(usize, u32)>> {
         let tested = compare.text == "r0, #0";
         let inlined = compare.ops.get(1).and_then(|o| o.imm()) == Some(DISPLAY_5);
         let Some(target) = branch.ops.first().and_then(|o| o.imm()) else { continue };
-        match branch.name.as_str() {
-            "beq" if tested && switches(&decode(branch.address + 4, 3)?, &setting) => {
-                found.push((branch.address, always(branch.word)))
-            }
-            "bne" if tested && switches(&decode(target, 3)?, &setting) => found.push((branch.address, NOP)),
-            "beq" if inlined && switches(&decode(target, 3)?, &setting) => found.push((target + 8, NOP)),
-            _ => {}
+        let (switch, address, replacement) = match branch.name.as_str() {
+            "beq" if tested => (branch.address + 4, branch.address, always(branch.word)),
+            "bne" if tested => (target, branch.address, NOP),
+            "beq" if inlined => (target, target.wrapping_add(8), NOP),
+            _ => continue,
+        };
+        if let Some(setter) = switches(&decode(switch, 3)?, &setting) {
+            found.push((address, replacement, setter));
         }
     }
     match found[..] {
-        [(address, replacement)] => Ok(Some((elf.offset(address)?, replacement))),
+        [(address, replacement, setter)] => Ok(Some(Check { address, replacement, setter })),
         _ => fail(&format!("{} model checks after its log, expected one", found.len())),
     }
 }
@@ -122,7 +137,7 @@ pub fn patch(stock: &[u8], output: &mut [u8]) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -130,6 +145,16 @@ mod tests {
         let mut output = b"linked screen".to_vec();
         assert!(patch(b"unknown firmware", &mut output).is_err());
         assert_eq!(output, b"linked screen");
+    }
+
+    #[test]
+    fn a_build_without_the_log_or_unwind_table_has_no_check() {
+        let mut stock = inlined(DISPLAY_5);
+        for (text, other) in [(PAIRED, b'x'), (b".ARM.exidx", b'x')] {
+            let at = occurrences(&stock, text).next().unwrap();
+            stock[at + 1] = other;
+        }
+        assert_eq!(site(&stock).unwrap(), None);
     }
 
     #[test]
@@ -148,7 +173,7 @@ mod tests {
 
     /// An executable whose check goes to the virtual test for a class
     /// overriding it, and else compares the model's index with `model` inline.
-    fn inlined(model: u32) -> Vec<u8> {
+    pub fn inlined(model: u32) -> Vec<u8> {
         let rodata = [PAIRED, ON_PHOENIX].concat();
         let (log, setting) = (TEXT + 0x1001, TEXT + 0x1001 + PAIRED.len() as u32);
         let to = |op: u32, from: u32, target: u32| op | (target.wrapping_sub(from + 2) & 0xff_ffff);

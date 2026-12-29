@@ -212,6 +212,18 @@ instead for a class overriding it, which goes to the same switch: there the
 call becomes the no-op. Gen 3 builds from 6.0-6 test the same model, which a
 gen 3 never is, and are left as they are.
 
+A Display-5.x reaches its Heat Link over Weave, in a thread nlclient starts,
+sets up and passes heating commands only for a unit on Phoenix (it starts for
+an older Heat Link too): off it, the unit shows H158 and never heats. So the
+setup also makes that code ask for the model where it asks for Phoenix
+(`crates/unfr0zen-core/src/nlclient/weave.rs`), except with Zigbee, Thread,
+Heat without the Heat Link or a remote thermostat, which reach no Heat Link. Both are virtual tests of
+nlclient's client object, so each `ldr rX, [rY, #slot]` takes the model
+test's slot instead: the one starting the thread, those of the thread's
+start, loop, shutdown and command functions, and the one of the error
+screen's Check Again. The one subscribing to Nest's service stays, and the
+two functions opening the Weave tunnel to that service return at once.
+
 ## Screen hand-over
 
 While the process whose pid is in `/var/run/unfr0zen/screen.owner` is alive,
