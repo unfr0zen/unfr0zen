@@ -405,6 +405,7 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
     pub fn read_installed_environment(&mut self) -> Result<Environment> {
         let ram_base = self.buffer_address();
         let mut candidates = Vec::new();
+        let mut uncorrectable = 0;
         for volume in ["env0", "env1"] {
             let mut read = || -> Result<Environment> {
                 // The echo ends a line some failures leave open, as the prompt
@@ -415,6 +416,7 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
                 )?;
                 // A read that fails leaves the buffer's earlier contents in place.
                 if loaded_size(&response) != Some(ENV_SIZE) {
+                    uncorrectable += usize::from(response.contains("error -74 (ECC error)"));
                     let reason = response.lines().map(str::trim).rfind(|line| line.to_lowercase().contains("error"));
                     return device(format!(
                         "UBI did not return the full environment: {}",
@@ -433,8 +435,14 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
                 Err(failure) => log::info!("{volume}: unavailable: {failure}"),
             }
         }
-        let newest =
-            newest(candidates).map_or_else(|| device("could not validate either installed NAND environment"), Ok)?;
+        let Some(newest) = newest(candidates) else {
+            return device(if uncorrectable == 2 {
+                "this unit's NAND has uncorrectable errors in both copies of its boot environment; stopped before \
+                 changing its firmware"
+            } else {
+                "could not validate either installed NAND environment"
+            });
+        };
         log::info!("Using {} generation {}: {:?}", newest.volume, newest.generation, newest.order);
         Ok(newest)
     }
@@ -1129,7 +1137,9 @@ pub(crate) mod tests {
 
     #[test]
     fn an_environment_ubi_cannot_read_is_not_taken_from_the_buffer() {
-        for printed in [ECC_ERROR, "NO MEM\n"] {
+        for (printed, reason) in
+            [(ECC_ERROR, "uncorrectable errors in both copies"), ("NO MEM\n", "could not validate")]
+        {
             let mut unit = Unit::default();
             unit.volumes.insert("env0".into(), environment((0, 1), 60));
             unit.volumes.insert("env1".into(), environment((0, 1), 59));
@@ -1137,7 +1147,8 @@ pub(crate) mod tests {
             board.read_installed_environment().unwrap();
             // The buffer now holds a valid environment.
             unit.borrow_mut().ubi_reads = [("env0", (printed, true)), ("env1", (printed, true))].into();
-            assert!(board.read_installed_environment().is_err(), "{printed}");
+            let error = board.read_installed_environment().unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
         }
     }
 
