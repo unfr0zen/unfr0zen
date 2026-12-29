@@ -106,7 +106,9 @@ impl<S: Serial> UBoot<S> {
         let mut data = Vec::new();
         let until = Instant::now() + timeout;
         while Instant::now() < until {
-            read_some(&mut self.port, &mut data)?;
+            // A U-Boot that crashes prints why, then resets.
+            read_some(&mut self.port, &mut data)
+                .inspect_err(|_| log::debug!("=> {line}\n{}", String::from_utf8_lossy(&data)))?;
             if at_prompt(&data) {
                 let output = String::from_utf8_lossy(&data).into_owned();
                 log::debug!("=> {line}\n{output}");
