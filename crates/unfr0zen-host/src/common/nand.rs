@@ -13,7 +13,9 @@
 //! verify: it is kept in the image as read, the rest of its pages intact, and
 //! it reads differently each time, so a verify leaves it out. The .bad list
 //! beside the image names these blocks and the bad ones. A verify reports the
-//! ones it finds beyond the list, and a restore's read-back fails on any.
+//! ones it finds beyond the list, and a restore's read-back fails on any. An
+//! image with more of them than a chip has bad blocks in its life is damaged:
+//! its backup fails, ahead of any setup, and a restore warns of it.
 //!
 //! A restore writes such a backup back, beside its .sha256. Two areas are not
 //! copied from the image: the FCB blocks, whose ROM encoding a BCH18 read
@@ -29,7 +31,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
-use unfr0zen_core::common::restore::Restore;
+use unfr0zen_core::common::restore::{Restore, MOST_BAD};
 pub use unfr0zen_core::diamond3::nand::NAND_SIZE;
 use unfr0zen_core::diamond3::nand::{
     chunks_with_limit, fcb_matches, image_firmware, restore_chunks, BBT_AREA, BLOCK, BOOT_CONTROL, BOOT_SIZE,
@@ -42,8 +44,8 @@ use crate::common::usb::Target;
 use crate::device;
 use crate::flow::{failure, seconds, start_log, HandBack};
 use crate::nand::{
-    bad_blocks_path, checksum_path, file, read_at, read_bad_blocks, read_checked, recorded_sha256, write_bad_blocks,
-    Job,
+    bad_blocks_path, checksum_path, file, read_at, read_bad_blocks, read_checked, recorded_sha256, unreadable_blocks,
+    write_bad_blocks, Job,
 };
 use crate::progress::{stage, stage_with, Progress};
 
@@ -52,6 +54,8 @@ use crate::progress::{stage, stage_with, Progress};
 pub fn is_image(len: u64) -> bool {
     len == u64::from(NAND_SIZE)
 }
+
+const BLOCKS: u32 = NAND_SIZE / BLOCK;
 
 /// Recovery U-Boot, its USB port, and the chip's bad blocks.
 struct Unit {
@@ -119,8 +123,14 @@ pub(crate) fn run(
     report_silicon(progress, &mut board);
     let bad = bad_blocks(progress, &mut board)?;
     let mut unit = Unit { board, port, bad };
+    let mut checked = Ok(());
     let message = match job {
-        Job::Backup(out) => back_up_whole(&mut unit, progress, out, &mut hand_back)?,
+        Job::Backup(out) => {
+            let line = back_up_whole(&mut unit, progress, out, &mut hand_back)?;
+            // The unit goes back to its firmware all the same.
+            checked = check_backup(progress, out);
+            line
+        }
         Job::Verify(image) => {
             let left_out = match verify(&mut unit, progress, image)?.len() {
                 0 => String::new(),
@@ -136,9 +146,47 @@ pub(crate) fn run(
         }
     };
     let Unit { board, port, .. } = unit;
-    start_firmware(progress, board)?;
-    stage(progress, "Wait for the application firmware", || target.wait_restored(seconds(120), &port))?;
+    let started = start_firmware(progress, board).and_then(|()| {
+        stage(progress, "Wait for the application firmware", || target.wait_restored(seconds(120), &port)).map(drop)
+    });
+    outcome(checked, started)?;
     Ok(message)
+}
+
+/// How a run ends: a damaged backup is told of whether or not the unit
+/// started again after it.
+fn outcome(checked: Result<()>, started: Result<()>) -> Result<()> {
+    match (checked, started) {
+        (Err(damaged), Err(error)) => Err(failure(format!("{damaged}. It did not start again: {error}"))),
+        (checked, started) => checked.and(started),
+    }
+}
+
+/// Fails for a damaged backup, as the Backups page and a restore count it.
+fn check_backup(progress: &mut dyn Progress, out: &Path) -> Result<()> {
+    stage(progress, "Check the backup for damage", || refuse_damaged(unreadable_blocks(out)?))
+}
+
+fn refuse_damaged(unreadable: usize) -> Result<()> {
+    if unreadable <= MOST_BAD {
+        return Ok(());
+    }
+    Err(failure(format!(
+        "{unreadable} of this thermostat's {BLOCKS} memory blocks could not be read; its flash memory may be failing. \
+         The backup is damaged, and restoring it may not bring the thermostat back. Nothing was changed on the \
+         thermostat"
+    )))
+}
+
+/// What a restore of a damaged image says first.
+fn damage_warning(unreadable: usize) -> String {
+    if unreadable <= MOST_BAD {
+        return String::new();
+    }
+    format!(
+        "This backup is damaged: {unreadable} of its {BLOCKS} memory blocks could not be read when it was taken. The \
+         thermostat may not start after this restore: continue only if you have no better backup. "
+    )
 }
 
 /// The chip's bad blocks, as recovery U-Boot reads them, reported.
@@ -173,7 +221,8 @@ fn back_up_whole(unit: &mut Unit, progress: &mut dyn Progress, out: &Path, kept:
 }
 
 /// Backs the whole NAND up to `out` from recovery U-Boot on `port`, which
-/// stays at its prompt for what follows. Returns the board and the status line.
+/// stays at its prompt for what follows. Returns the board and the status line,
+/// or fails when the backup is too damaged for anything to follow.
 pub(crate) fn back_up_then(
     board: Board,
     port: &str,
@@ -185,6 +234,7 @@ pub(crate) fn back_up_then(
     let bad = bad_blocks(progress, &mut board)?;
     let mut unit = Unit { board, port: port.to_string(), bad };
     let line = back_up_whole(&mut unit, progress, out, kept)?;
+    check_backup(progress, out)?;
     Ok((unit.board, line))
 }
 
@@ -357,11 +407,16 @@ fn restore(
     let lost = lost_before.map_or_else(String::new, |copy| {
         format!(". The U-Boot copy at {copy:#x} falls on a bad block; the unit is left with the other one")
     });
+    let warning = damage_warning(unreadable_blocks(image)?);
     let damage = match listed.iter().filter(|block| (start..end).contains(*block) && !unit.bad.contains(*block)).count() {
         0 => String::new(),
+        _ if !warning.is_empty() => String::new(),
         count => format!(". {count} blocks had uncorrectable pages when this backup was taken; they are written as read, any damage included"),
     };
-    if !confirm(&format!("Erase and write NAND {start:#x}-{end:#x} from {}{moved}{lost}{damage}", image.display())) {
+    if !confirm(&format!(
+        "{warning}Erase and write NAND {start:#x}-{end:#x} from {}{moved}{lost}{damage}",
+        image.display()
+    )) {
         return Err(failure("restore not confirmed; NAND untouched"));
     }
     let known = unit.bad.len();
@@ -416,6 +471,36 @@ mod tests {
         write_bad_blocks(&bad_blocks_path(&image), &[0x7d0_0000]).unwrap();
         assert_eq!(left_out(&image).unwrap(), [&[0x7d0_0000][..], &table].concat());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_backup_with_more_unreadable_blocks_than_a_chip_wears_out_fails() {
+        assert!(refuse_damaged(0).is_ok());
+        assert!(refuse_damaged(80).is_ok());
+        for count in [81, 454] {
+            let error = refuse_damaged(count).unwrap_err().to_string();
+            assert!(error.starts_with(&format!("{count} of this thermostat's 4096 memory blocks")), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_backup_is_told_of_even_when_the_unit_does_not_start_again() {
+        let lost = || Err(failure("no USB device"));
+        assert!(outcome(Ok(()), Ok(())).is_ok());
+        assert_eq!(outcome(Ok(()), lost()).unwrap_err().to_string(), "no USB device");
+        assert_eq!(
+            outcome(refuse_damaged(81), Ok(())).unwrap_err().to_string(),
+            refuse_damaged(81).unwrap_err().to_string()
+        );
+        let both = outcome(refuse_damaged(81), lost()).unwrap_err().to_string();
+        assert!(both.starts_with("81 of this thermostat's") && both.ends_with("start again: no USB device"), "{both}");
+    }
+
+    #[test]
+    fn a_restore_warns_of_a_damaged_image_only() {
+        assert_eq!(damage_warning(0), "");
+        assert_eq!(damage_warning(80), "");
+        assert!(damage_warning(454).starts_with("This backup is damaged: 454 of its 4096 memory blocks"));
     }
 
     #[test]

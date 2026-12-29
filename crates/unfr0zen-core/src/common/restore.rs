@@ -18,7 +18,7 @@ use crate::diamond3::nand::{relocate_ubi, Peb, BBT_AREA, BLOCK, BOOT_SIZE, FIRMW
 use crate::{device, Result};
 
 /// The bad blocks the chip may have in its life, of its 4096.
-const MOST_BAD: usize = 80;
+pub const MOST_BAD: usize = 80;
 /// The blocks UBI reserves besides the volumes': two for the volume table,
 /// one each for wear levelling and for atomic changes.
 const UBI_OVERHEAD: usize = 4;
