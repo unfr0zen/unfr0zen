@@ -560,6 +560,13 @@ struct SleepClient {
     iface: String,
 }
 
+impl SleepClient {
+    /// Nothing comes over WiFi that the unit has to be quick for.
+    fn zigbee_only(&self) -> bool {
+        self.zigbee && self.wake.is_none() && !self.matter
+    }
+}
+
 #[zbus::interface(name = "com.nestlabs.scpm.sleep_client")]
 impl SleepClient {
     /// The unit is about to sleep: report the connection last and have the
@@ -593,8 +600,14 @@ impl SleepClient {
         if blocked(arrived) {
             return (ENTITY_PATH.into(), false);
         }
-        let iface = self.iface.clone();
-        let _ = tokio::task::spawn_blocking(move || crate::system::arp::check(&iface)).await;
+        let (iface, rarely) = (self.iface.clone(), self.zigbee_only());
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::system::arp::check(&iface);
+            if rarely {
+                crate::system::arp::listen(&iface, true);
+            }
+        })
+        .await;
         *BEFORE_SLEEP.lock().unwrap() = arrived;
         (ENTITY_PATH.into(), true)
     }
@@ -606,6 +619,10 @@ impl SleepClient {
         let (bus, on_wake, matter, ready) = (self.bus.clone(), self.on_wake.clone(), self.matter, self.ready.clone());
         let before = BEFORE_SLEEP.lock().unwrap().take();
         crate::matter::timer::resumed();
+        if self.zigbee_only() {
+            let iface = self.iface.clone();
+            tokio::task::spawn_blocking(move || crate::system::arp::listen(&iface, false));
+        }
         tokio::spawn(async move {
             on_wake();
             release_when_idle(bus, matter, ready, before);

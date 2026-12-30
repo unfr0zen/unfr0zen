@@ -261,6 +261,7 @@ data:
             <p>To move networks: <b>Settings → Zigbee → Enable pairing</b>. The thermostat leaves its network, forgets its credentials and looks for one permitting joins for 30 seconds; on timeout it stays off any network until pairing is enabled again or nestlocal restarts.</p>
             <h3>Sleep</h3>
             <p>The radio routes, or as a sleepy end device polls its parent, while the thermostat sleeps, and wakes it for a message when a matching wake module is available: the 2nd generation's kernel, the 3rd generation's 5.8 to 6.1 kernels, and the Thermostat E's supported 5.7 to 6.5 kernels. On others, messages wait until the unit wakes. The 2nd generation doesn't sleep with a USB cable connected.</p>
+            <p>Wi-Fi stays connected, for SSH and updates. With Zigbee alone (no MQTT, no Matter), the Wi-Fi chip of the 3rd generation and the Thermostat E listens to the access point about once a second while the thermostat sleeps, instead of at every DTIM beacon: SSH to a sleeping thermostat takes up to a second longer to connect, and can need a second try on a network whose access point doesn't answer ARP for its clients.</p>
 
             <h2 id="external-temperature"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4v10.54a4 4 0 1 1-4 0V4a2 2 0 0 1 4 0Z"/></svg>External temperature</h2>
             <div class="table-scroll">
