@@ -30,6 +30,8 @@ jobs:
             /tmp/band-test
             clang -std=c11 -Wall -Wextra -Werror platform/common/nlclient/tests/calibration_test.c -o /tmp/calibration-test
             /tmp/calibration-test
+            clang -std=c11 -Wall -Wextra -Werror platform/common/nlclient/tests/settle_test.c -o /tmp/settle-test
+            /tmp/settle-test
             clang -std=c11 -Wall -Wextra -Werror platform/common/nlclient/tests/remote_test.c -o /tmp/remote-test
             /tmp/remote-test
 
@@ -37,24 +39,25 @@ jobs:
   # repository, so this check runs even when its build inputs are cached.
   apply-reference:
     executor: build-large
+    environment:
+      # Nothing built here ships: without the release's link-time
+      # optimization, which each test binary would repeat.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - checkout
       - cargo-registry-restore
       - cargo-target-restore:
-          cache: apply-reference
+          cache: reference
       - run:
-          name: Build the native setup engine and screen objects
+          name: Build the checks while fetching the private nlclient executables
           command: |
-            cargo build --release --locked -p unfr0zen-apply
-            sh platform/common/nlclient/build.sh build
-      - run:
-          name: Fetch the private nlclient executables
-          command: |
-            : "${REFERENCE_IMAGES_TOKEN:?reference-images requires read-only Contents access}"
             mkdir -p .work
-            askpass=$(mktemp)
-            trap 'rm -f "$askpass"' EXIT
-            cat > "$askpass" \<<'SH'
+            (
+              : "${REFERENCE_IMAGES_TOKEN:?reference-images requires read-only Contents access}"
+              askpass=$(mktemp)
+              trap 'rm -f "$askpass"' EXIT
+              cat > "$askpass" \<<'SH'
             #!/bin/sh
             case "$1" in
               *Username*) echo x-access-token ;;
@@ -62,36 +65,53 @@ jobs:
               *) exit 1 ;;
             esac
             SH
-            chmod 700 "$askpass"
-            export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
-            # CircleCI's checkout rewrites GitHub HTTPS URLs to use its SSH key.
-            # The private corpus uses its own read-only HTTPS credential.
-            export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-            repo=https://github.com/unfr0zen/reference-images.git
-            test "$(git ls-remote --get-url "$repo")" = "$repo"
-            git clone --branch main --depth 1 --filter=blob:none --no-checkout "$repo" .work/reference-images
-            cd .work/reference-images
-            git lfs install --local
-            git sparse-checkout set nlclient-goldens/firmware
-            git checkout --quiet HEAD
-            git lfs pull --include='nlclient-goldens/firmware/**'
-            git rev-parse HEAD
+              chmod 700 "$askpass"
+              export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
+              # CircleCI's checkout rewrites GitHub HTTPS URLs to use its SSH key.
+              # The private corpus uses its own read-only HTTPS credential.
+              export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+              repo=https://github.com/unfr0zen/reference-images.git
+              test "$(git ls-remote --get-url "$repo")" = "$repo"
+              git clone --branch main --depth 1 --filter=blob:none --no-checkout "$repo" .work/reference-images
+              cd .work/reference-images
+              git lfs install --local
+              git sparse-checkout set nlclient-goldens/firmware
+              git checkout --quiet HEAD
+              git lfs pull --include='nlclient-goldens/firmware/**'
+              git rev-parse HEAD
+            ) > .work/fetch.log 2>&1 &
+            fetch=$!
+            sh platform/common/nlclient/build.sh build
+            cargo build --release --locked -p unfr0zen-apply
+            cargo test --release --locked -p unfr0zen-core --no-run --lib --test nlclient_firmware --test legacy_nlclient \
+              --test j49_dark_theme --test heat_link --test wpan_sleep --test phoenix
+            status=0
+            wait $fetch || status=$?
+            cat .work/fetch.log
+            exit $status
       - run:
-          name: Check every reference executable in parallel
-          command: |
-            cd .work/reference-images
-            git ls-files -z -- nlclient-goldens/firmware/ > ../nlclient-samples
-            test -s ../nlclient-samples || { echo "No tracked reference executables" >&2; exit 1; }
-            xargs -0 -n 1 -P "$JOBS" ../../target/release/unfr0zen-apply check-nlclient ../../build < ../nlclient-samples
-      - run:
-          name: Verify linked payloads, native bindings and optional patches
+          name: Check every reference executable, linked payload, native binding and optional patch
           command: |
             export NLCLIENT_FIRMWARE_DIR="$PWD/.work/reference-images/nlclient-goldens/firmware" NLCLIENT_REQUIRE_FIRMWARE=1
             export NLCLIENT_REFERENCE_LLD="$(rustc --print target-libdir)/../bin/gcc-ld/ld.lld"
-            cargo test --release --locked -p unfr0zen-core --lib -- nlclient:: setup::tests::a_radio_nestlocal_holds \
-              setup::tests::a_thermostat_e_nestlocal_serves
+            executables() {
+              cd .work/reference-images
+              git ls-files -z -- nlclient-goldens/firmware/ > ../nlclient-samples
+              test -s ../nlclient-samples || { echo "No tracked reference executables" >&2; exit 1; }
+              xargs -0 -n 1 -P "$JOBS" ../../target/release/unfr0zen-apply check-nlclient ../../build < ../nlclient-samples
+            }
+            (executables) > .work/executables.log 2>&1 &
+            executables=$!
+            cargo test --release --locked -p unfr0zen-core --lib -- nlclient:: setup::tests::a_held_radio_or_no_heat_link \
+              setup::tests::a_thermostat_e_nestlocal_serves > .work/lib.log 2>&1 &
+            lib=$!
+            status=0
             cargo test --release --locked -p unfr0zen-core --test nlclient_firmware --test legacy_nlclient --test j49_dark_theme \
-              --test heat_link --test wpan_sleep --test phoenix
+              --test heat_link --test wpan_sleep --test phoenix || status=$?
+            wait $executables || status=$?
+            wait $lib || status=$?
+            cat .work/executables.log .work/lib.log
+            exit $status
       - cargo-registry-store
       - cargo-target-store:
-          cache: apply-reference
+          cache: reference

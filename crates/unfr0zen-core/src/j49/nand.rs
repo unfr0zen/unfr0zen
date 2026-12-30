@@ -229,6 +229,20 @@ pub fn encode_page(data: &[u8], oob: &[u8]) -> Vec<u8> {
     raw
 }
 
+/// Makes a raw page readable: each sector corrected, one past correction
+/// left 0xff, their codes anew. The rest of the OOB, the bad-block marker in
+/// it, stays.
+pub fn blank_uncorrectable(raw: &mut [u8]) {
+    let mut data = Vec::with_capacity(PAGE);
+    for s in 0..PAGE / SECTOR {
+        let at = PAGE + ECC_OFFSET + s * ECC_BYTES;
+        let sector = correct_sector(&raw[s * SECTOR..(s + 1) * SECTOR], &raw[at..at + ECC_BYTES]);
+        data.extend(sector.map_or_else(|| vec![0xff; SECTOR], |(data, _)| data));
+    }
+    let page = encode_page(&data, &raw[PAGE..]);
+    raw.copy_from_slice(&page);
+}
+
 /// Raw pages for data, padded to whole pages, with 0xff OOB and its ECC; a
 /// page of all 0xff stays erased.
 pub fn encode(data: &[u8]) -> Vec<u8> {
@@ -264,6 +278,16 @@ pub struct Environment {
 }
 
 impl Environment {
+    /// One copy's raw pages; None when they are past correction, as an
+    /// interrupted write can leave them, or do not parse.
+    pub fn from_raw(raw: &[u8]) -> Option<Environment> {
+        let mut data = Vec::with_capacity(ENV_SIZE);
+        for page in raw.chunks(PAGE_RAW) {
+            data.extend(correct_page(page).ok()?.0);
+        }
+        Environment::parse(&data)
+    }
+
     /// One copy's ENV_SIZE bytes; None when its CRC32 does not match.
     pub fn parse(data: &[u8]) -> Option<Environment> {
         if data.len() < ENV_SIZE
@@ -309,10 +333,10 @@ impl Environment {
         let bootcmd = self.get("bootcmd").unwrap_or("");
         let numbers: Vec<u8> = bootcmd
             .match_indices("run nandboot")
-            .filter_map(|(at, _)| {
-                let rest = &bootcmd.as_bytes()[at + 12..];
+            .filter_map(|(at, name)| {
+                let rest = &bootcmd.as_bytes()[at + name.len()..];
                 let boundary = rest.get(1).is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_');
-                matches!(rest.first(), Some(b'0' | b'1')).then_some(rest[0] - b'0').filter(|_| boundary)
+                rest.first().filter(|c| matches!(c, b'0' | b'1') && boundary).map(|c| c - b'0')
             })
             .collect();
         if numbers.len() < 2 || numbers[0] == numbers[1] {
@@ -382,6 +406,19 @@ mod tests {
                 }
             }
             assert_eq!(correct_page(&damaged).unwrap(), (data.clone(), n), "{n} bits");
+        }
+    }
+
+    #[test]
+    fn a_bootcmd_that_does_not_name_both_slots_has_no_order() {
+        let order = |bootcmd: &str| {
+            Environment { generation: 0, values: vec![("bootcmd".into(), bootcmd.into())] }.boot_order().ok()
+        };
+        assert_eq!(order("run nandboot1 || run nandboot0"), Some([Slot::Root1, Slot::Root0]));
+        assert_eq!(order("run nandboot0acm || run nandboot0 || run nandboot1"), Some([Slot::Root0, Slot::Root1]));
+        for bootcmd in ["", "run nandboot", "run nandboot0 || run nandboot", "run nandboot0", "run nandboot2 || reset"]
+        {
+            assert_eq!(order(bootcmd), None, "{bootcmd:?}");
         }
     }
 

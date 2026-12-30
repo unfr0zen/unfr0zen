@@ -7,10 +7,12 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use unfr0zen_core::common::restore::MOST_BAD;
 use unfr0zen_core::diamond3::nand::{BLOCK, NAND_SIZE};
 use unfr0zen_core::shell::sha256_hex;
 use unfr0zen_core::{Device, Result};
 
+use crate::common::nand::is_image;
 use crate::flow::failure;
 use crate::progress::{stage, Progress};
 use crate::{device, j49};
@@ -106,6 +108,33 @@ pub fn read_bad_blocks(path: &Path) -> Result<Option<Vec<u32>>> {
         .map(Some)
 }
 
+/// Whether an image holds a block listed beside it as read, unreadable when
+/// it was taken; the chip's bad blocks are erased in it.
+fn kept_as_read(image: &Path, block: u32) -> Result<bool> {
+    Ok(read_at(image, block.into(), BLOCK as usize)?.iter().any(|&byte| byte != 0xff))
+}
+
+/// How many blocks of an i.MX6 image were unreadable when it was taken.
+pub(crate) fn unreadable_blocks(image: &Path) -> Result<usize> {
+    let mut count = 0;
+    for block in read_bad_blocks(&bad_blocks_path(image))?.unwrap_or_default() {
+        count += usize::from(kept_as_read(image, block)?);
+    }
+    Ok(count)
+}
+
+/// Whether more of an i.MX6 image was unreadable than a chip has bad blocks
+/// in its life: restoring it may not bring the unit back. Reads no more of
+/// the image than tells.
+pub fn is_damaged(image: &Path) -> bool {
+    let listed = match fs::metadata(image) {
+        Ok(metadata) if is_image(metadata.len()) => read_bad_blocks(&bad_blocks_path(image)),
+        _ => return false,
+    };
+    let listed = listed.ok().flatten().unwrap_or_default();
+    listed.into_iter().filter(|&block| kept_as_read(image, block).unwrap_or(false)).nth(MOST_BAD).is_some()
+}
+
 /// The SHA-256 the .sha256 beside a restore's image records.
 pub(crate) fn recorded_sha256(image: &Path) -> Result<String> {
     let checksum = checksum_path(image);
@@ -169,6 +198,29 @@ mod tests {
     #[test]
     fn the_checksum_sits_beside_the_image() {
         assert_eq!(checksum_path(Path::new("dir/nand.bin")), Path::new("dir/nand.bin.sha256"));
+    }
+
+    #[test]
+    fn an_image_is_damaged_by_its_unreadable_blocks_not_the_chips_bad_ones() {
+        let dir = std::env::temp_dir().join(format!("unfr0zen-damaged-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("nand.bin");
+        // Two bad blocks, erased in the image, then 81 kept as read.
+        let mut data = vec![0u8; 83 * BLOCK as usize];
+        data[..2 * BLOCK as usize].fill(0xff);
+        fs::write(&image, &data).unwrap();
+        File::options().write(true).open(&image).unwrap().set_len(NAND_SIZE.into()).unwrap();
+        assert!(!is_damaged(&image), "nothing listed");
+        let listed: Vec<u32> = (0..83).map(|block| block * BLOCK).collect();
+        write_bad_blocks(&bad_blocks_path(&image), &listed[..82]).unwrap();
+        assert_eq!(unreadable_blocks(&image).unwrap(), 80);
+        assert!(!is_damaged(&image));
+        write_bad_blocks(&bad_blocks_path(&image), &listed).unwrap();
+        assert_eq!(unreadable_blocks(&image).unwrap(), 81);
+        assert!(is_damaged(&image));
+        File::options().write(true).open(&image).unwrap().set_len(u64::from(NAND_SIZE) + 1).unwrap();
+        assert!(!is_damaged(&image), "the list means nothing beside another device's image");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

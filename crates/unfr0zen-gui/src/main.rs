@@ -529,7 +529,7 @@ enum Task {
     Restore(PathBuf),
     Uboot,
     Boot,
-    /// Nest's own software onto a gen 2, the whole NAND backed up to the
+    /// Nest's own software onto a gen 1 or gen 2, the whole NAND backed up to the
     /// file first.
     NestSoftware {
         backup: PathBuf,
@@ -1040,9 +1040,10 @@ impl App {
                     self.library.refresh();
                 }
                 // The flow's backup is whole once its checksum is written,
-                // whether or not the setup after it went through.
+                // whether or not the setup after it went through; the page
+                // does not count on a damaged one.
                 if let Some(Task::BackupSetUp(out)) = &self.task {
-                    if unfr0zen_host::nand::checksum_path(out).exists() {
+                    if unfr0zen_host::nand::checksum_path(out).exists() && !unfr0zen_host::nand::is_damaged(out) {
                         self.flow_backup = Some(out.clone());
                     }
                 }
@@ -1523,6 +1524,7 @@ impl App {
                 x += w + GAP;
             }
             let (text, fg, bg) = match &entry.checksum {
+                _ if entry.damaged => (tr!("backup.damaged"), BAD, BAD.gamma_multiply(0.18)),
                 Some(_) => (tr!("backup.verified"), OK, OK.gamma_multiply(0.18)),
                 None => (tr!("backup.no_checksum"), WARN, WARN.gamma_multiply(0.18)),
             };
@@ -1954,10 +1956,10 @@ impl App {
         self.uboot.ui(ui, idle);
     }
 
-    /// Rescue, and under it Nest's own software for a gen 2.
+    /// Rescue, and under it Nest's own software for a gen 1 or gen 2.
     fn boot_page(&mut self, ui: &mut egui::Ui) {
         self.command_page(ui, Task::Boot, tr!("boot.description"), tr!("task.boot"));
-        // Only with a gen 2 on USB, or while its install runs (the unit
+        // Only with one of them on USB, or while its install runs (the unit
         // leaves USB as it restarts).
         let probe = Task::NestSoftware { backup: PathBuf::new(), factory_reset: false };
         let installing = self.running() && matches!(self.task, Some(Task::NestSoftware { .. }));
@@ -2244,7 +2246,7 @@ impl App {
         }
     }
 
-    /// The setup's offer to update a gen 2's Nest software, too old for it,
+    /// The setup's offer to update a unit's Nest software, too old for it,
     /// first; Cancel stops the run.
     fn offer_ui(&mut self, ctx: &egui::Context) {
         let Some((outdated, _)) = &self.offer else { return };
@@ -2481,7 +2483,7 @@ fn nav_icon(painter: &egui::Painter, page: Page, c: egui::Pos2, color: egui::Col
 fn command_devices(task: &Task) -> &'static [Device] {
     match task {
         Task::Boot => &[Device::Diamond3, Device::J49, Device::Diamond, Device::Onyx],
-        Task::NestSoftware { .. } => &[Device::J49],
+        Task::NestSoftware { .. } => &[Device::Diamond, Device::J49],
         _ => &[Device::Diamond3, Device::Onyx],
     }
 }
@@ -3276,12 +3278,30 @@ mod tests {
             app.logs.phases.iter().map(|row| row.done.map(|(_, ok)| ok)).collect::<Vec<_>>(),
             [Some(true), Some(true), Some(true), None]
         );
+        // A damaged backup, 81 of its blocks unreadable, is not named.
+        let mut damaged = App { flow_run: true, task: Some(Task::BackupSetUp(out.clone())), ..App::default() };
+        std::fs::File::create(&out).unwrap().set_len(512 << 20).unwrap();
+        std::fs::write(unfr0zen_host::nand::checksum_path(&out), "sum").unwrap();
+        let listed = unfr0zen_host::nand::bad_blocks_path(&out);
+        std::fs::write(&listed, (0..81).map(|block| format!("{:08x}\n", block << 17)).collect::<String>()).unwrap();
+        damaged.on_event(Event::Phase(Phase::Backup));
+        damaged.on_event(Event::Done(Err("the backup is damaged".into())));
+        let shown = texts(&render_frames(&mut damaged, WINDOW, 2));
+        assert!(shown.iter().any(|t| t.starts_with("unfr0zen stopped before changing anything")), "{shown:?}");
+        assert!(!shown.iter().any(|t| t.contains("Backup saved") || t.contains("a backup in Backups")), "{shown:?}");
         // A setup that fails after the backup marks its phase and still
         // names the backup.
-        std::fs::write(unfr0zen_host::nand::checksum_path(&out), "sum").unwrap();
+        std::fs::remove_file(&listed).unwrap();
         app.on_event(Event::Done(Err("the unit came back in app mode".into())));
         assert_eq!(app.logs.phases.last().unwrap().done.map(|(_, ok)| ok), Some(false));
         assert_eq!(app.flow_backup.as_deref(), Some(out.as_path()));
+        // What the page says of the unit goes by the phases, not the files.
+        app.flow_backup = None;
+        app.on_event(Event::Phase(Phase::SetUp));
+        app.on_event(Event::Done(Err("the volume is full".into())));
+        app.flow_backup = None;
+        let shown = texts(&render_frames(&mut app, WINDOW, 2));
+        assert!(!shown.iter().any(|t| t.contains("before changing anything")), "{shown:?}");
         // Without a backup first, Backing up is not listed.
         let mut plain = App { flow_run: true, task: Some(Task::SetUp), ..App::default() };
         plain.run = Some(Run::task(|_| {

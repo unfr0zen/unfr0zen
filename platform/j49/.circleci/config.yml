@@ -24,7 +24,7 @@ jobs:
   j49-kernel:
     machine:
       image: ubuntu-2404:current
-    resource_class: medium
+    resource_class: large
     # Where the build image's jobs find its module (.circleci/common.yml).
     working_directory: /tmp/project
     steps:

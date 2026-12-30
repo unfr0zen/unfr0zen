@@ -274,13 +274,15 @@ def main():
     parser.add_argument("--nestlocal", help="the nestlocal to test (default: build one)")
     parser.add_argument("--out", default=os.path.join(ROOT, ".work", "matter-tests"))
     parser.add_argument("--only", nargs="*", help="these test scripts alone")
+    parser.add_argument("--shard", default="1/1", help="I/N: every Nth script from the Ith")
     options = parser.parse_args()
     if os.path.exists(options.out):
         raise SystemExit(f"{options.out} exists: give another --out")
     logs = os.path.join(options.out, "logs")
     os.makedirs(logs)
     nestlocal = options.nestlocal or build()
-    tests = [t for t in TESTS if not options.only or t[0] in options.only]
+    shard, shards = map(int, options.shard.split("/"))
+    tests = [t for t in TESTS if not options.only or t[0] in options.only][shard - 1 :: shards]
     root = ET.Element("testsuites")
     failed = 0
     try:

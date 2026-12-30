@@ -1,4 +1,4 @@
-# cargo-deny, run by the lint workflow (.circleci/lint.yml): the workspace's
+# cargo-deny, run by pre-commit (.pre-commit-config.yaml): the workspace's
 # dependencies against the RustSec advisory database, and where they come
 # from.
 

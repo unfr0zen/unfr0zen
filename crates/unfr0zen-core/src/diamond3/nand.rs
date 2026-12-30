@@ -30,7 +30,7 @@ pub const BLOCK: u32 = 0x2_0000;
 /// The first U-Boot copy may start here, after the FCB and DBBT search areas.
 pub const FIRMWARE: u32 = 0x10_0000;
 /// Stock U-Boot and Linux keep their flash bad block table in the last 4 blocks.
-const BBT_AREA: u32 = 4 * BLOCK;
+pub const BBT_AREA: u32 = 4 * BLOCK;
 
 fn seconds(n: u64) -> Duration {
     Duration::from_secs(n)
@@ -104,33 +104,54 @@ impl Peb {
             Peb::Free
         } else if !vid.starts_with(b"UBI!") {
             Peb::Unknown
-        } else if UBI_FASTMAP.contains(&u32::from_be_bytes([vid[8], vid[9], vid[10], vid[11]])) {
+        } else if UBI_FASTMAP.contains(&Self::volume(headers)) {
             Peb::Fastmap
         } else {
             Peb::Used
         }
     }
+
+    /// The volume a [`Peb::Used`] block's headers name.
+    pub fn volume(headers: &[u8]) -> u32 {
+        be_word(headers, PAGE as usize + 8)
+    }
+
+    /// Where in the block its headers put the volume's data.
+    pub fn data_offset(headers: &[u8]) -> u32 {
+        be_word(headers, 20)
+    }
+}
+
+fn be_word(bytes: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 
 /// Where the image's UBI blocks that fall on this chip's `bad` blocks are
 /// written instead, as (from, to): each volume's block into one the image
 /// holds free or erased, the last first, and a free one dropped. UBI finds
 /// a block by its headers, not its place, unless a fastmap records them.
-/// `kinds` holds each UBI block's [`Peb`] in order; `damaged` blocks,
-/// uncorrectable when the image was read, are not reused.
-pub fn relocate_ubi(kinds: &[Peb], bad: &[u32], damaged: &[u32]) -> Result<Vec<(u32, u32)>> {
+/// `kinds` holds each UBI block's [`Peb`] in order, and is left as the moves
+/// make it; `damaged` blocks, uncorrectable when the image was read, are not
+/// reused, and dropped where the damage took their headers.
+pub fn relocate_ubi(kinds: &mut [Peb], bad: &[u32], damaged: &[u32]) -> Result<Vec<(u32, u32)>> {
     let at = |index: usize| BOOT_SIZE + index as u32 * BLOCK;
-    let mut spare = (0..kinds.len())
-        .rev()
-        .filter(|&i| matches!(kinds[i], Peb::Free | Peb::Erased) && !bad.contains(&at(i)) && !damaged.contains(&at(i)));
+    let fastmap = kinds.contains(&Peb::Fastmap);
     let mut moves = Vec::new();
     for &block in bad.iter().filter(|&&block| (BOOT_SIZE..UBI_END).contains(&block)) {
-        match kinds[((block - BOOT_SIZE) / BLOCK) as usize] {
+        let index = ((block - BOOT_SIZE) / BLOCK) as usize;
+        match kinds[index] {
             Peb::Erased | Peb::Free => {}
-            Peb::Used if !kinds.contains(&Peb::Fastmap) => match spare.next() {
-                Some(to) => moves.push((block, at(to))),
-                None => return device(format!("no free UBI block left in the image for its block {block:#x}")),
-            },
+            Peb::Unknown if damaged.contains(&block) => {}
+            Peb::Used if !fastmap => {
+                let spare = kinds.iter().enumerate().rposition(|(i, kind)| {
+                    matches!(kind, Peb::Free | Peb::Erased) && !bad.contains(&at(i)) && !damaged.contains(&at(i))
+                });
+                let Some(to) = spare else {
+                    return device(format!("no free UBI block left in the image for its block {block:#x}"));
+                };
+                kinds.swap(index, to);
+                moves.push((block, at(to)));
+            }
             Peb::Used | Peb::Fastmap => {
                 return device(format!(
                     "UBI block {block:#x} is bad on this chip, and the image's fastmap pins it there"
@@ -208,8 +229,13 @@ pub fn fcb_matches(fcb: &[(u32, u32)], copies: &[(u32, u32)]) -> bool {
     fcb.iter().all(|(offset, size)| copies.iter().any(|(o, s)| o == offset && size >= s))
 }
 
+/// What U-Boot prints for each block the chip fails to erase.
+const ERASE_FAILURE: &str = "MTD Erase failure: -5";
+/// What it ends with at the first one the chip fails to program.
+const WRITE_FAILURE: &str = " failed -5";
+
 impl<S: Serial, F: Fastboot> Recovery<S, F> {
-    /// The bad blocks recovery's in-memory table found.
+    /// The bad blocks, those of the chip's own bad block table among them.
     pub fn bad_blocks(&mut self) -> Result<Vec<u32>> {
         bad_blocks(&self.console.command("nand bad", seconds(60))?)
     }
@@ -278,45 +304,84 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
         Ok((self.checked_crc(ram_base, size as usize)?, uncorrectable))
     }
 
-    /// The CRC32 of NAND as it reads now, computed on the unit, where an
-    /// uncorrectable page is an error.
-    fn nand_crc(&mut self, offset: u32, size: u32, bad: &[u32]) -> Result<u32> {
-        let ram_base = self.buffer_address();
-        if size as usize > self.buffer_capacity() {
-            return device("NAND read exceeds the fastboot buffer");
-        }
-        let uncorrectable = self.nand_to_ram(offset, size, bad)?;
-        if !uncorrectable.is_empty() {
-            return device(format!("NAND blocks {uncorrectable:#x?} have pages the ECC cannot correct"));
-        }
-        self.checked_crc(ram_base, size as usize)
-    }
-
     /// Erases NAND at `offset` and writes `data` there but in the `bad` blocks,
     /// checked in RAM first and read back after: `data` must be erased there.
-    pub fn write_nand(&mut self, offset: u32, data: &[u8], bad: &[u32]) -> Result<()> {
+    /// Returns the blocks that twice failed to erase, to program or to read
+    /// back; the others hold `data`.
+    pub fn write_nand(&mut self, offset: u32, data: &[u8], bad: &[u32]) -> Result<Vec<u32>> {
+        let mut failed = Vec::new();
+        for block in self.try_write(offset, data, bad)? {
+            let at = (block - offset) as usize;
+            failed.extend(self.try_write(block, &data[at..data.len().min(at + BLOCK as usize)], &[])?);
+        }
+        Ok(failed)
+    }
+
+    /// As write_nand, returning the blocks that failed once.
+    fn try_write(&mut self, offset: u32, data: &[u8], bad: &[u32]) -> Result<Vec<u32>> {
         let ram_base = self.buffer_address();
-        let (size, expected) = self.stage(data)?;
+        let (size, _) = self.stage(data)?;
+        let mut failed = Vec::new();
         for (at, size, is_bad) in pieces(offset, size as u32, bad) {
-            if is_bad {
+            if is_bad || self.program(ram_base + (at - offset), at, size)? {
                 continue;
             }
-            let response = self.console.command(&format!("nand erase {at:#x} {size:#x}"), seconds(120))?;
-            if !response.contains("OK") {
-                return device(format!("nand erase at {at:#x} failed: {}", response.trim()));
-            }
-            let address = ram_base + (at - offset);
-            let response =
-                self.console.command(&format!("nand write.trimffs {address:#x} {at:#x} {size:#x}"), seconds(300))?;
-            if !response.contains(&format!("{size} bytes written: OK")) {
-                return device(format!("nand write at {at:#x} failed: {}", response.trim()));
+            // U-Boot does not say which block failed: each on its own does.
+            for block in (at..at + size).step_by(BLOCK as usize) {
+                if !self.program(ram_base + (block - offset), block, BLOCK.min(at + size - block))? {
+                    failed.push(block);
+                }
             }
         }
-        let actual = self.nand_crc(offset, size as u32, bad)?;
+        let skipped = [bad, failed.as_slice()].concat();
+        let (actual, uncorrectable) = self.tolerant_nand_crc(offset, size as u32, &skipped)?;
+        failed.extend(uncorrectable);
+        let mut expected = data.to_vec();
+        for &block in &failed {
+            let at = (block - offset) as usize;
+            let end = expected.len().min(at + BLOCK as usize);
+            expected[at..end].fill(0xff);
+        }
+        let expected = crc32fast::hash(&expected);
         if actual != expected {
             return device(format!(
                 "NAND {offset:#x}+{size:#x} reads back as CRC32 {actual:08x}, \
                                    the image has {expected:08x}"
+            ));
+        }
+        Ok(failed)
+    }
+
+    /// Erases NAND at `offset` and writes it from RAM. False when a block of
+    /// it fails: U-Boot goes on past one that does not erase and ends with OK,
+    /// and stops at one that does not program.
+    fn program(&mut self, address: u32, offset: u32, size: u32) -> Result<bool> {
+        let response = self.console.command(&format!("nand erase {offset:#x} {size:#x}"), seconds(120))?;
+        if response.contains(ERASE_FAILURE) {
+            return Ok(false);
+        }
+        if !response.contains("OK") || response.contains("Erase failure") {
+            return device(format!("nand erase at {offset:#x} failed: {}", response.trim()));
+        }
+        let write = format!("nand write.trimffs {address:#x} {offset:#x} {size:#x}");
+        let response = self.console.command(&write, seconds(300))?;
+        if response.contains(WRITE_FAILURE) {
+            return Ok(false);
+        }
+        if !response.contains(&format!("{size} bytes written: OK")) {
+            return device(format!("nand write at {offset:#x} failed: {}", response.trim()));
+        }
+        Ok(true)
+    }
+
+    /// Records a block as bad in the chip's bad block table, which the unit's
+    /// own system goes by.
+    pub fn mark_bad(&mut self, block: u32) -> Result<()> {
+        let response = self.console.command(&format!("nand markbad {block:#x}"), seconds(60))?;
+        if !response.contains("successfully marked as bad") {
+            return device(format!(
+                "NAND block {block:#x} fails to erase or to hold data, and could not be marked bad: {}",
+                response.trim()
             ));
         }
         Ok(())
@@ -331,20 +396,17 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
         }))
     }
 
-    /// Writes a new FCB and DBBT for the two U-Boot copies.
+    /// Writes a new FCB and DBBT for the two U-Boot copies, in erased blocks.
     pub fn write_boot_control(&mut self, copies: &[(u32, u32)]) -> Result<()> {
         let &[(fw1, size1), (fw2, size2)] = copies else {
             return device(format!("the FCB needs two U-Boot copies; the image has {}", copies.len()));
         };
-        let response = self.console.command(&format!("nand erase 0 {FIRMWARE:#x}"), seconds(60))?;
-        if !response.contains("OK") {
-            return device(format!("boot control erase failed: {}", response.trim()));
-        }
         let response = self.console.command_allow_failure(
             &format!("nandbcb bcbonly 0 {fw1:#x} {size1:#x} {fw2:#x} {size2:#x}"),
             seconds(60),
         )?;
-        if response.contains("ERROR") {
+        // It erases the FCB's first blocks itself before it writes them.
+        if response.contains("ERROR") || response.contains(ERASE_FAILURE) {
             return device(format!("nandbcb bcbonly failed: {}", response.trim()));
         }
         Ok(())
@@ -354,7 +416,8 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::recovery::tests::{board, uboot, Unit};
+    use crate::common::recovery::tests::{board, board_for, uboot, Unit, Wear, FAULT};
+    use crate::Device;
 
     #[test]
     fn chunks_cover_the_nand_once() {
@@ -397,24 +460,28 @@ mod tests {
         kinds[5] = Peb::Free;
         // Block 5 is free in the image: dropped. 3999 is bad here, 3998 damaged.
         let bad = [block(5), block(7), block(8), block(3999), 0x1fff_0000];
-        let moves = relocate_ubi(&kinds, &bad, &[block(3998)]).unwrap();
+        let moves = relocate_ubi(&mut kinds, &bad, &[block(3998)]).unwrap();
         assert_eq!(moves, [(block(7), block(3997)), (block(8), block(3996))]);
-        assert!(relocate_ubi(&kinds, &[], &[]).unwrap().is_empty());
+        assert_eq!((kinds[7], kinds[3997]), (Peb::Free, Peb::Used));
+        assert!(relocate_ubi(&mut kinds, &bad, &[block(3998)]).unwrap().is_empty(), "already moved");
     }
 
     #[test]
     fn a_volume_block_on_a_bad_block_stays_put_without_room_or_with_a_fastmap() {
         let block = |i: u32| BOOT_SIZE + i * BLOCK;
-        let mut kinds = vec![Peb::Used; 4000];
-        assert!(relocate_ubi(&kinds, &[block(7)], &[]).is_err());
+        let kinds = vec![Peb::Used; 4000];
+        let moves = |kinds: &[Peb], bad: &[u32], damaged: &[u32]| relocate_ubi(&mut kinds.to_vec(), bad, damaged);
+        assert!(moves(&kinds, &[block(7)], &[]).is_err());
+        let mut kinds = kinds;
         kinds[3999] = Peb::Free;
-        assert!(relocate_ubi(&kinds, &[block(7)], &[]).is_ok());
-        assert!(relocate_ubi(&kinds, &[block(7), block(8)], &[]).is_err());
+        assert!(moves(&kinds, &[block(7)], &[]).is_ok());
+        assert!(moves(&kinds, &[block(7), block(8)], &[]).is_err());
         kinds[100] = Peb::Fastmap;
-        assert!(relocate_ubi(&kinds, &[block(7)], &[]).is_err());
+        assert!(moves(&kinds, &[block(7)], &[]).is_err());
         kinds[100] = Peb::Used;
         kinds[7] = Peb::Unknown;
-        assert!(relocate_ubi(&kinds, &[block(7)], &[]).is_err());
+        assert!(moves(&kinds, &[block(7)], &[]).is_err());
+        assert!(moves(&kinds, &[block(7)], &[block(7)]).unwrap().is_empty(), "nothing left of it to move");
     }
 
     #[test]
@@ -460,10 +527,43 @@ mod tests {
         assert!(!unit.borrow().lines.iter().any(|l| l.starts_with("nand")));
         board.write_boot_control(&[(0x10_0000, 0x66800), (0x20_0000, 0x66800)]).unwrap();
         let lines = &unit.borrow().lines;
-        assert_eq!(
-            &lines[lines.len() - 2..],
-            ["nand erase 0 0x100000", "nandbcb bcbonly 0 0x100000 0x66800 0x200000 0x66800"]
-        );
+        assert_eq!(lines.last().unwrap(), "nandbcb bcbonly 0 0x100000 0x66800 0x200000 0x66800");
+    }
+
+    #[test]
+    fn a_worn_block_is_named_and_the_rest_written() {
+        let size = BLOCK as usize;
+        let data: Vec<u8> = (0..4 * size).map(|at| 1 + (at / size) as u8).collect();
+        let block = |i: u32| BOOT_SIZE + i * BLOCK;
+        for wear in [Wear::Erase, Wear::Program, Wear::Read] {
+            let (mut board, unit) = board(Unit { worn: [(block(2), (wear, FAULT))].into(), ..Unit::default() });
+            assert_eq!(board.write_nand(BOOT_SIZE, &data, &[]).unwrap(), [block(2)], "{wear:?}");
+            for i in [0, 1, 3] {
+                assert_eq!(unit.borrow().nand[&block(i)], vec![1 + i as u8; size], "{wear:?}, block {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_that_fails_once_is_written_again() {
+        let data = vec![7u8; 2 * BLOCK as usize];
+        for wear in [Wear::Erase, Wear::Program, Wear::Read] {
+            let worn = [(BOOT_SIZE + BLOCK, (wear, 2))].into();
+            let (mut board, unit) = board(Unit { worn, ..Unit::default() });
+            assert!(board.write_nand(BOOT_SIZE, &data, &[]).unwrap().is_empty(), "{wear:?}");
+            assert_eq!(unit.borrow().nand[&(BOOT_SIZE + BLOCK)], vec![7u8; BLOCK as usize], "{wear:?}");
+        }
+    }
+
+    #[test]
+    fn a_block_is_bad_only_once_u_boot_says_so() {
+        for (target, dram) in [(Device::Diamond3, 0x2000_0000), (Device::Onyx, 0x0800_0000)] {
+            let (mut board, unit) = board_for(Unit { dram, ..Unit::default() }, target);
+            board.mark_bad(BOOT_SIZE).unwrap();
+            assert_eq!(unit.borrow().marked, [BOOT_SIZE].into());
+            unit.borrow_mut().unmarkable = true;
+            assert!(board.mark_bad(BOOT_SIZE + BLOCK).unwrap_err().to_string().contains("could not be marked bad"));
+        }
     }
 
     #[test]
@@ -516,19 +616,6 @@ mod tests {
     }
 
     #[test]
-    fn a_crc_of_an_uncorrectable_block_is_an_error_unless_it_is_skipped() {
-        let block = BOOT_SIZE + BLOCK;
-        let mut unit = Unit::default();
-        unit.uncorrectable.push(block);
-        let (mut board, unit) = board(unit);
-        let error = board.nand_crc(BOOT_SIZE, 2 * BLOCK, &[]).unwrap_err().to_string();
-        assert!(error.contains("0x420000"), "{error}");
-        unit.borrow_mut().lines.clear();
-        board.nand_crc(BOOT_SIZE, 2 * BLOCK, &[block]).unwrap();
-        assert!(!unit.borrow().lines.iter().any(|l| l.starts_with("nand read") && l.contains("0x420000")));
-    }
-
-    #[test]
     fn a_tolerant_crc_counts_uncorrectable_blocks_as_erased_and_names_them() {
         let size = BLOCK as usize;
         let block = BOOT_SIZE + BLOCK;
@@ -543,11 +630,11 @@ mod tests {
     }
 
     #[test]
-    fn a_write_that_reads_back_uncorrectable_fails() {
+    fn a_write_that_reads_back_uncorrectable_names_the_block() {
         let mut unit = Unit::default();
         unit.uncorrectable.push(BOOT_SIZE);
         let (mut board, _) = board(unit);
-        assert!(board.write_nand(BOOT_SIZE, &[1u8; 0x1000], &[]).unwrap_err().to_string().contains("cannot correct"));
+        assert_eq!(board.write_nand(BOOT_SIZE, &[1u8; 0x1000], &[]).unwrap(), [BOOT_SIZE]);
     }
 
     #[test]

@@ -81,6 +81,7 @@ static int calibration_state(int *state) {
 /* nlclient's setter of the backplate's temperature, for a reading of its own. */
 void custom_backplate_temperature(void *sensor, int reading) {
     int offset = 0, state[CALIBRATION_COUNT];
+    reading = settle(reading);
     if (!calibration_read(CALIBRATION_REQUEST, &offset, 1) || offset < -CALIBRATION_WIDEST ||
         offset > CALIBRATION_WIDEST)
         offset = 0;

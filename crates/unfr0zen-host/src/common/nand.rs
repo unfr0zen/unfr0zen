@@ -13,26 +13,28 @@
 //! verify: it is kept in the image as read, the rest of its pages intact, and
 //! it reads differently each time, so a verify leaves it out. The .bad list
 //! beside the image names these blocks and the bad ones. A verify reports the
-//! ones it finds beyond the list, and a restore's read-back fails on any.
+//! ones it finds beyond the list, and a restore's read-back fails on any. An
+//! image with more of them than a chip has bad blocks in its life is damaged:
+//! its backup fails, ahead of any setup, and a restore warns of it.
 //!
 //! A restore writes such a backup back, beside its .sha256. Two areas are not
 //! copied from the image: the FCB blocks, whose ROM encoding a BCH18 read
 //! cannot capture, and the last four blocks, which hold this chip's own bad
 //! block table. The current FCB is kept when it points at the image's U-Boot
 //! copies; otherwise the FCB and DBBT are regenerated from the copies' IVTs.
-//! This chip's bad blocks are skipped, and must be erased in the image, but
-//! in the UBI partition: there UBI finds a block by its headers, so one a
-//! volume holds is written to a block the image holds free instead, and a
-//! free one is dropped. A verify then finds the moved blocks differ.
+//! This chip's bad blocks are skipped, those that fail under the restore
+//! marked bad first, and what the image holds there goes elsewhere or is done
+//! without: `unfr0zen_core::common::restore`. A verify then finds the moved
+//! blocks differ.
 
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
+use unfr0zen_core::common::restore::{Restore, MOST_BAD};
 pub use unfr0zen_core::diamond3::nand::NAND_SIZE;
 use unfr0zen_core::diamond3::nand::{
-    chunks_with_limit, fcb_matches, image_firmware, relocate_ubi, restore_chunks, Peb, BLOCK, BOOT_CONTROL, BOOT_SIZE,
-    UBI_END,
+    chunks_with_limit, fcb_matches, image_firmware, restore_chunks, BBT_AREA, BLOCK, BOOT_CONTROL, BOOT_SIZE,
 };
 use unfr0zen_core::shell::sha256_hex;
 use unfr0zen_core::Result;
@@ -42,8 +44,8 @@ use crate::common::usb::Target;
 use crate::device;
 use crate::flow::{failure, seconds, start_log, HandBack};
 use crate::nand::{
-    bad_blocks_path, checksum_path, file, read_at, read_bad_blocks, read_checked, recorded_sha256, write_bad_blocks,
-    Job,
+    bad_blocks_path, checksum_path, file, read_at, read_bad_blocks, read_checked, recorded_sha256, unreadable_blocks,
+    write_bad_blocks, Job,
 };
 use crate::progress::{stage, stage_with, Progress};
 
@@ -52,6 +54,8 @@ use crate::progress::{stage, stage_with, Progress};
 pub fn is_image(len: u64) -> bool {
     len == u64::from(NAND_SIZE)
 }
+
+const BLOCKS: u32 = NAND_SIZE / BLOCK;
 
 /// Recovery U-Boot, its USB port, and the chip's bad blocks.
 struct Unit {
@@ -119,8 +123,14 @@ pub(crate) fn run(
     report_silicon(progress, &mut board);
     let bad = bad_blocks(progress, &mut board)?;
     let mut unit = Unit { board, port, bad };
+    let mut checked = Ok(());
     let message = match job {
-        Job::Backup(out) => back_up_whole(&mut unit, progress, out, &mut hand_back)?,
+        Job::Backup(out) => {
+            let line = back_up_whole(&mut unit, progress, out, &mut hand_back)?;
+            // The unit goes back to its firmware all the same.
+            checked = check_backup(progress, out);
+            line
+        }
         Job::Verify(image) => {
             let left_out = match verify(&mut unit, progress, image)?.len() {
                 0 => String::new(),
@@ -131,24 +141,61 @@ pub(crate) fn run(
             format!("NAND matches {}{left_out}", image.display())
         }
         Job::Restore(image) => {
-            restore(&mut unit, progress, image, &copies, confirm)?;
-            format!("NAND restored from {}", image.display())
+            let worn = restore(&mut unit, progress, image, &copies, confirm)?;
+            format!("NAND restored from {}{worn}", image.display())
         }
     };
     let Unit { board, port, .. } = unit;
-    start_firmware(progress, board)?;
-    stage(progress, "Wait for the application firmware", || target.wait_restored(seconds(120), &port))?;
+    let started = start_firmware(progress, board).and_then(|()| {
+        stage(progress, "Wait for the application firmware", || target.wait_restored(seconds(120), &port)).map(drop)
+    });
+    outcome(checked, started)?;
     Ok(message)
+}
+
+/// How a run ends: a damaged backup is told of whether or not the unit
+/// started again after it.
+fn outcome(checked: Result<()>, started: Result<()>) -> Result<()> {
+    match (checked, started) {
+        (Err(damaged), Err(error)) => Err(failure(format!("{damaged}. It did not start again: {error}"))),
+        (checked, started) => checked.and(started),
+    }
+}
+
+/// Fails for a damaged backup, as the Backups page and a restore count it.
+fn check_backup(progress: &mut dyn Progress, out: &Path) -> Result<()> {
+    stage(progress, "Check the backup for damage", || refuse_damaged(unreadable_blocks(out)?))
+}
+
+fn refuse_damaged(unreadable: usize) -> Result<()> {
+    if unreadable <= MOST_BAD {
+        return Ok(());
+    }
+    Err(failure(format!(
+        "{unreadable} of this thermostat's {BLOCKS} memory blocks could not be read; its flash memory may be failing. \
+         The backup is damaged, and restoring it may not bring the thermostat back. Nothing was changed on the \
+         thermostat"
+    )))
+}
+
+/// What a restore of a damaged image says first.
+fn damage_warning(unreadable: usize) -> String {
+    if unreadable <= MOST_BAD {
+        return String::new();
+    }
+    format!(
+        "This backup is damaged: {unreadable} of its {BLOCKS} memory blocks could not be read when it was taken. The \
+         thermostat may not start after this restore: continue only if you have no better backup. "
+    )
 }
 
 /// The chip's bad blocks, as recovery U-Boot reads them, reported.
 fn bad_blocks(progress: &mut dyn Progress, board: &mut Board) -> Result<Vec<u32>> {
     let bad = stage(progress, "Check for bad blocks", || board.bad_blocks())?;
-    if bad.is_empty() {
-        progress.status("NAND has no bad blocks");
-    } else {
-        log::info!("Bad blocks: {bad:#x?}");
-        progress.status(&format!("NAND has {} bad blocks; they are skipped and kept as erased", bad.len()));
+    log::info!("Bad blocks, the bad block table's own among them: {bad:#x?}");
+    match bad.iter().filter(|block| !table_blocks().any(|own| own == **block)).count() {
+        0 => progress.status("NAND has no bad blocks"),
+        count => progress.status(&format!("NAND has {count} bad blocks; they are skipped and kept as erased")),
     }
     Ok(bad)
 }
@@ -174,7 +221,8 @@ fn back_up_whole(unit: &mut Unit, progress: &mut dyn Progress, out: &Path, kept:
 }
 
 /// Backs the whole NAND up to `out` from recovery U-Boot on `port`, which
-/// stays at its prompt for what follows. Returns the board and the status line.
+/// stays at its prompt for what follows. Returns the board and the status line,
+/// or fails when the backup is too damaged for anything to follow.
 pub(crate) fn back_up_then(
     board: Board,
     port: &str,
@@ -186,6 +234,7 @@ pub(crate) fn back_up_then(
     let bad = bad_blocks(progress, &mut board)?;
     let mut unit = Unit { board, port: port.to_string(), bad };
     let line = back_up_whole(&mut unit, progress, out, kept)?;
+    check_backup(progress, out)?;
     Ok((unit.board, line))
 }
 
@@ -245,22 +294,24 @@ fn erase_blocks(data: &mut [u8], offset: u32, blocks: &[u32]) {
     }
 }
 
-/// The image's `offset..offset + size` as a restore writes it: each moved
-/// block in its new place, and this chip's `bad` blocks erased.
-fn chunk_to_write(image: &Path, offset: u32, size: u32, moves: &[(u32, u32)], bad: &[u32]) -> Result<Vec<u8>> {
-    let mut data = read_at(image, offset.into(), size as usize)?;
-    for &(from, to) in moves.iter().filter(|(_, to)| (offset..offset + size).contains(to)) {
-        let at = (to - offset) as usize;
-        data[at..at + BLOCK as usize].copy_from_slice(&read_at(image, from.into(), BLOCK as usize)?);
-    }
-    erase_blocks(&mut data, offset, bad);
-    Ok(data)
+/// The blocks that hold the chip's own bad block table, which U-Boot lists as
+/// bad where it uses the table.
+fn table_blocks() -> impl Iterator<Item = u32> {
+    (NAND_SIZE - BBT_AREA..NAND_SIZE).step_by(BLOCK as usize)
 }
 
-/// Compares NAND with the image but for the blocks its list names and those
-/// that read uncorrectable now, which it returns.
+/// The blocks a verify leaves out: those the image's list names, and the
+/// chip's bad block table, which changes as blocks go bad.
+fn left_out(image: &Path) -> Result<Vec<u32>> {
+    let mut blocks = read_bad_blocks(&bad_blocks_path(image))?.unwrap_or_default();
+    blocks.extend(table_blocks());
+    Ok(blocks)
+}
+
+/// Compares NAND with the image but for the blocks [`left_out`] and those that
+/// read uncorrectable now, which it returns.
 fn verify(unit: &mut Unit, progress: &mut dyn Progress, image: &Path) -> Result<Vec<u32>> {
-    let listed = read_bad_blocks(&bad_blocks_path(image))?.unwrap_or_default();
+    let listed = left_out(image)?;
     let skipped = [unit.bad.as_slice(), listed.as_slice()].concat();
     let mut found = Vec::new();
     each_chunk(
@@ -306,13 +357,25 @@ fn verify(unit: &mut Unit, progress: &mut dyn Progress, image: &Path) -> Result<
     Ok(found)
 }
 
+/// What a restore says of the blocks that failed under it, and of the U-Boot
+/// copy they took.
+fn worn_blocks(count: usize, copy: Option<u32>) -> String {
+    let lost = copy.map_or_else(String::new, |copy| format!("; the U-Boot copy at {copy:#x} is lost with them"));
+    match count {
+        0 => String::new(),
+        1 => format!(". 1 block failed and was marked bad{lost}"),
+        _ => format!(". {count} blocks failed and were marked bad{lost}"),
+    }
+}
+
+/// Returns what became of the blocks that failed under it.
 fn restore(
     unit: &mut Unit,
     progress: &mut dyn Progress,
     image: &Path,
     copies: &[(u32, u32)],
     confirm: &mut dyn FnMut(&str) -> bool,
-) -> Result<()> {
+) -> Result<String> {
     let fcb = stage(progress, "Read the FCB", || unit.board.fcb_firmware())?;
     let keep = fcb.as_deref().is_some_and(|fcb| fcb_matches(fcb, copies));
     if keep {
@@ -330,66 +393,66 @@ fn restore(
     let end = ranges.last().map_or(start, |(offset, size)| offset + size);
     let chunks = chunks_with_limit(start, end, unit.board.buffer_capacity().min(0x400_0000) as u32);
     let (start, end) = (chunks[0].0, chunks.last().map_or(0, |c| c.0 + c.1));
-    let (mut lost, mut in_ubi) = (Vec::new(), false);
-    for &block in unit.bad.iter().filter(|&&block| (start..end).contains(&block)) {
-        if read_at(image, block.into(), BLOCK as usize)?.iter().any(|&b| b != 0xff) {
-            if (BOOT_SIZE..UBI_END).contains(&block) {
-                in_ubi = true;
-            } else {
-                lost.push(block);
-            }
-        }
-    }
-    if !lost.is_empty() {
-        return Err(failure(format!(
-            "NAND blocks {lost:#x?} are bad on this chip but hold data in {}: \
-                                    it is another unit's backup, or they went bad since",
-            image.display()
-        )));
-    }
     let listed = read_bad_blocks(&bad_blocks_path(image))?.unwrap_or_default();
-    let moves = if in_ubi {
-        let kinds = (BOOT_SIZE..UBI_END)
-            .step_by(BLOCK as usize)
-            .map(|block| read_at(image, block.into(), Peb::HEADERS).map(|headers| Peb::of(&headers)))
-            .collect::<Result<Vec<_>>>()?;
-        relocate_ubi(&kinds, &unit.bad, &listed)?
-    } else {
-        Vec::new()
-    };
-    let moved = match moves.len() {
-        0 => String::new(),
-        count => {
+    let read = |offset: u32, size: usize| read_at(image, offset.into(), size);
+    let mut plan = Restore::plan(&read, copies, &listed, unit.bad.clone())?;
+    let moved = match plan.moves() {
+        [] => String::new(),
+        moves => {
             log::info!("UBI blocks moved off this chip's bad blocks (from, to): {moves:#x?}");
-            format!(". {count} UBI blocks fall on this chip's bad blocks and are written to free ones instead")
+            format!(". {} UBI blocks fall on this chip's bad blocks and are written to free ones instead", moves.len())
         }
     };
+    let lost_before = plan.lost_copy();
+    let lost = lost_before.map_or_else(String::new, |copy| {
+        format!(". The U-Boot copy at {copy:#x} falls on a bad block; the unit is left with the other one")
+    });
+    let warning = damage_warning(unreadable_blocks(image)?);
     let damage = match listed.iter().filter(|block| (start..end).contains(*block) && !unit.bad.contains(*block)).count() {
         0 => String::new(),
+        _ if !warning.is_empty() => String::new(),
         count => format!(". {count} blocks had uncorrectable pages when this backup was taken; they are written as read, any damage included"),
     };
-    if !confirm(&format!("Erase and write NAND {start:#x}-{end:#x} from {}{moved}{damage}", image.display())) {
+    if !confirm(&format!(
+        "{warning}Erase and write NAND {start:#x}-{end:#x} from {}{moved}{lost}{damage}",
+        image.display()
+    )) {
         return Err(failure("restore not confirmed; NAND untouched"));
     }
-    each_chunk(
+    let known = unit.bad.len();
+    let written = each_chunk(
         progress,
         "Restore",
         &chunks,
         |_, _| false,
-        |offset, size| {
-            unit.board.write_nand(offset, &chunk_to_write(image, offset, size, &moves, &unit.bad)?, &unit.bad)
-        },
-    )?;
-    if !keep {
-        stage(progress, "Regenerate the FCB and DBBT", || unit.board.write_boot_control(copies))?;
+        |offset, size| plan.write(&mut unit.board, offset, size),
+    )
+    .and_then(|()| {
+        if keep {
+            return Ok(());
+        }
+        stage(progress, "Regenerate the FCB and DBBT", || {
+            plan.erase_boot_control(&mut unit.board)?;
+            unit.board.write_boot_control(&plan.copies())
+        })
+    });
+    let worn = plan.bad().len() - known;
+    if worn > 0 {
+        log::warn!(
+            "Blocks marked bad in this restore: {:#x?}; moved (from, to): {:#x?}",
+            &plan.bad()[known..],
+            plan.moves()
+        );
     }
+    written?;
     stage(progress, "Check the FCB against the restored U-Boot copies", || match unit.board.fcb_firmware()? {
         None => Err(failure("no valid FCB after the restore; the boot ROM will not boot from NAND")),
         Some(fcb) if !fcb_matches(&fcb, copies) => {
             Err(failure(format!("the FCB points at {fcb:#x?}, the image has U-Boot at {copies:#x?}")))
         }
         Some(_) => Ok(()),
-    })
+    })?;
+    Ok(worn_blocks(worn, plan.lost_copy().filter(|_| lost_before.is_none())))
 }
 
 #[cfg(test)]
@@ -399,20 +462,55 @@ mod tests {
     use unfr0zen_core::Error;
 
     #[test]
-    fn a_moved_block_is_written_in_its_new_place_and_bad_blocks_erased() {
-        let block = |i: u32| BOOT_SIZE + i * BLOCK;
-        let image = std::env::temp_dir().join(format!("unfr0zen-moved-{}.bin", std::process::id()));
-        let data: Vec<u8> = (0..block(4)).map(|at| (at / BLOCK) as u8).collect();
-        fs::write(&image, &data).unwrap();
-        // Block 1 is bad here and moves to block 3; block 2 is bad and dropped.
-        let written = chunk_to_write(&image, BOOT_SIZE, 4 * BLOCK, &[(block(1), block(3))], &[block(1), block(2)]);
-        fs::remove_file(&image).unwrap();
-        let written = written.unwrap();
-        let blocks: Vec<&[u8]> = written.chunks(BLOCK as usize).collect();
-        let first = (BOOT_SIZE / BLOCK) as u8;
-        assert!(blocks[0].iter().all(|&b| b == first));
-        assert!(blocks[1].iter().chain(blocks[2]).all(|&b| b == 0xff));
-        assert!(blocks[3].iter().all(|&b| b == first + 1));
+    fn a_verify_leaves_out_the_listed_blocks_and_the_chips_table() {
+        let dir = std::env::temp_dir().join(format!("unfr0zen-left-out-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("nand.bin");
+        let table = [0x1ff8_0000, 0x1ffa_0000, 0x1ffc_0000, 0x1ffe_0000];
+        assert_eq!(left_out(&image).unwrap(), table);
+        write_bad_blocks(&bad_blocks_path(&image), &[0x7d0_0000]).unwrap();
+        assert_eq!(left_out(&image).unwrap(), [&[0x7d0_0000][..], &table].concat());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_backup_with_more_unreadable_blocks_than_a_chip_wears_out_fails() {
+        assert!(refuse_damaged(0).is_ok());
+        assert!(refuse_damaged(80).is_ok());
+        for count in [81, 454] {
+            let error = refuse_damaged(count).unwrap_err().to_string();
+            assert!(error.starts_with(&format!("{count} of this thermostat's 4096 memory blocks")), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_backup_is_told_of_even_when_the_unit_does_not_start_again() {
+        let lost = || Err(failure("no USB device"));
+        assert!(outcome(Ok(()), Ok(())).is_ok());
+        assert_eq!(outcome(Ok(()), lost()).unwrap_err().to_string(), "no USB device");
+        assert_eq!(
+            outcome(refuse_damaged(81), Ok(())).unwrap_err().to_string(),
+            refuse_damaged(81).unwrap_err().to_string()
+        );
+        let both = outcome(refuse_damaged(81), lost()).unwrap_err().to_string();
+        assert!(both.starts_with("81 of this thermostat's") && both.ends_with("start again: no USB device"), "{both}");
+    }
+
+    #[test]
+    fn a_restore_warns_of_a_damaged_image_only() {
+        assert_eq!(damage_warning(0), "");
+        assert_eq!(damage_warning(80), "");
+        assert!(damage_warning(454).starts_with("This backup is damaged: 454 of its 4096 memory blocks"));
+    }
+
+    #[test]
+    fn a_restore_tells_of_the_blocks_that_failed_under_it() {
+        assert_eq!(worn_blocks(0, None), "");
+        assert_eq!(worn_blocks(1, None), ". 1 block failed and was marked bad");
+        assert_eq!(
+            worn_blocks(2, Some(0x10_0000)),
+            ". 2 blocks failed and were marked bad; the U-Boot copy at 0x100000 is lost with them"
+        );
     }
 
     #[test]

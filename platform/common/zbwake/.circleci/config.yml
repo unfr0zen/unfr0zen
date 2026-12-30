@@ -8,7 +8,7 @@ version: 2.1
 
 jobs:
   zbwake:
-    executor: build
+    executor: build-large
     steps:
       - checkout
       - keys

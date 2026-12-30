@@ -708,11 +708,12 @@ pub fn keeps_off_phoenix(target: Device, volume: &mut impl Volume, settings: &cr
 
 /// Whether the setup makes nlclient skip its Heat Link wiring errors
 /// (nlclient::heat_link): a Heat Link model whose radio nestlocal holds for
-/// Zigbee or Thread never reaches a wireless Heat Link, and one run without a
-/// Heat Link (wwn_boiler) has none to reach; they (H1, H71 on) would stop it.
+/// Zigbee or Thread never reaches a wireless Heat Link, one run without a
+/// Heat Link (wwn_boiler) has none to reach, and a remote thermostat runs no
+/// equipment; they (H1, H71 on) would stop it.
 pub fn silences_heat_link(target: Device, settings: &crate::bundle::Settings) -> bool {
     matches!(target, Device::J49 | Device::Diamond3 | Device::Onyx)
-        && (settings.zigbee || settings.thread || settings.wwn_boiler)
+        && (settings.zigbee || settings.thread || settings.wwn_boiler || settings.remote)
 }
 
 /// Whether nlclient's WPAN sleep controller answers for wpantund, which a
@@ -780,7 +781,7 @@ pub fn prepare_screen(
             crate::nlclient::dark_theme::patch(source, &mut output)?;
         }
         if heat_link {
-            crate::nlclient::heat_link::patch(source, &mut output)?;
+            crate::nlclient::heat_link::patch(source, &mut output, settings.remote)?;
         }
         if wpan_sleep {
             crate::nlclient::wpan_sleep::patch(source, &mut output)?;
@@ -3000,13 +3001,18 @@ esac
             );
             return;
         };
-        let (_, ret) = crate::nlclient::heat_link::site(&source).unwrap();
+        let (_, ret) = crate::nlclient::heat_link::site(&source, false).unwrap();
         let pki = nestlocal::generate_pki().unwrap();
         let mut volume = nestlocal_unit(Some(&pki));
         volume.files.insert(crate::nlclient::BINARY.into(), ("0:0".into(), 0o755, source.clone()));
         let run = |volume: &mut FakeVolume, options: &Options| {
             set_up_on_device(volume, Device::Diamond3, options, b"ARMV7", &mut no_pki, false, &|source, sections| {
-                crate::nlclient::build(source, &object, sections)
+                let build = if options.remote {
+                    crate::nlclient::builder::build_remote
+                } else {
+                    crate::nlclient::builder::build
+                };
+                Ok(build(source, &object, sections)?.journal)
             })
             .unwrap()
         };
@@ -3015,11 +3021,14 @@ esac
         let screen = volume.files[crate::nlclient::BINARY].2.clone();
         // The check's word, which the radio's builds carry on top of their menus.
         let mut silenced = screen.clone();
-        crate::nlclient::heat_link::patch(&source, &mut silenced).unwrap();
+        crate::nlclient::heat_link::patch(&source, &mut silenced, false).unwrap();
         let changed: Vec<_> =
             (0..screen.len() / 4 * 4).step_by(4).filter(|&i| silenced[i..i + 4] != screen[i..i + 4]).collect();
         let [at] = changed[..] else { panic!("{} words changed", changed.len()) };
         assert_eq!(silenced[at..at + 4], ret.to_le_bytes());
+        let mut early = source.clone();
+        crate::nlclient::heat_link::patch(&source, &mut early, true).unwrap();
+        let first = (0..source.len()).step_by(4).find(|&i| early[i..i + 4] != source[i..i + 4]).unwrap();
         // With the radio taken, the WPAN sleep controller answers for wpantund too.
         let mut answered = silenced.clone();
         crate::nlclient::wpan_sleep::patch(&source, &mut answered).unwrap();
@@ -3043,6 +3052,17 @@ esac
             for &i in &stubs {
                 assert_eq!(output[i..i + 4] == answered[i..i + 4], taken);
             }
+            // As a remote it returns before the power check instead.
+            let alone = output.clone();
+            run(&mut volume, &Options { remote: true, ..on.clone() });
+            let output = &volume.files[crate::nlclient::BINARY].2;
+            assert_eq!(output[first..first + 4], ret.to_le_bytes());
+            assert_eq!(output[at..at + 4], source[at..at + 4]);
+            for &i in &stubs {
+                assert_eq!(output[i..i + 4] == answered[i..i + 4], taken);
+            }
+            run(&mut volume, &on);
+            assert_eq!(volume.files[crate::nlclient::BINARY].2, alone);
             run(&mut volume, &off);
             assert_eq!(volume.files[crate::nlclient::BINARY].2, screen);
         }
@@ -3057,7 +3077,7 @@ esac
         let object = std::env::var_os("NLCLIENT_OBJECT")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| root.join("build/custom-screen.o"));
-        let samples = ["nlclient-genE-6.1-9", "nlclient-genE-6.3-5", "nlclient-genE-6.5-14"];
+        let samples = ["nlclient-genE-6.1-9", "nlclient-genE-6.1-9-2", "nlclient-genE-6.3-5", "nlclient-genE-6.5-14"];
         let (Ok(sources), Ok(object)) = (
             samples.iter().map(|name| std::fs::read(firmware.join(name))).collect::<std::io::Result<Vec<_>>>(),
             std::fs::read(object),

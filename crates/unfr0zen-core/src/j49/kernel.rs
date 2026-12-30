@@ -135,13 +135,44 @@ fn environments(nand: &mut dyn Nand) -> Result<Vec<Option<Environment>>> {
         .iter()
         .map(|&offset| {
             let raw = nand.read(offset / nand::PAGE, nand::ENV_SIZE / nand::PAGE)?;
-            let mut data = Vec::with_capacity(nand::ENV_SIZE);
-            for page in raw.chunks(PAGE_RAW) {
-                data.extend(nand::correct_page(page)?.0);
-            }
-            Ok(Environment::parse(&data))
+            Ok(Environment::from_raw(&raw))
         })
         .collect()
+}
+
+/// The slot's nandbootN, and what in it loads the slot's kernel; refuses one
+/// that does not.
+fn nandboot(env: &Environment, slot: Slot) -> Result<(&str, &str)> {
+    static NBOOT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"nboot\.i \$\{loadaddr\} 0 (0x[0-9a-fA-F]+)").unwrap());
+    let n = slot.number();
+    let script = env.get(&format!("nandboot{n}")).unwrap_or("");
+    let start = nand::boot_partition(slot).0;
+    match NBOOT.captures(script).filter(|c| usize::from_str_radix(&c[1][2..], 16).ok() == Some(start)) {
+        Some(found) => Ok((script, found.get(0).unwrap().as_str())),
+        None => device(format!("nandboot{n} does not load {slot}'s kernel: {script:?}")),
+    }
+}
+
+/// Where the copy after the `active` one goes; refuses a bad block.
+fn next_copy(nand: &mut dyn Nand, active: usize) -> Result<usize> {
+    let target = nand::ENV_COPIES[1 - active];
+    let head = nand.read(target / nand::PAGE, 2)?;
+    if nand::factory_bad(&[head, vec![0xff; BLOCK_RAW - 2 * PAGE_RAW]].concat()) {
+        return device(format!("the environment block at {target:#x} is bad"));
+    }
+    Ok(target)
+}
+
+/// Refuses an environment that cannot be written, or whose nandboot0 and
+/// nandboot1 do not each load their slot's kernel: U-Boot could not be had
+/// boot the other slot.
+pub fn check_switch(nand: &mut dyn Nand) -> Result<()> {
+    let copies = environments(nand)?;
+    let (active, env) = nand::newest(&copies)?;
+    nandboot(env, Slot::Root0)?;
+    nandboot(env, Slot::Root1)?;
+    next_copy(nand, active).map(|_| ())
 }
 
 /// Has U-Boot try the kernel `install` placed first: nandbootNacm, the
@@ -149,19 +180,12 @@ fn environments(nand: &mut dyn Nand) -> Result<Vec<Option<Environment>>> {
 /// as U-Boot does, into the other copy one generation on, and read back;
 /// false when the environment has it already.
 pub fn boot_first(nand: &mut dyn Nand, slot: Slot) -> Result<bool> {
-    static NBOOT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"nboot\.i \$\{loadaddr\} 0 (0x[0-9a-fA-F]+)").unwrap());
     edit_environment(nand, |env| {
-        let n = slot.number();
-        let stock = env.get(&format!("nandboot{n}")).unwrap_or("").to_string();
-        let start = nand::boot_partition(slot).0;
-        let Some(found) = NBOOT.captures(&stock).filter(|c| usize::from_str_radix(&c[1][2..], 16).ok() == Some(start))
-        else {
-            return device(format!("nandboot{n} does not load {slot}'s kernel: {stock:?}"));
-        };
-        let acm = format!("nandboot{n}acm");
+        let (stock, load) = nandboot(env, slot)?;
+        let acm = format!("nandboot{}acm", slot.number());
+        let upper = nand::boot_partition(slot).0 + KERNEL_TAIL;
         let mut new = env.clone();
-        new.set(&acm, stock.replacen(&found[0], &format!("nboot.i ${{loadaddr}} 0 {:#x}", start + KERNEL_TAIL), 1));
+        new.set(&acm, stock.replacen(load, &format!("nboot.i ${{loadaddr}} 0 {upper:#x}"), 1));
         let bootcmd = new.get("bootcmd").unwrap_or("").to_string();
         if !bootcmd.starts_with(&format!("run {acm} || ")) {
             new.set("bootcmd", format!("run {acm} || {bootcmd}"));
@@ -181,13 +205,8 @@ pub fn edit_environment(nand: &mut dyn Nand, edit: impl FnOnce(&Environment) -> 
         return Ok(false);
     }
     new.generation = env.generation.wrapping_add(1);
-    let target = nand::ENV_COPIES[1 - active];
-    let block = target / BLOCK;
-    let head = nand.read(block * PAGES_PER_BLOCK, 2)?;
-    if nand::factory_bad(&[head, vec![0xff; BLOCK_RAW - 2 * PAGE_RAW]].concat()) {
-        return device(format!("the environment block at {target:#x} is bad"));
-    }
-    check(nand.erase(block)?, format!("erasing the environment block at {target:#x}"))?;
+    let target = next_copy(nand, active)?;
+    check(nand.erase(target / BLOCK)?, format!("erasing the environment block at {target:#x}"))?;
     program(nand, target / nand::PAGE, &nand::encode(&new.to_bytes()?))?;
     if environments(nand)?[1 - active].as_ref() != Some(&new) {
         return device("the environment reads back wrong");
@@ -250,6 +269,36 @@ mod tests {
         kernel[12..16].copy_from_slice(&(300_000u32 - 64).to_be_bytes());
         install(&mut image, Slot::Root0, &kernel).unwrap();
         assert_eq!(read(&mut image, Slot::Root0, true).unwrap(), Some(kernel));
+    }
+
+    #[test]
+    fn a_unit_whose_other_slot_could_not_be_booted_is_refused() {
+        let mut image = unit();
+        assert!(check_switch(&mut image).unwrap_err().to_string().contains("nandboot1"));
+        image.unlock().unwrap();
+        let nandboot1 = "nboot.i ${loadaddr} 0 0x3A00000 && bootm".to_string();
+        edit_environment(&mut image, |env| {
+            let mut new = env.clone();
+            new.set("nandboot1", nandboot1);
+            Ok(new)
+        })
+        .unwrap();
+        check_switch(&mut image).unwrap();
+        let (active, _) = nand::newest(&environments(&mut image).unwrap()).map(|(at, env)| (at, env.clone())).unwrap();
+        image.raw[nand::ENV_COPIES[1 - active] / nand::PAGE * PAGE_RAW + nand::PAGE] = 0;
+        assert!(check_switch(&mut image).unwrap_err().to_string().contains("is bad"));
+    }
+
+    #[test]
+    fn a_copy_an_interrupted_write_left_is_written_over_from_the_other() {
+        let mut image = unit();
+        let page = nand::ENV_COPIES[1] / nand::PAGE * PAGE_RAW;
+        image.raw[page..page + 64].iter_mut().for_each(|byte| *byte ^= 0xff);
+        assert!(nand::correct_page(&image.raw[page..page + PAGE_RAW]).is_err());
+        assert!(boot_first(&mut image, Slot::Root0).unwrap());
+        let copies = environments(&mut image).unwrap();
+        assert_eq!(copies[0].as_ref().unwrap().generation, 0, "the good copy stays");
+        assert_eq!(nand::newest(&copies).unwrap().0, 1);
     }
 
     #[test]

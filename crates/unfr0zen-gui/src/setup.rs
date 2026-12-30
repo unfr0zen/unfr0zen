@@ -435,7 +435,11 @@ impl App {
             ui.add_space(40.0);
             ui.vertical(|ui| {
                 ui.add_space(20.0);
+                // No generation's run writes to the unit in these phases.
+                let unchanged = (self.logs.phases.iter())
+                    .all(|row| matches!(row.phase, Phase::DownloadMode | Phase::Recovery | Phase::Backup));
                 let (title, about) = match &error {
+                    Some(_) if unchanged => (tr!("setup.failed_title"), tr!("setup.failed_unchanged_about")),
                     Some(_) => (tr!("setup.failed_title"), tr!("setup.failed_about")),
                     None => (tr!("setup.running_title"), tr!("setup.running_about")),
                 };

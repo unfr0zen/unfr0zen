@@ -8,5 +8,6 @@ pub(crate) mod eventlog;
 pub(crate) mod nlsettings;
 pub(crate) mod screen;
 pub(crate) mod settings_ui;
+pub(crate) mod settle;
 pub(crate) mod theme;
 pub(crate) mod theme_install;

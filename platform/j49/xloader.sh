@@ -6,6 +6,11 @@
 # diamond-usb-loader differs from it only in the muxing of pins the loader
 # does not use (GPIO_42, UART1 flow control, the second USB port).
 #
+# Its boot list (get_boot_devices_list) knows only SYSBOOT values 15 and 47;
+# with the list empty x-loader hangs at "Images exhausted". It is built to
+# serve USB there instead, as platform/diamond/xloader.sh does: the boot ROM's
+# USB identity does not tell a gen 1, which straps neither, from a gen 2.
+#
 # Built as kernel.sh builds the kernel, with Ubuntu 14.04's
 # arm-linux-gnueabihf-gcc 4.8 in Docker, in ARM state: the units' own
 # x-loader is ARM code, and the board's assembly (platform.S) is called with
@@ -47,6 +52,8 @@ git -C "$source" archive --format=tar "$commit" x-loader | docker run --rm -i -v
     mkdir /src
     tar -x -C /src
     cd /src/x-loader
+    sed -i "/Images exhausted/i\\	do_usb();" lib/board.c
+    grep -B1 "Images exhausted" lib/board.c | grep -q do_usb
     m="make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf-"
     $m CC="arm-linux-gnueabihf-gcc -marm" j49-usb-loader_config > /dev/null
     $m CC="arm-linux-gnueabihf-gcc -marm" > make.log 2>&1 || { tail -n 40 make.log; exit 1; }

@@ -173,7 +173,10 @@ error by its index in nlclient's wiring error names, from
 Its first check, the thermostat's power (`errorheatlinkconnectionnopower`),
 stays: with Zigbee or Thread the setup makes the function return where that
 check's paths meet (`crates/unfr0zen-core/src/nlclient/heat_link.rs`), where
-6.4-8 returns for a Works With Nest boiler; 6.5-14 has no such mode. One
+6.4-8 returns for a Works With Nest boiler; 6.5-14 has no such mode. On a
+remote thermostat, whatever its radio, it returns before the power check too,
+right after the collector call: that check only looks for C and Rh among the
+terminals, which are simulated there, and nlclient's 1H and 1C have no C. One
 word, `pop` or, in a frame pointer build, `ldmdb r11`, restoring what its
 prologue saved; discovery checks nothing between moves sp (or, with a frame
 pointer, r11 and the r12 it is set from) before that point.
@@ -203,8 +206,11 @@ switch (`crates/unfr0zen-core/src/nlclient/phoenix.rs`): the check is
 `cmp r0, #0` on the model test, then `beq` past the switch (6.1-9), which
 becomes `b`, or `bne` to it (6.3-5, 6.5-14), which becomes a no-op; the
 switch is `mov r1, #1`, `mov r0, rN` and a call to the setter that loads
-`isonphoenix` at its start. Gen 3 builds from 6.0-6 test the same model,
-which a gen 3 never is, and are left as they are.
+`isonphoenix` at its start. Another 6.1-9 build inlines the model test,
+`cmp rN, #4` and `beq` to the switch, after branching to the virtual test
+instead for a class overriding it, which goes to the same switch: there the
+call becomes the no-op. Gen 3 builds from 6.0-6 test the same model, which a
+gen 3 never is, and are left as they are.
 
 ## Screen hand-over
 
@@ -327,6 +333,30 @@ the reading in hundredths of a °C before the offset), from which nestlocal
 reports the backplate's own temperature. nestlocal offers the offset once an
 nlclient has written that file; the setup finds both calls in every build
 from 5.6-7 on.
+
+## The backplate's readings after a start
+
+The backplate's own firmware takes the unit's heat off each temperature reading,
+by a model of its last ten minutes of samples, one every 30 s: how long the unit
+was awake, and what its sensors read. nlclient resets the backplate at every
+start, whether a restart of its own or the unit's, which clears those samples.
+The firmware then copies its first sample into all 20 places and takes the unit
+for one awake throughout, so its readings can be off by up to a few °C, either
+way, until ten minutes of new samples replace them.
+
+The call the calibration goes through takes care of it first (`src/settle.h`):
+the last reading before the start counts in full at the first one after it and
+fades out over ten minutes, so each lies between the two. One older than ten
+minutes, or more than 5 °C away, is not used, nor is one the backplate had not
+settled for. Its age counts from before the first of several starts, so a crash
+loop does not hold it. The wake thresholds stay the backplate's own, so the unit
+may wake more often meanwhile. A reset nlclient makes later, without a start, is
+not covered.
+
+The last reading is in `/var/run/unfr0zen/backplate.reading`. nestlocal keeps a
+copy on the data volume, about every two minutes, and puts it back as the unit
+starts (`crates/nestlocal/src/nlclient/settle.rs`), so an update, a restart and
+a short power cut are covered alike, where the unit keeps the time over them.
 
 ## The dial's theme
 
