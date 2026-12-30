@@ -24,8 +24,8 @@
 //!   RequestSleep, and nestlocal reports its connection then; after each wake
 //!   it calls WakeUp and counts nestlocal as holding the unit awake until it
 //!   calls ReleaseResource, which nestlocal does after a few seconds: time
-//!   for nlclient to fetch a change and for the answers to go out, or at once
-//!   after a wake for a neighbour solicitation alone. Each wake
+//!   for nlclient to fetch a change and for the answers to go out, or, after a
+//!   wake that brought nestlocal nothing, no later than nlclient itself. Each wake
 //!   also lets the bridge send to the broker if its keepalive is due, and
 //!   the unit stays awake while the connection waits on the broker: a
 //!   ping's answer, a dial (mqtt/client.rs).
@@ -52,7 +52,7 @@
 //! A Thread RCP uses the same interrupt and programs host wake deadlines in
 //! the radio. While thread0 exists, its daemon's idle record gates suspend.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -77,14 +77,18 @@ const HEADER_LEN: usize = 40;
 const REPORT_DELAY: Duration = Duration::from_millis(300);
 /// WakeUp holds the unit awake this long: a message's round trips.
 const WAKE_HOLD: Duration = Duration::from_secs(3);
-/// When a wake is checked for a solicitation alone.
-const SOLICITATION_HOLD: Duration = Duration::from_millis(300);
+/// When a wake is checked for having brought nothing. nlclient holds the unit
+/// this long after every wake: a check any sooner would let it sleep no
+/// earlier, and could miss what nlclient has to say.
+const QUIET_CHECK: Duration = Duration::from_secs(1);
 /// nlsleepd answers at once; one it drops must not hang the loop.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long before asking an nlsleepd that did not take a registration again.
 const ENROLL_RETRY: Duration = Duration::from_secs(10);
 /// Arrivals at the last sleep nestlocal agreed to.
 static BEFORE_SLEEP: Mutex<Option<Arrivals>> = Mutex::new(None);
+/// Arrivals when nestlocal let go of a wake that had brought nothing.
+static LET_GO: Mutex<Option<Arrivals>> = Mutex::new(None);
 
 /// The error of a call nlsleepd let time out.
 const NO_ANSWER: &str = "no answer";
@@ -393,24 +397,24 @@ fn sleep_blocked(matter: bool, ready: bool, commissioning: bool) -> bool {
 /// Releases the unit once nothing holds it.
 fn release_when_idle(bus: zbus::Connection, matter: bool, ready: Arc<AtomicBool>, before: Option<Arrivals>) {
     tokio::spawn(async move {
-        if let Some(before) = before {
-            tokio::time::sleep(SOLICITATION_HOLD).await;
-            if Arrivals::read().is_some_and(|now| now.solicitation_only(&before))
+        let thread = || std::path::Path::new("/sys/class/net/thread0").exists();
+        let mut rest = WAKE_HOLD;
+        if before.is_some() && !thread() {
+            tokio::time::sleep(QUIET_CHECK).await;
+            if Arrivals::read() == before
                 && ready.load(Ordering::SeqCst)
                 && !sleep_blocked(matter, true, crate::matter::sleep_blocked())
                 && !holding()
             {
+                *LET_GO.lock().unwrap() = before;
                 release(&bus).await;
                 return;
             }
+            rest -= QUIET_CHECK;
         }
         let mut logged = None;
         loop {
-            let hold = if std::path::Path::new("/sys/class/net/thread0").exists() {
-                Duration::from_millis(100)
-            } else {
-                WAKE_HOLD
-            };
+            let hold = if thread() { Duration::from_millis(100) } else { std::mem::replace(&mut rest, WAKE_HOLD) };
             tokio::time::sleep(hold).await;
             if !ready.load(Ordering::SeqCst) {
                 return;
@@ -439,53 +443,46 @@ fn release_when_idle(bus: zbus::Connection, matter: bool, ready: Arc<AtomicBool>
     });
 }
 
-/// Neighbour solicitations and TCP/UDP packets the kernel has received.
+/// What has come for nestlocal so far, to compare with what had come before.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Arrivals {
-    solicitations: u64,
-    transport: u64,
+    /// TCP and UDP packets from outside the unit.
+    network: u64,
+    /// What nlclient told or was told (cloud::news).
+    nlclient: u64,
+    zigbee: u64,
+    /// Alarms that went off, each a wake of nestlocal's own.
+    alarms: u64,
 }
 
+static ALARMS: AtomicU64 = AtomicU64::new(0);
+
 impl Arrivals {
-    #[cfg(target_os = "linux")]
     fn read() -> Option<Arrivals> {
         let snmp = std::fs::read_to_string("/proc/net/snmp").ok()?;
         let snmp6 = std::fs::read_to_string("/proc/net/snmp6").ok()?;
-        Arrivals::parse(&snmp, &snmp6)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn read() -> Option<Arrivals> {
-        None
-    }
-
-    /// From /proc/net/snmp (Tcp counts IPv6 too) and /proc/net/snmp6.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn parse(snmp: &str, snmp6: &str) -> Option<Arrivals> {
-        let lines: Vec<&str> = snmp.lines().collect();
-        let v4 = |protocol: &str, name: &str| -> Option<u64> {
-            let prefix = format!("{protocol}:");
-            let mut rows = lines.iter().filter(|l| l.starts_with(&prefix));
-            let names = rows.next()?.split_whitespace();
-            let values = rows.next()?.split_whitespace();
-            names.zip(values).find(|(n, _)| *n == name)?.1.parse().ok()
-        };
-        let v6 = |name: &str| -> Option<u64> {
-            snmp6.lines().find_map(|l| {
-                let mut fields = l.split_whitespace();
-                (fields.next()? == name).then(|| fields.next()?.parse().ok())?
-            })
-        };
+        let loopback = std::fs::read_to_string("/sys/class/net/lo/statistics/rx_packets").ok()?;
         Some(Arrivals {
-            solicitations: v6("Icmp6InNeighborSolicits")?,
-            transport: v4("Tcp", "InSegs")? + v4("Udp", "InDatagrams")? + v6("Udp6InDatagrams")?,
+            network: transport(&snmp, &snmp6)?.wrapping_sub(loopback.trim().parse().ok()?),
+            nlclient: crate::cloud::news(),
+            zigbee: crate::zigbee::messages(),
+            alarms: ALARMS.load(Ordering::SeqCst),
         })
     }
+}
 
-    /// A solicitation and no TCP or UDP since `before`.
-    fn solicitation_only(&self, before: &Arrivals) -> bool {
-        self.solicitations > before.solicitations && self.transport == before.transport
-    }
+/// The TCP and UDP packets in /proc/net/snmp (Tcp counts IPv6 too) and
+/// /proc/net/snmp6.
+fn transport(snmp: &str, snmp6: &str) -> Option<u64> {
+    let v4 = |protocol: &str, name: &str| -> Option<u64> {
+        let prefix = format!("{protocol}:");
+        let mut rows = snmp.lines().filter(|l| l.starts_with(&prefix));
+        let names = rows.next()?.split_whitespace();
+        let values = rows.next()?.split_whitespace();
+        names.zip(values).find(|(n, _)| *n == name)?.1.parse().ok()
+    };
+    let udp6 = snmp6.lines().find_map(|l| l.strip_prefix("Udp6InDatagrams")?.trim().parse::<u64>().ok())?;
+    Some(v4("Tcp", "InSegs")? + v4("Udp", "InDatagrams")? + udp6)
 }
 
 async fn release(bus: &zbus::Connection) {
@@ -570,12 +567,18 @@ impl SleepClient {
     /// has something to say.
     #[zbus(name = "RequestSleep")]
     async fn request_sleep(&self) -> (String, bool) {
-        if sleep_blocked(self.matter, self.ready.load(Ordering::SeqCst), crate::matter::sleep_blocked())
-            || holding()
-            || (self.zigbee
-                && (crate::zigbee::wakeup::pending() || crate::zigbee::updating() || crate::zigbee::polling_fast()))
-            || crate::system::thread_sleep::blocked()
-        {
+        // What came since a quiet wake was let go of gets the hold of one that
+        // brought something: declining has nlsleepd call WakeUp again.
+        let let_go = LET_GO.lock().unwrap().take();
+        let blocked = |arrived: Option<Arrivals>| {
+            (let_go.is_some() && let_go != arrived)
+                || sleep_blocked(self.matter, self.ready.load(Ordering::SeqCst), crate::matter::sleep_blocked())
+                || holding()
+                || (self.zigbee
+                    && (crate::zigbee::wakeup::pending() || crate::zigbee::updating() || crate::zigbee::polling_fast()))
+                || crate::system::thread_sleep::blocked()
+        };
+        if blocked(Arrivals::read()) {
             return (ENTITY_PATH.into(), false);
         }
         if self.wake.is_some() {
@@ -585,13 +588,14 @@ impl SleepClient {
             report(&self.bus, conn.remote).await;
         }
         // Again, after the report's delay: a command may have come meanwhile.
-        let radio = self.zigbee && crate::zigbee::wakeup::pending();
-        if radio || crate::system::thread_sleep::blocked() || holding() {
+        // What comes from here on is the next wake's.
+        let arrived = Arrivals::read();
+        if blocked(arrived) {
             return (ENTITY_PATH.into(), false);
         }
         let iface = self.iface.clone();
         let _ = tokio::task::spawn_blocking(move || crate::system::arp::check(&iface)).await;
-        *BEFORE_SLEEP.lock().unwrap() = Arrivals::read();
+        *BEFORE_SLEEP.lock().unwrap() = arrived;
         (ENTITY_PATH.into(), true)
     }
 
@@ -651,6 +655,7 @@ impl Alarm {
         if n != 8 {
             return Err(std::io::Error::last_os_error());
         }
+        ALARMS.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -751,18 +756,10 @@ mod tests {
     }
 
     #[test]
-    fn arrivals_count_solicitations_and_tcp_and_udp_over_both_ip_versions() {
-        assert_eq!(Arrivals::parse(SNMP, SNMP6), Some(Arrivals { solicitations: 7, transport: 190 }));
-        assert_eq!(Arrivals::parse("Ip: a\nIp: 1\n", SNMP6), None);
-    }
-
-    #[test]
-    fn only_a_wake_that_brought_a_solicitation_and_nothing_else_is_released_at_once() {
-        let before = Arrivals { solicitations: 7, transport: 190 };
-        assert!(Arrivals { solicitations: 8, transport: 190 }.solicitation_only(&before));
-        assert!(!Arrivals { solicitations: 8, transport: 191 }.solicitation_only(&before));
-        assert!(!before.solicitation_only(&before));
-        assert!(!Arrivals { solicitations: 7, transport: 191 }.solicitation_only(&before));
+    fn arrivals_count_tcp_and_udp_over_both_ip_versions() {
+        assert_eq!(transport(SNMP, SNMP6), Some(190));
+        assert_eq!(transport("Ip: a\nIp: 1\n", SNMP6), None);
+        assert_eq!(transport(SNMP, "Ip6InReceives 500\n"), None);
     }
 
     #[test]

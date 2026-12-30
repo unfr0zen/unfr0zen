@@ -25,6 +25,7 @@ mod ota;
 mod polling;
 mod radio;
 mod role;
+pub use ezsp::messages;
 use nestlocal::radio::spi;
 pub use nestlocal::radio::wakeup;
 pub use ota::busy as updating;

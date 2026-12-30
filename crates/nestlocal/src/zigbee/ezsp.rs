@@ -8,10 +8,18 @@
 //! while nHOST_INT says some are waiting.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::spi::Spi;
 use crate::device::NcpWake;
+
+/// Messages that came over the network since nestlocal started.
+static MESSAGES: AtomicU64 = AtomicU64::new(0);
+
+pub fn messages() -> u64 {
+    MESSAGES.load(Ordering::Relaxed)
+}
 
 pub mod id {
     pub const VERSION: u8 = 0x00;
@@ -157,7 +165,10 @@ impl Ezsp {
         }
         let (frame_id, params) = self.exchange(id::CALLBACK, &[])?;
         match frame_id {
-            id::INCOMING_MESSAGE_HANDLER => self.heard = Some(Instant::now()),
+            id::INCOMING_MESSAGE_HANDLER => {
+                self.heard = Some(Instant::now());
+                MESSAGES.fetch_add(1, Ordering::Relaxed);
+            }
             id::MESSAGE_SENT_HANDLER => {
                 self.awaiting.pop_front();
             }

@@ -22,6 +22,7 @@ pub(crate) mod weather;
 use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -42,6 +43,24 @@ use crate::cloud::weather::Outdoor;
 use crate::logf;
 
 pub(crate) const TIER_NAME: &str = "local";
+
+static NEWS: AtomicU64 = AtomicU64::new(0);
+
+/// How often nlclient has told nestlocal something, or been told.
+pub fn news() -> u64 {
+    NEWS.load(Ordering::Relaxed)
+}
+
+fn count_news() {
+    NEWS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Whether a request always does: on every wake, whatever happened, nlclient
+/// may renew its subscribe (counted when it brings or gets something) and ask
+/// for weather it does not have.
+fn tells(path: &str) -> bool {
+    !path.ends_with("/subscribe") && !path.starts_with("/weather/")
+}
 
 pub struct Cloud {
     pub store: Arc<Store>,
@@ -283,6 +302,9 @@ impl Cloud {
             logf!("> {method} {uri}\n  {}\n  {shown}", headers.join("\n  "));
         }
         let path = uri.path();
+        if tells(path) {
+            count_news();
+        }
         match path {
             "/entry" => self.entry(),
             "/passphrase" => self.reply(&json!({"value": "LOCAL00", "expires": now_ms() + 3_600_000})),
@@ -399,6 +421,7 @@ impl Cloud {
         let chunked = body.get("chunked").and_then(Value::as_bool).unwrap_or(false);
         let mut keys = BTreeSet::new();
         let mut out = Vec::new();
+        let mut told = false;
         for m in objects_of(&body) {
             let Some(key) = m.get("object_key").and_then(Value::as_str).filter(|k| !k.is_empty()) else {
                 continue;
@@ -406,6 +429,7 @@ impl Cloud {
             keys.insert(key.to_string());
             let (rev, ts) = (int(m.get("object_revision")), int(m.get("object_timestamp")));
             let whole = matches!(m.get("value"), Some(Value::Object(v)) if !v.is_empty());
+            told |= whole;
             if let Some(Value::Object(v)) = m.get("value") {
                 // A bucket the device sends whole: take it as it stands,
                 // unless ours is newer (Home Assistant changed it since).
@@ -452,6 +476,9 @@ impl Cloud {
                 Some(_) => {}
             }
         }
+        if told || !out.is_empty() {
+            count_news();
+        }
         if !out.is_empty() || !chunked {
             return self.reply_bytes(objects_json(&out));
         }
@@ -477,6 +504,7 @@ impl Cloud {
                         if verbose {
                             logf!("< (push) {}", crate::thermostat::commands::redact_pin_hash(&String::from_utf8_lossy(&bytes)));
                         }
+                        count_news();
                         let _ = tx.send(Bytes::from(bytes)).await;
                         return;
                     }
@@ -631,6 +659,14 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
             assert!(reply.contains("error_description"), "{bad}");
         }
+    }
+
+    #[test]
+    fn only_what_nlclient_asks_on_every_wake_tells_nothing() {
+        assert!(tells("/transport/device/09AA01/put"));
+        assert!(tells("/schedules/create"));
+        assert!(!tells("/transport/device/09AA01/subscribe"));
+        assert!(!tells("/weather/v1"));
     }
 
     #[tokio::test]
