@@ -100,6 +100,12 @@ const NETWORK_INIT_PARENT_INFO_IN_TOKEN: u16 = 0x0001;
 const JOINING_NETWORK: u8 = 1;
 const JOINED_NETWORK: u8 = 2;
 const JOINED_NETWORK_NO_PARENT: u8 = 3;
+/// How long after the radio starts a router's wiring is first looked at:
+/// nlclient has saved what it found by then.
+const WIRING_SAVED: Duration = Duration::from_secs(120);
+/// Whether nestlocal has asked a router to rejoin as an end device since it
+/// started: a unit no parent takes as one goes back to routing.
+static DEMOTED: AtomicBool = AtomicBool::new(false);
 /// UTCTime's zero, 2000-01-01 UTC, in seconds since 1970.
 const ZIGBEE_EPOCH: u64 = 946_684_800;
 const NO_TIME: u32 = 0xFFFF_FFFF;
@@ -216,8 +222,8 @@ pub fn start(bridge: Arc<Bridge>, store: PathBuf, settings: PathBuf) {
                 Ok(()) => {
                     if let Some(endpoints) = nest.grown() {
                         nest.endpoints = endpoints;
+                        logf!("zigbee: the unit's equipment changed; serving its new endpoints");
                     }
-                    logf!("zigbee: the unit's equipment changed; serving its new endpoints");
                     continue;
                 }
                 Err(e) => {
@@ -239,8 +245,8 @@ fn reported(bridge: &Bridge) -> bool {
     buckets.contains_key("device") && buckets.contains_key("shared")
 }
 
-/// Runs the radio until it fails (an error), or until equipment the unit
-/// reports adds endpoints (Ok), which only a reset radio takes.
+/// Runs the radio until it fails (an error), or until it needs a reset (Ok):
+/// to take the endpoints of equipment the unit reports, or to route again.
 fn run(
     nest: &Nest,
     ota: &mut ota::Ota,
@@ -271,6 +277,8 @@ fn run(
     let mut joined = None;
     // While the unit's parent does not answer: finding one again.
     let mut orphan: Option<Orphan> = None;
+    // When a router's wiring is next looked at, since boot.
+    let mut next_wiring = since_boot() + WIRING_SAVED;
     if up {
         joined = Some(on_network(&mut ezsp, settings, &mut polling)?);
         keep(&mut ezsp, store);
@@ -444,11 +452,26 @@ fn run(
                 }
                 state => {
                     if let Some(orphan) = &mut orphan {
+                        if orphan.routes_again() {
+                            logf!("zigbee: no parent took the unit as an end device: a router again");
+                            return Ok(());
+                        }
                         logf!("zigbee: network state {state}");
                         ezsp.sleep_between_exchanges(false);
                         orphan.tick(&mut ezsp, since_boot())?;
                     }
                 }
+            }
+        }
+        let look = since_boot() >= next_wiring && !ota::busy();
+        if let (Some((Role::Router, channel)), None, true) = (joined, &orphan, look) {
+            next_wiring = since_boot() + FULL_REPORT;
+            if role::wanted(settings) == Role::SleepyEndDevice && !DEMOTED.swap(true, Ordering::Relaxed) {
+                logf!("zigbee: a router with no C wire to power it: rejoining as a sleepy end device");
+                orphan = Some(Orphan::demoted(&mut ezsp, channel, since_boot())?);
+                joined = Some((Role::SleepyEndDevice, channel));
+                // Whatever was on its way is lost.
+                server.next_full = Instant::now();
             }
         }
         // On the network, with a parent where it needs one.
@@ -480,9 +503,8 @@ fn run(
 /// neither. Its role and the network's channel.
 fn on_network(ezsp: &mut Ezsp, settings: &Path, polling: &mut Polling) -> Result<(Role, u8), String> {
     let (role, channel) = network::joined(ezsp)?;
-    let wanted = role::wanted(settings);
-    if role != wanted {
-        logf!("zigbee: on the network as a {role}, where the wiring calls for a {wanted}: pairing again joins as one");
+    if (role, role::wanted(settings)) == (Role::SleepyEndDevice, Role::Router) {
+        logf!("zigbee: on the network as a {role}, where the wiring can power a router: pairing again joins as one");
     }
     match role {
         Role::SleepyEndDevice => {

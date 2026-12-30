@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::ezsp::{id, status, Ezsp};
+use super::role::Role;
 use crate::logf;
 use crate::matter::timer::since_boot;
 
@@ -144,20 +145,41 @@ pub struct Orphan {
     attempts: u32,
     /// When the next is due, since boot.
     next: Duration,
+    /// A router until a parent takes it.
+    router: bool,
 }
 
 const FIRST_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
 const ALL_CHANNELS: u32 = 0x07FF_F800;
+/// Rejoins a router asks for as an end device before it routes again.
+const DEMOTIONS: u32 = 3;
 
 impl Orphan {
     pub fn new(channel: u8, now: Duration) -> Orphan {
-        Orphan { channel, attempts: 0, next: now }
+        Orphan { channel, attempts: 0, next: now, router: false }
+    }
+
+    /// A router that rejoins its network as a sleepy end device, keeping its
+    /// keys, its counters and its place on the coordinator; the first rejoin
+    /// is asked for here.
+    pub fn demoted(ezsp: &mut Ezsp, channel: u8, now: Duration) -> Result<Orphan, String> {
+        const RETRY_DEVICE_TYPE: u8 = 0x25;
+        ezsp.expect(id::SET_VALUE, &[RETRY_DEVICE_TYPE, 1, Role::SleepyEndDevice.node_type()])?;
+        let mut orphan = Orphan { router: true, ..Orphan::new(channel, now) };
+        orphan.tick(ezsp, now)?;
+        Ok(orphan)
     }
 
     /// Whether the next rejoin is due.
     pub fn due(&self, now: Duration) -> bool {
         now >= self.next
+    }
+
+    /// Whether it goes back to routing, which its radio does once reset: a
+    /// router no parent took, all in range being full for one.
+    pub fn routes_again(&self) -> bool {
+        self.router && self.attempts >= DEMOTIONS
     }
 
     /// Asks the stack for the next rejoin when it is due; the stack reports
@@ -167,6 +189,8 @@ impl Orphan {
             return Ok(());
         }
         let (secured, channels) = attempt(self.attempts, self.channel);
+        // A router has the network's key.
+        let secured = secured || self.router;
         let mut params = vec![u8::from(secured)];
         params.extend(channels.to_le_bytes());
         logf!(
@@ -225,6 +249,14 @@ mod tests {
         assert!(polling.parent_lost(0x40, Duration::from_secs(115)));
         assert!(!polling.parent_lost(0x00, Duration::from_secs(115)), "answered");
         assert!(!Polling::default().parent_lost(0x40, Duration::from_secs(115)), "the stack's own poll");
+    }
+
+    #[test]
+    fn only_a_router_no_parent_took_goes_back_to_routing() {
+        let after = |attempts, router| Orphan { channel: 25, attempts, next: Duration::ZERO, router }.routes_again();
+        assert!(!after(DEMOTIONS - 1, true));
+        assert!(after(DEMOTIONS, true));
+        assert!(!after(DEMOTIONS, false), "an end device keeps looking");
     }
 
     #[test]
