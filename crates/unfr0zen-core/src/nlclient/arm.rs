@@ -205,6 +205,12 @@ impl<'a, 'b> Arm<'a, 'b> {
         let end = self.starts.partition_point(|&a| a <= address);
         self.starts.get(end.checked_sub(1)?).copied().filter(|&a| self.elf.text(a))
     }
+    /// The addresses of the function at `address`, up to the next one.
+    pub fn extent(&self, address: u32) -> Result<std::ops::Range<u32>> {
+        let end = self.starts.get(self.starts.partition_point(|&a| a <= address)).copied();
+        let end = end.filter(|&end| (1..=0x10000).contains(&(end - address)));
+        end.map(|end| address..end).ok_or_else(|| crate::Error::Device("missing ARM end boundary".into()))
+    }
     /// Instructions across the unwind extent, including code after literal
     /// pools embedded between branches of a long UI method.
     pub fn full_code(&self, address: u32) -> Result<Vec<Ins>> {

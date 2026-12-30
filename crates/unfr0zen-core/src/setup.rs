@@ -788,6 +788,10 @@ pub fn prepare_screen(
         }
         if local_service {
             crate::nlclient::phoenix::patch(source, &mut output)?;
+            // Its Heat Link would go with Phoenix, unless it never reaches one.
+            if !heat_link {
+                crate::nlclient::weave::patch(source, &mut output)?;
+            }
         }
         if block_cloud {
             patch_check_url(&mut output, crate::nlclient::BINARY, true)?;
@@ -3107,11 +3111,28 @@ esac
             let mut plain = with(FakeVolume::new(stock()));
             let output = run(&mut plain, &options());
             assert_eq!(output[at..at + 4], source[at..at + 4], "{name}");
+            let weave = crate::nlclient::weave::sites(&source).unwrap();
+            assert!(!weave.is_empty(), "{name}");
+            for (at, _) in &weave {
+                assert_eq!(output[*at..at + 4], source[*at..at + 4], "{name}: {at:#x}");
+            }
             // Serving it, nestlocal keeps a Display-5.x off Phoenix.
             let mut volume = with(nestlocal_unit(Some(&pki)));
             let mqtt = Options { mqtt: Some(Mqtt { url: "broker".into(), ..Mqtt::default() }), ..options() };
             let output = run(&mut volume, &mqtt);
             assert_eq!(output[at..at + 4], replacement.to_le_bytes(), "{name}");
+            // Its Heat Link stays reachable, unless nestlocal holds the radio
+            // or the unit is run without one.
+            for (at, replacement) in &weave {
+                assert_eq!(output[*at..at + 4], replacement.to_le_bytes(), "{name}: {at:#x}");
+            }
+            for without in [Options { zigbee: true, ..mqtt.clone() }, Options { wwn_boiler: true, ..mqtt.clone() }] {
+                let output = run(&mut volume, &without);
+                assert_eq!(output[at..at + 4], replacement.to_le_bytes(), "{name}");
+                for (at, _) in &weave {
+                    assert_eq!(output[*at..at + 4], source[*at..at + 4], "{name}: {at:#x}");
+                }
+            }
         }
     }
 

@@ -84,7 +84,7 @@ jobs:
             sh platform/common/nlclient/build.sh build
             cargo build --release --locked -p unfr0zen-apply
             cargo test --release --locked -p unfr0zen-core --no-run --lib --test nlclient_firmware --test legacy_nlclient \
-              --test j49_dark_theme --test heat_link --test wpan_sleep --test phoenix
+              --test j49_dark_theme --test heat_link --test wpan_sleep --test phoenix --test weave
             status=0
             wait $fetch || status=$?
             cat .work/fetch.log
@@ -107,7 +107,7 @@ jobs:
             lib=$!
             status=0
             cargo test --release --locked -p unfr0zen-core --test nlclient_firmware --test legacy_nlclient --test j49_dark_theme \
-              --test heat_link --test wpan_sleep --test phoenix || status=$?
+              --test heat_link --test wpan_sleep --test phoenix --test weave || status=$?
             wait $executables || status=$?
             wait $lib || status=$?
             cat .work/executables.log .work/lib.log

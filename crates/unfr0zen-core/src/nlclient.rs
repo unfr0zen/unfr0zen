@@ -15,6 +15,7 @@ pub mod menu;
 pub mod phoenix;
 pub mod remote;
 pub mod theme;
+pub mod weave;
 pub mod wpan_sleep;
 use crate::shell::sha256_hex;
 use crate::{device, Result};

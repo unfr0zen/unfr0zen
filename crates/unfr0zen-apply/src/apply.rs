@@ -459,9 +459,12 @@ fn run(
             if heat_link {
                 nlclient::heat_link::site(source, settings.remote)?;
             }
-            // So is the Display-5 switch to Phoenix.
+            // So are the Display-5 switch to Phoenix and its Heat Link off it.
             if phoenix {
                 nlclient::phoenix::site(source)?;
+                if !heat_link {
+                    nlclient::weave::sites(source)?;
+                }
             }
             log::info!("Discovering nlclient ABI and linking unfr0zen's settings screens");
             link_screen(source, &screen, screen_legacy.as_deref(), sections, settings.remote)

@@ -36,7 +36,7 @@ const FRAME: u32 = 0xe1a0_c00d;
 const FRAME_POINTER: u32 = 0xe24c_b004;
 
 /// The addresses of the data words holding `value`.
-fn data_words(elf: &Elf, value: u32) -> Vec<u32> {
+pub(super) fn data_words(elf: &Elf, value: u32) -> Vec<u32> {
     let mut found = Vec::new();
     for section in elf.sections.iter().filter(|s| s.kind == 1 && s.flags & 2 != 0 && s.flags & 4 == 0) {
         for (i, w) in elf.contents(section).as_chunks::<4>().0.iter().enumerate() {
