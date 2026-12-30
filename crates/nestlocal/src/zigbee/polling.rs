@@ -17,8 +17,11 @@ use std::time::Duration;
 use super::ezsp::{id, status, Ezsp};
 use crate::logf;
 
-/// How often the NCP polls when nothing is due through the parent.
-const SLOW: Duration = Duration::from_secs(5);
+/// How often the NCP polls when nothing is due through the parent. A
+/// coordinator's EmberZNet sends a message three times, 1.6 s apart, then
+/// gives it up: one sent just after a poll, as each request of an interview
+/// is, needs the next poll before that.
+const SLOW: Duration = Duration::from_secs(4);
 /// How often while something is: Silicon Labs' short poll default (its
 /// end-device-support plugin).
 const FAST: Duration = Duration::from_secs(1);
@@ -204,8 +207,8 @@ mod tests {
     }
 
     #[test]
-    fn polls_come_in_milliseconds_and_failures_are_told_after_about_15_seconds() {
-        assert_eq!(poll_parameters(Some(SLOW)), [0x88, 0x13, MILLISECONDS, 3]);
+    fn polls_come_in_milliseconds_and_failures_are_told_within_15_seconds() {
+        assert_eq!(poll_parameters(Some(SLOW)), [0xA0, 0x0F, MILLISECONDS, 3]);
         assert_eq!(poll_parameters(Some(FAST)), [0xE8, 0x03, MILLISECONDS, 15]);
         // The NCP takes intervals below 0x8000 only.
         assert_eq!(poll_parameters(Some(Duration::from_secs(60)))[..2], 0x7FFFu16.to_le_bytes());
@@ -213,9 +216,10 @@ mod tests {
     }
 
     #[test]
-    fn polling_slowly_never_lets_a_parent_drop_a_message() {
-        // A parent holds a message for a sleeping child 7.68 s.
-        assert!(SLOW < Duration::from_millis(7680));
+    fn polling_slowly_never_lets_a_parent_drop_a_message_or_its_sender_give_it_up() {
+        // A parent holds a message for a sleeping child 7.68 s, and EmberZNet
+        // gives one up after three times 1.6 s.
+        assert!(SLOW < Duration::from_millis(3 * 1600));
         assert!(FAST < SLOW);
     }
 
