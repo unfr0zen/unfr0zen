@@ -369,7 +369,8 @@ fn run(
             polling.pace(&mut ezsp, busy)?;
         }
         ezsp.rest()?;
-        if ezsp.wait(Duration::from_secs(1)) {
+        // The unit stays awake for the fast polls: they end on time.
+        if ezsp.wait(Duration::from_millis(if polling_fast() { 100 } else { 1000 })) {
             while let Some(callback) = ezsp.callback()? {
                 match callback.id {
                     id::STACK_STATUS_HANDLER if callback.params.first() == Some(&status::NETWORK_DOWN) => {
@@ -415,7 +416,7 @@ fn run(
                     id::POLL_COMPLETE_HANDLER => {
                         let s = callback.params.first().copied().unwrap_or(0xFF);
                         if let (Some((Role::SleepyEndDevice, channel)), None, true) =
-                            (joined, &orphan, polling::failed(s))
+                            (joined, &orphan, polling.parent_lost(s, since_boot()))
                         {
                             logf!("zigbee: polls of the parent failing (status {s:#04x}); looking for a parent");
                             // The stack counts itself joined for hours more:

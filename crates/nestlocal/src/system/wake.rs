@@ -423,6 +423,11 @@ fn release_when_idle(bus: zbus::Connection, matter: bool, ready: Arc<AtomicBool>
                 holder()
             };
             let Some(reason) = reason else {
+                // Fast polls end soon after the last message: declining the
+                // sleep asked for before they do would start the hold over.
+                while crate::zigbee::polling_fast() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
                 release(&bus).await;
                 return;
             };

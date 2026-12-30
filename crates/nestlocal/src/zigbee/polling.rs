@@ -16,15 +16,16 @@ use std::time::Duration;
 
 use super::ezsp::{id, status, Ezsp};
 use crate::logf;
+use crate::matter::timer::since_boot;
 
 /// How often the NCP polls when nothing is due through the parent. A
 /// coordinator's EmberZNet sends a message three times, 1.6 s apart, then
 /// gives it up: one sent just after a poll, as each request of an interview
 /// is, needs the next poll before that.
 const SLOW: Duration = Duration::from_secs(4);
-/// How often while something is: Silicon Labs' short poll default (its
-/// end-device-support plugin).
-const FAST: Duration = Duration::from_secs(1);
+/// How often while something is. The unit is awake meanwhile, at far more
+/// than the polls take: the sooner each message comes, the sooner it sleeps.
+const FAST: Duration = Duration::from_millis(250);
 /// How long a unicast counts as awaiting its delivery result, which comes
 /// through the parent: longer than the stack's APS retries take.
 pub const DELIVERY: Duration = Duration::from_secs(30);
@@ -62,6 +63,8 @@ pub fn polling_fast() -> bool {
 #[derive(Default)]
 pub struct Polling {
     interval: Option<Duration>,
+    /// When it became that, since boot.
+    paced: Duration,
 }
 
 impl Polling {
@@ -85,8 +88,17 @@ impl Polling {
             );
         }
         self.interval = Some(interval);
+        self.paced = since_boot();
         POLLING_FAST.store(busy, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Whether a poll's status says the parent is gone. A poll of the stack's
+    /// own, before the first pace, does not; nor do a few fast ones that
+    /// failed just before a slow one: the NCP goes on counting across a
+    /// change of pace.
+    pub fn parent_lost(&self, status: u8, now: Duration) -> bool {
+        self.interval.is_some() && failed(status) && now >= self.paced + FAILING
     }
 
     /// Stops the NCP's polling, as on leaving the network.
@@ -200,16 +212,25 @@ mod tests {
 
     #[test]
     fn a_radio_that_fails_while_polling_fast_lets_the_unit_sleep() {
-        let polling = Polling { interval: Some(FAST) };
+        let polling = Polling { interval: Some(FAST), ..Polling::default() };
         POLLING_FAST.store(true, Ordering::SeqCst);
         drop(polling);
         assert!(!polling_fast());
     }
 
     #[test]
+    fn failures_carried_over_a_change_of_pace_do_not_lose_the_parent() {
+        let polling = Polling { interval: Some(SLOW), paced: Duration::from_secs(100) };
+        assert!(!polling.parent_lost(0x40, Duration::from_secs(105)));
+        assert!(polling.parent_lost(0x40, Duration::from_secs(115)));
+        assert!(!polling.parent_lost(0x00, Duration::from_secs(115)), "answered");
+        assert!(!Polling::default().parent_lost(0x40, Duration::from_secs(115)), "the stack's own poll");
+    }
+
+    #[test]
     fn polls_come_in_milliseconds_and_failures_are_told_within_15_seconds() {
         assert_eq!(poll_parameters(Some(SLOW)), [0xA0, 0x0F, MILLISECONDS, 3]);
-        assert_eq!(poll_parameters(Some(FAST)), [0xE8, 0x03, MILLISECONDS, 15]);
+        assert_eq!(poll_parameters(Some(FAST)), [0xFA, 0x00, MILLISECONDS, 60]);
         // The NCP takes intervals below 0x8000 only.
         assert_eq!(poll_parameters(Some(Duration::from_secs(60)))[..2], 0x7FFFu16.to_le_bytes());
         assert_eq!(poll_parameters(None), [0, 0, INACTIVE, 1]);
