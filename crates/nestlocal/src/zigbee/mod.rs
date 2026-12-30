@@ -381,6 +381,10 @@ fn run(
                             }
                             continue;
                         }
+                        // A rejoin's, read once it is over: its result follows.
+                        if state == JOINED_NETWORK {
+                            continue;
+                        }
                         logf!("zigbee: left the network (network state {state})");
                         off_network(&mut ezsp, &mut polling, &mut joined, &mut orphan)?;
                         network::forget(store);
