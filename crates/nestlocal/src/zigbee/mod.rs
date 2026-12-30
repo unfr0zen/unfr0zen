@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::matter::timer::since_boot;
 use crate::thermostat::bridge::Bridge;
 use crate::{logf, system::clock};
 
@@ -413,14 +414,18 @@ fn run(
                             (joined, &orphan, polling::failed(s))
                         {
                             logf!("zigbee: polls of the parent failing (status {s:#04x}); looking for a parent");
-                            orphan = Some(orphaned(&mut ezsp, &mut polling, channel)?);
+                            // The stack counts itself joined for hours more:
+                            // only a rejoin finds another.
+                            let mut lost = orphaned(&mut ezsp, &mut polling, channel)?;
+                            lost.tick(&mut ezsp, since_boot())?;
+                            orphan = Some(lost);
                         }
                     }
                     _ => server.callback(&mut ezsp, nest, ota, callback)?,
                 }
             }
         }
-        if orphan.as_ref().is_some_and(|o| o.due(Instant::now())) {
+        if orphan.as_ref().is_some_and(|o| o.due(since_boot())) {
             // The stack may have its parent back by itself, or be finding
             // one, which a rejoin may not interrupt.
             match Reader(&ezsp.command(id::NETWORK_STATE, &[])?).u8()? {
@@ -436,7 +441,7 @@ fn run(
                     if let Some(orphan) = &mut orphan {
                         logf!("zigbee: network state {state}");
                         ezsp.sleep_between_exchanges(false);
-                        orphan.tick(&mut ezsp, Instant::now())?;
+                        orphan.tick(&mut ezsp, since_boot())?;
                     }
                 }
             }
@@ -494,7 +499,7 @@ fn on_network(ezsp: &mut Ezsp, settings: &Path, polling: &mut Polling) -> Result
 fn orphaned(ezsp: &mut Ezsp, polling: &mut Polling, channel: u8) -> Result<Orphan, String> {
     polling.stop(ezsp)?;
     ezsp.sleep_between_exchanges(false);
-    Ok(Orphan::new(channel, Instant::now()))
+    Ok(Orphan::new(channel, since_boot()))
 }
 
 /// Leaves the role the unit had on its network, before it leaves it or once

@@ -52,6 +52,11 @@ fn clock_micros() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
 }
 
+/// The time since boot, the time asleep included.
+pub fn since_boot() -> Duration {
+    Duration::from_micros(clock_micros())
+}
+
 impl Inner {
     fn now(&mut self) -> u64 {
         let clock = clock_micros();

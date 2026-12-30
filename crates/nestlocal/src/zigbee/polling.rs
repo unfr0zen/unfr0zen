@@ -12,7 +12,7 @@
 //! coordinator's next one; and the unit stays awake meanwhile.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::ezsp::{id, status, Ezsp};
 use crate::logf;
@@ -115,11 +115,13 @@ fn poll_parameters(interval: Option<Duration>) -> Vec<u8> {
 /// A unit whose parent stopped answering, looking for one: rejoins secured
 /// with the network key, on its channel first, then on all of them,
 /// alternating with trust centre rejoins (unencrypted, for a network key the
-/// unit missed); further apart each time, up to MAX_BACKOFF.
+/// unit missed); further apart each time, up to MAX_BACKOFF, the time the
+/// unit sleeps included.
 pub struct Orphan {
     channel: u8,
     attempts: u32,
-    next: Instant,
+    /// When the next is due, since boot.
+    next: Duration,
 }
 
 const FIRST_BACKOFF: Duration = Duration::from_secs(30);
@@ -127,18 +129,18 @@ const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
 const ALL_CHANNELS: u32 = 0x07FF_F800;
 
 impl Orphan {
-    pub fn new(channel: u8, now: Instant) -> Orphan {
+    pub fn new(channel: u8, now: Duration) -> Orphan {
         Orphan { channel, attempts: 0, next: now }
     }
 
     /// Whether the next rejoin is due.
-    pub fn due(&self, now: Instant) -> bool {
+    pub fn due(&self, now: Duration) -> bool {
         now >= self.next
     }
 
     /// Asks the stack for the next rejoin when it is due; the stack reports
     /// the network down, then up or still down.
-    pub fn tick(&mut self, ezsp: &mut Ezsp, now: Instant) -> Result<(), String> {
+    pub fn tick(&mut self, ezsp: &mut Ezsp, now: Duration) -> Result<(), String> {
         if now < self.next {
             return Ok(());
         }
