@@ -327,7 +327,13 @@ fn run(
             asked = false;
         }
         if !up && attempt.stopped {
-            std::thread::sleep(Duration::from_millis(200));
+            // On no network and looking for none: the radio sleeps, once its
+            // last callbacks are read.
+            ezsp.sleep_between_exchanges(true);
+            ezsp.rest()?;
+            if ezsp.wait(Duration::from_millis(200)) {
+                while ezsp.callback()?.is_some() {}
+            }
             continue;
         }
         if !up {
@@ -348,6 +354,7 @@ fn run(
                 logf!("zigbee: on no network: permit joining on the coordinator to pair");
                 asked = true;
             }
+            ezsp.sleep_between_exchanges(false);
             up = join(&mut ezsp, attempt.deadline, role::wanted(settings), &mut polling)?;
             if !up {
                 let retry = attempt

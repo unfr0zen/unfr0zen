@@ -218,12 +218,10 @@ impl Ezsp {
 
     /// An exchange whose command carries `control`, its sleep mode.
     fn exchange_with(&mut self, frame_id: u8, params: &[u8], control: u8) -> Result<(u8, Vec<u8>), String> {
-        if self.resting {
-            self.resting = false;
-            // nHOST_INT low: callbacks wait, and the NCP is awake for them.
-            if !self.spi.host_int() {
-                self.awaken()?;
-            }
+        let resting = std::mem::take(&mut self.resting);
+        // nHOST_INT low: callbacks wait, and the NCP is awake for them.
+        if resting && !self.spi.host_int() {
+            self.awaken()?;
         }
         self.sequence = self.sequence.wrapping_add(1);
         // version in the legacy form, the rest extended: the radio answers
@@ -237,7 +235,7 @@ impl Ezsp {
         let answer = match self.spi.ezsp(&frame) {
             // An NCP that went back to sleep before the command reached it
             // lost it: wake it and send it again.
-            Err(e) if self.sleepy => {
+            Err(e) if self.sleepy || resting => {
                 crate::logf!("zigbee: EZSP {frame_id:#04x}: {e}; waking the radio and sending it again");
                 self.awaken()?;
                 self.spi.ezsp(&frame)?
