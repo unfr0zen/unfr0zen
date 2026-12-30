@@ -18,7 +18,6 @@ ignore = [
   { id = "RUSTSEC-2024-0436", reason = "paste: through rs-matter's pinned-init" },
   { id = "RUSTSEC-2026-0206", reason = "rustybuzz: through femtovg (nestlocal-theme)" },
   { id = "RUSTSEC-2026-0192", reason = "ttf-parser: through femtovg and fontdue (nestlocal-theme)" },
-  { id = "RUSTSEC-2026-0724", reason = "zbus 5: through egui's AccessKit on Linux; nestlocal uses 6.9, which has the fix" },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names: through egui's AccessKit on Linux" },
   { id = "RUSTSEC-2026-0370", reason = "zvariant: through egui's AccessKit on Linux" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: through egui's AccessKit on Linux" },
