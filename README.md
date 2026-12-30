@@ -71,7 +71,8 @@ in to Home Assistant on your own network.
   Matter over Thread and no USB shell.
 - **Thread and Zigbee** share the 2nd and 3rd generation's 802.15.4 radio (an
   EM357 or EM3581 on SPI), so only one of them can be on, and on European
-  models either one replaces the wireless Heat Link connection.
+  models either one replaces the wireless Heat Link connection. A Heat Link
+  wired to T1 and T2 can still switch the boiler on and off, without OpenTherm.
 
 Zigbee needs no Wi-Fi at all: the thermostat takes its clock and its updates
 from the coordinator. That gives a new life to the many 2nd and 3rd generation
