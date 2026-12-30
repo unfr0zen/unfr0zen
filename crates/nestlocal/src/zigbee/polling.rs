@@ -97,6 +97,13 @@ impl Polling {
     }
 }
 
+/// A radio that failed polls no more: the unit may sleep.
+impl Drop for Polling {
+    fn drop(&mut self) {
+        POLLING_FAST.store(false, Ordering::SeqCst);
+    }
+}
+
 /// pollForData's parameters: the interval and its units, and how many
 /// failed polls in a row the NCP reports (each one, at 0).
 fn poll_parameters(interval: Option<Duration>) -> Vec<u8> {
@@ -186,6 +193,14 @@ mod tests {
         assert!(!failed(0x31), "no data");
         assert!(failed(0x40), "no acknowledgement");
         assert!(failed(0x66));
+    }
+
+    #[test]
+    fn a_radio_that_fails_while_polling_fast_lets_the_unit_sleep() {
+        let polling = Polling { interval: Some(FAST) };
+        POLLING_FAST.store(true, Ordering::SeqCst);
+        drop(polling);
+        assert!(!polling_fast());
     }
 
     #[test]
