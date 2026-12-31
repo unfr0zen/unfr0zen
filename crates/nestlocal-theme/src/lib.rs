@@ -384,6 +384,32 @@ fn view_at(value: &Rc<Value>, now: f64, changed: f64, design: f32, clock: Clock)
         ..Default::default()
     }
 }
+/// Shows `target`, or in Eco its limits: the native model and the shared
+/// bucket keep the regular setpoints then. A limit turned off leaves the
+/// regular one, and heat-cool's target is the limit nearer the room.
+fn apply_eco(ui: &mut Ui, value: &Value, target: f32) {
+    let t = &mut ui.thermostat;
+    let limit = |key: &str, enabled: &str| {
+        let celsius = value["dev"][key].as_f64().filter(|_| t.eco && value["dev"][enabled] == true)?;
+        Some(if t.unit == "F" { to_fahrenheit(celsius) } else { celsius } as f32)
+    };
+    let low = limit("away_temperature_low", "away_temperature_low_enabled");
+    let high = limit("away_temperature_high", "away_temperature_high_enabled");
+    let eco = match value["shared"]["target_temperature_type"].as_str() {
+        Some("heat") => low,
+        Some("cool") => high,
+        Some("range") => {
+            t.low = low.unwrap_or(t.low);
+            t.high = high.unwrap_or(t.high);
+            match (low, high) {
+                (Some(low), Some(high)) if t.current - low > high - t.current => Some(high),
+                _ => low.or(high),
+            }
+        }
+        _ => None,
+    };
+    apply_target(ui, eco.unwrap_or(target));
+}
 fn apply_target(ui: &mut Ui, target: f32) {
     if target.is_finite() {
         let step = if ui.thermostat.unit == "F" { 1.0 } else { 0.5 };
@@ -594,7 +620,7 @@ impl Engine {
         } else {
             target
         };
-        apply_target(&mut ui, target);
+        apply_eco(&mut ui, value, target);
         if self.motion.update(
             now,
             INPUT_REVISION.load(Ordering::Acquire),
@@ -978,6 +1004,35 @@ mod tests {
         state.mode = 3;
         state.apply(&mut ui);
         assert_eq!(ui.thermostat.mode, "off");
+    }
+    #[test]
+    fn eco_shows_its_own_limits() {
+        let shown = |mode: &str, current: f32, low: bool, high: bool, unit: u32| {
+            let data = Rc::new(serde_json::json!({
+                "dev": {"temperature_scale": if unit == 0 { "C" } else { "F" }, "eco": {"mode": "manual-eco"},
+                    "away_temperature_low": 18.08, "away_temperature_low_enabled": low,
+                    "away_temperature_high": 26.0, "away_temperature_high_enabled": high},
+                "shared": {"target_temperature_type": mode}
+            }));
+            let mut ui = view(&data, 1.0, 0.0, 480.0);
+            let native =
+                NativeState { target: 20.5, current, low: 20.0, high: 24.0, unit, mode: 4, ..Default::default() };
+            let target = native.apply(&mut ui);
+            apply_eco(&mut ui, &data, target);
+            (ui.thermostat.target, ui.thermostat.low, ui.thermostat.high)
+        };
+        assert_eq!(shown("heat", 21.0, true, true, 0).0, 18.0);
+        assert_eq!(shown("cool", 21.0, true, true, 0).0, 26.0);
+        assert_eq!(shown("heat", 21.0, true, true, 1).0, 65.0);
+        assert_eq!(shown("range", 21.0, true, true, 0), (18.0, 18.08, 26.0), "nearer the heating limit");
+        assert_eq!(shown("range", 25.0, true, true, 0), (26.0, 18.08, 26.0), "nearer the cooling limit");
+        assert_eq!(shown("range", 25.0, true, false, 0), (18.0, 18.08, 24.0), "the one limit there is");
+        assert_eq!(shown("heat", 21.0, false, true, 0).0, 20.5, "no limit to heat to");
+        let regular = Rc::new(serde_json::json!({"dev": {"away_temperature_low": 18.08,
+            "away_temperature_low_enabled": true}, "shared": {"target_temperature_type": "heat"}}));
+        let mut ui = view(&regular, 1.0, 0.0, 480.0);
+        apply_eco(&mut ui, &regular, 20.5);
+        assert_eq!(ui.thermostat.target, 20.5, "Eco is off");
     }
     #[test]
     fn animation_events_share_the_frame_clock() {

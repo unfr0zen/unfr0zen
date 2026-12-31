@@ -159,12 +159,12 @@ which are Celsius.
 | `unit`                    | `"C"` or `"F"`.                                                                                                    |
 | `mode`                    | `"heat"`, `"cool"`, `"heat-cool"`, `"eco"` or `"off"`.                                                             |
 | `hvac`                    | `"heating"`, `"cooling"` or `"idle"`.                                                                              |
-| `low`, `high`             | Heat-cool's ends.                                                                                                  |
+| `low`, `high`             | Heat-cool's ends; in Eco, its heating and cooling limits.                                                          |
 | `range`                   | In heat-cool, the end picked on the home screen: `"low"`, `"high"` or nil.                                         |
 | `range_editing`           | The picked end is being changed (press to set).                                                                    |
 | `humidity`                | Relative humidity in percent, or nil.                                                                              |
 | `leaf_on`                 | The setpoint saves energy.                                                                                         |
-| `eco`                     | Eco is on: `target` is the Eco temperature.                                                                        |
+| `eco`                     | Eco is on: `target` is its limit (in heat-cool the one nearer the room), or the regular one when that is off.      |
 | `can_heat`, `can_cool`    | What the wiring can run.                                                                                           |
 | `stage`                   | The stage running, 1 to 3.                                                                                         |
 | `aux`, `emergency`, `alt` | Auxiliary heat runs; emergency heat; alternate heat's stage (0 when off).                                          |
