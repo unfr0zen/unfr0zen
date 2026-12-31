@@ -137,6 +137,8 @@ pub struct Catalog {
     on_change: Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
     /// The next pick lights the display once it is shown (pick).
     wake: AtomicBool,
+    /// The next pick recovers from a theme's failure (theme_install's recover).
+    pub(super) recovering: AtomicBool,
 }
 
 impl Catalog {
@@ -180,9 +182,24 @@ impl Catalog {
             changed
         };
         if changed {
-            for f in self.on_change.lock().unwrap().iter() {
-                f();
-            }
+            self.tell();
+        }
+    }
+
+    /// `set` for a theme picked: the inventory drops the last failure with
+    /// it, unless the pick is the recovery from that failure.
+    fn picked(&self, root: &Path, offered: Vec<(String, String)>, chosen: &str) {
+        let recovery = self.recovering.swap(false, Ordering::SeqCst);
+        let forgotten = !recovery && super::theme_install::forget_failure(root);
+        self.set(offered, chosen);
+        if forgotten {
+            self.tell();
+        }
+    }
+
+    fn tell(&self) {
+        for f in self.on_change.lock().unwrap().iter() {
+            f();
         }
     }
 
@@ -368,6 +385,7 @@ pub fn start(store: Arc<Store>, serial: String, outdoor: Arc<Outdoor>) -> Arc<Ca
                         let _ = publish(&theme, picked, &weather);
                         let _ = select(root, &theme);
                         kept.wake.store(false, Ordering::SeqCst);
+                        kept.recovering.store(false, Ordering::SeqCst);
                         continue;
                     }
                     theme = name.to_string();
@@ -377,7 +395,7 @@ pub fn start(store: Arc<Store>, serial: String, outdoor: Arc<Outdoor>) -> Arc<Ca
                     if let Err(e) = settings_ui::publish("theme.catalog", catalog(root, &offered).as_bytes()) {
                         logf!("theme: {e}");
                     }
-                    kept.set(entries(root, &offered), &theme);
+                    kept.picked(root, entries(root, &offered), &theme);
                     // A pick from MQTT lights the display now that the theme
                     // is in place: nlclient takes the request as it commits
                     // the device bucket sent again.
@@ -509,6 +527,29 @@ pub mod tests {
         assert_eq!(catalog.find("missing"), None);
         let error = catalog.pick("missing").unwrap_err();
         assert!(error.contains("installed: Stock, LCD, lcd"), "{error}");
+    }
+
+    #[test]
+    fn a_pick_drops_the_last_failure_but_the_recovery_from_it_does_not() {
+        let root = tempfile::tempdir().unwrap();
+        let failure = root.path().join(".marketplace/failure.json");
+        std::fs::create_dir_all(failure.parent().unwrap()).unwrap();
+        std::fs::write(&failure, "{}").unwrap();
+        let catalog = Catalog::default();
+        let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = changes.clone();
+        catalog.on_change(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        let offered = vec![("stock".to_string(), "Stock".to_string()), ("lcd".to_string(), "LCD".to_string())];
+        catalog.set(offered.clone(), "lcd");
+        catalog.recovering.store(true, Ordering::SeqCst);
+        catalog.picked(root.path(), offered.clone(), "lcd");
+        assert!(failure.exists());
+        assert_eq!(changes.load(Ordering::SeqCst), 1);
+        catalog.picked(root.path(), offered, "lcd");
+        assert!(!failure.exists());
+        assert_eq!(changes.load(Ordering::SeqCst), 2, "told although the theme is the same");
     }
 
     #[test]
