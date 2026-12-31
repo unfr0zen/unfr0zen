@@ -25,6 +25,7 @@ mod ota;
 mod polling;
 mod radio;
 mod role;
+pub use ezsp::messages;
 use nestlocal::radio::spi;
 pub use nestlocal::radio::wakeup;
 pub use ota::busy as updating;
@@ -37,7 +38,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::matter::timer::since_boot;
 use crate::thermostat::bridge::Bridge;
+use crate::thermostat::schedule_control::clock_ready;
 use crate::{logf, system::clock};
 
 use clusters::{Nest, THERMOSTAT, THERMOSTAT_ENDPOINT, TIME};
@@ -99,6 +102,12 @@ const NETWORK_INIT_PARENT_INFO_IN_TOKEN: u16 = 0x0001;
 const JOINING_NETWORK: u8 = 1;
 const JOINED_NETWORK: u8 = 2;
 const JOINED_NETWORK_NO_PARENT: u8 = 3;
+/// How long after the radio starts a router's wiring is first looked at:
+/// nlclient has saved what it found by then.
+const WIRING_SAVED: Duration = Duration::from_secs(120);
+/// Whether nestlocal has asked a router to rejoin as an end device since it
+/// started: a unit no parent takes as one goes back to routing.
+static DEMOTED: AtomicBool = AtomicBool::new(false);
 /// UTCTime's zero, 2000-01-01 UTC, in seconds since 1970.
 const ZIGBEE_EPOCH: u64 = 946_684_800;
 const NO_TIME: u32 = 0xFFFF_FFFF;
@@ -215,8 +224,8 @@ pub fn start(bridge: Arc<Bridge>, store: PathBuf, settings: PathBuf) {
                 Ok(()) => {
                     if let Some(endpoints) = nest.grown() {
                         nest.endpoints = endpoints;
+                        logf!("zigbee: the unit's equipment changed; serving its new endpoints");
                     }
-                    logf!("zigbee: the unit's equipment changed; serving its new endpoints");
                     continue;
                 }
                 Err(e) => {
@@ -238,8 +247,8 @@ fn reported(bridge: &Bridge) -> bool {
     buckets.contains_key("device") && buckets.contains_key("shared")
 }
 
-/// Runs the radio until it fails (an error), or until equipment the unit
-/// reports adds endpoints (Ok), which only a reset radio takes.
+/// Runs the radio until it fails (an error), or until it needs a reset (Ok):
+/// to take the endpoints of equipment the unit reports, or to route again.
 fn run(
     nest: &Nest,
     ota: &mut ota::Ota,
@@ -270,6 +279,8 @@ fn run(
     let mut joined = None;
     // While the unit's parent does not answer: finding one again.
     let mut orphan: Option<Orphan> = None;
+    // When a router's wiring is next looked at, since boot.
+    let mut next_wiring = since_boot() + WIRING_SAVED;
     if up {
         joined = Some(on_network(&mut ezsp, settings, &mut polling)?);
         keep(&mut ezsp, store);
@@ -284,7 +295,8 @@ fn run(
         week_next: 0,
         boost_step: None,
         time_asked: None,
-        next_time: Instant::now() + FIRST_REPORT,
+        next_time: since_boot() + FIRST_REPORT,
+        time_retry: clock::RETRY,
         interview_until: None,
         in_flight: VecDeque::new(),
     };
@@ -318,7 +330,13 @@ fn run(
             asked = false;
         }
         if !up && attempt.stopped {
-            std::thread::sleep(Duration::from_millis(200));
+            // On no network and looking for none: the radio sleeps, once its
+            // last callbacks are read.
+            ezsp.sleep_between_exchanges(true);
+            ezsp.rest()?;
+            if ezsp.wait(Duration::from_millis(200)) {
+                while ezsp.callback()?.is_some() {}
+            }
             continue;
         }
         if !up {
@@ -339,6 +357,7 @@ fn run(
                 logf!("zigbee: on no network: permit joining on the coordinator to pair");
                 asked = true;
             }
+            ezsp.sleep_between_exchanges(false);
             up = join(&mut ezsp, attempt.deadline, role::wanted(settings), &mut polling)?;
             if !up {
                 let retry = attempt
@@ -356,7 +375,8 @@ fn run(
             crate::nlclient::settings_ui::status("zigbee", "Paired successfully");
             server.interview_until = Some(Instant::now() + INTERVIEW);
             server.next_full = Instant::now() + FIRST_REPORT;
-            server.next_time = server.next_full;
+            server.next_time = since_boot() + FIRST_REPORT;
+            server.time_retry = clock::RETRY;
             joined = Some(on_network(&mut ezsp, settings, &mut polling)?);
             keep(&mut ezsp, store);
         }
@@ -367,8 +387,12 @@ fn run(
                 || ezsp.heard().is_some_and(|at| now.duration_since(at) < polling::FOLLOW_UP);
             polling.pace(&mut ezsp, busy)?;
         }
-        ezsp.rest()?;
-        if ezsp.wait(Duration::from_secs(1)) {
+        // Asleep between fast polls, the radio would lose a command sent as one
+        // ends; and the unit stays awake for them: they end on time.
+        if !polling_fast() {
+            ezsp.rest()?;
+        }
+        if ezsp.wait(Duration::from_millis(if polling_fast() { 100 } else { 1000 })) {
             while let Some(callback) = ezsp.callback()? {
                 match callback.id {
                     id::STACK_STATUS_HANDLER if callback.params.first() == Some(&status::NETWORK_DOWN) => {
@@ -378,6 +402,10 @@ fn run(
                                 logf!("zigbee: lost the parent (network state {state}); looking for one");
                                 orphan = Some(orphaned(&mut ezsp, &mut polling, channel)?);
                             }
+                            continue;
+                        }
+                        // A rejoin's, read once it is over: its result follows.
+                        if state == JOINED_NETWORK {
                             continue;
                         }
                         logf!("zigbee: left the network (network state {state})");
@@ -394,6 +422,7 @@ fn run(
                         orphan = None;
                         let node = Reader(&ezsp.command(id::GET_NODE_ID, &[])?).u16()?;
                         logf!("zigbee: rejoined as {node:#06x}");
+                        server.returned();
                         joined = Some(on_network(&mut ezsp, settings, &mut polling)?);
                         keep(&mut ezsp, store);
                     }
@@ -410,23 +439,28 @@ fn run(
                     id::POLL_COMPLETE_HANDLER => {
                         let s = callback.params.first().copied().unwrap_or(0xFF);
                         if let (Some((Role::SleepyEndDevice, channel)), None, true) =
-                            (joined, &orphan, polling::failed(s))
+                            (joined, &orphan, polling.parent_lost(s, since_boot()))
                         {
                             logf!("zigbee: polls of the parent failing (status {s:#04x}); looking for a parent");
-                            orphan = Some(orphaned(&mut ezsp, &mut polling, channel)?);
+                            // The stack counts itself joined for hours more:
+                            // only a rejoin finds another.
+                            let mut lost = orphaned(&mut ezsp, &mut polling, channel)?;
+                            lost.tick(&mut ezsp, since_boot())?;
+                            orphan = Some(lost);
                         }
                     }
                     _ => server.callback(&mut ezsp, nest, ota, callback)?,
                 }
             }
         }
-        if orphan.as_ref().is_some_and(|o| o.due(Instant::now())) {
+        if orphan.as_ref().is_some_and(|o| o.due(since_boot())) {
             // The stack may have its parent back by itself, or be finding
             // one, which a rejoin may not interrupt.
             match Reader(&ezsp.command(id::NETWORK_STATE, &[])?).u8()? {
                 JOINED_NETWORK => {
                     orphan = None;
                     logf!("zigbee: the parent answers again");
+                    server.returned();
                     joined = Some(on_network(&mut ezsp, settings, &mut polling)?);
                 }
                 JOINING_NETWORK => {
@@ -434,11 +468,26 @@ fn run(
                 }
                 state => {
                     if let Some(orphan) = &mut orphan {
+                        if orphan.routes_again() {
+                            logf!("zigbee: no parent took the unit as an end device: a router again");
+                            return Ok(());
+                        }
                         logf!("zigbee: network state {state}");
                         ezsp.sleep_between_exchanges(false);
-                        orphan.tick(&mut ezsp, Instant::now())?;
+                        orphan.tick(&mut ezsp, since_boot())?;
                     }
                 }
+            }
+        }
+        let look = since_boot() >= next_wiring && !ota::busy();
+        if let (Some((Role::Router, channel)), None, true) = (joined, &orphan, look) {
+            next_wiring = since_boot() + FULL_REPORT;
+            if role::wanted(settings) == Role::SleepyEndDevice && !DEMOTED.swap(true, Ordering::Relaxed) {
+                logf!("zigbee: a router with no C wire to power it: rejoining as a sleepy end device");
+                orphan = Some(Orphan::demoted(&mut ezsp, channel, since_boot())?);
+                joined = Some((Role::SleepyEndDevice, channel));
+                // Whatever was on its way is lost.
+                server.next_full = Instant::now();
             }
         }
         // On the network, with a parent where it needs one.
@@ -456,7 +505,7 @@ fn run(
             keep(&mut ezsp, store);
             log_links(&mut ezsp, joined.map(|(role, _)| role));
         }
-        if on && Instant::now() >= server.next_time {
+        if on && since_boot() >= server.next_time {
             server.ask_time(&mut ezsp)?;
         }
         if on {
@@ -470,9 +519,8 @@ fn run(
 /// neither. Its role and the network's channel.
 fn on_network(ezsp: &mut Ezsp, settings: &Path, polling: &mut Polling) -> Result<(Role, u8), String> {
     let (role, channel) = network::joined(ezsp)?;
-    let wanted = role::wanted(settings);
-    if role != wanted {
-        logf!("zigbee: on the network as a {role}, where the wiring calls for a {wanted}: pairing again joins as one");
+    if (role, role::wanted(settings)) == (Role::SleepyEndDevice, Role::Router) {
+        logf!("zigbee: on the network as a {role}, where the wiring can power a router: pairing again joins as one");
     }
     match role {
         Role::SleepyEndDevice => {
@@ -494,7 +542,7 @@ fn on_network(ezsp: &mut Ezsp, settings: &Path, polling: &mut Polling) -> Result
 fn orphaned(ezsp: &mut Ezsp, polling: &mut Polling, channel: u8) -> Result<Orphan, String> {
     polling.stop(ezsp)?;
     ezsp.sleep_between_exchanges(false);
-    Ok(Orphan::new(channel, Instant::now()))
+    Ok(Orphan::new(channel, since_boot()))
 }
 
 /// Leaves the role the unit had on its network, before it leaves it or once
@@ -929,9 +977,10 @@ struct Server {
     boost_step: Option<SystemTime>,
     /// The time read on its way: when it was sent (wall clock) and its sequence.
     time_asked: Option<(SystemTime, u8)>,
-    /// When to ask for the time: a minute after a read that got no time,
-    /// else clock::RECHECK.
-    next_time: Instant,
+    /// When to ask for the time, since boot, and how long after a read that
+    /// gets none: twice as long each time, as every such read costs a wake.
+    next_time: Duration,
+    time_retry: Duration,
     /// Until when the coordinator's interview after joining is logged.
     interview_until: Option<Instant>,
     /// When each report frame awaiting its delivery went out, oldest first.
@@ -1108,11 +1157,24 @@ impl Server {
     fn ask_time(&mut self, ezsp: &mut Ezsp) -> Result<(), String> {
         self.sequence = self.sequence.wrapping_add(1);
         let request = zcl::read_request(self.sequence, &[TIME_ATTRIBUTE, LOCAL_TIME]);
-        if send(ezsp, (COORDINATOR, COORDINATOR_ENDPOINT), THERMOSTAT_ENDPOINT, TIME, &request)? {
-            self.time_asked = Some((SystemTime::now(), self.sequence));
+        if !send(ezsp, (COORDINATOR, COORDINATOR_ENDPOINT), THERMOSTAT_ENDPOINT, TIME, &request)? {
+            self.next_time = since_boot() + clock::RETRY;
+            return Ok(());
         }
-        self.next_time = Instant::now() + clock::RETRY;
+        self.time_asked = Some((SystemTime::now(), self.sequence));
+        self.next_time = since_boot() + self.time_retry;
+        self.time_retry = (2 * self.time_retry).min(clock::RECHECK);
         Ok(())
+    }
+
+    /// The unit is back on the network: a coordinator that gave no time is
+    /// asked within a minute, and no more often however the parent comes and
+    /// goes.
+    fn returned(&mut self) {
+        if self.time_retry > clock::RETRY {
+            self.next_time = self.next_time.min(since_boot() + clock::RETRY);
+            self.time_retry = clock::RETRY;
+        }
     }
 
     /// Takes the coordinator's answer to ask_time, if `payload` is one:
@@ -1128,26 +1190,26 @@ impl Server {
         let Some(Value::Utc(t)) = values.iter().find(|(id, _)| *id == TIME_ATTRIBUTE).map(|(_, v)| v) else {
             return false;
         };
+        // NO_TIME, or the time of a coordinator whose own clock is not set.
+        let time = ZIGBEE_EPOCH + u64::from(*t);
+        if !clock_ready(time as i64) {
+            return false;
+        }
         if let Some(Value::U32(local)) = values.iter().find(|(id, _)| *id == LOCAL_TIME).map(|(_, v)| v) {
             self.take_zone(nest, *t, *local);
         }
-        if *t == NO_TIME
-            || !clock::answer(
-                asked,
-                UNIX_EPOCH + Duration::from_secs(ZIGBEE_EPOCH + u64::from(*t)),
-                "the Zigbee coordinator",
-            )
-        {
+        if !clock::answer(asked, UNIX_EPOCH + Duration::from_secs(time), "the Zigbee coordinator") {
             return false;
         }
-        self.next_time = Instant::now() + clock::RECHECK;
+        self.next_time = since_boot() + clock::RECHECK;
+        self.time_retry = clock::RETRY;
         true
     }
 
     /// Sets the unit's time zone to one at local's offset from t, both as
     /// the coordinator read them, unless a zone came by name over MQTT.
     fn take_zone(&self, nest: &Nest, t: u32, local: u32) {
-        if t == NO_TIME || local == NO_TIME || nest.bridge.outdoor.has_named_zone() {
+        if local == NO_TIME || nest.bridge.outdoor.has_named_zone() {
             return;
         }
         let offset = i64::from(local) - i64::from(t);
@@ -1322,7 +1384,8 @@ mod tests {
             week_next: 0,
             boost_step: None,
             time_asked: None,
-            next_time: Instant::now(),
+            next_time: Duration::ZERO,
+            time_retry: clock::RETRY,
             interview_until: None,
             in_flight: VecDeque::new(),
         };
@@ -1350,7 +1413,8 @@ mod tests {
             week_next: 0,
             boost_step: None,
             time_asked: None,
-            next_time: Instant::now(),
+            next_time: Duration::ZERO,
+            time_retry: clock::RETRY,
             interview_until: None,
             in_flight: VecDeque::new(),
         };
@@ -1390,7 +1454,8 @@ mod tests {
             week_next: 0,
             boost_step: None,
             time_asked: Some((SystemTime::now(), 9)),
-            next_time: Instant::now(),
+            next_time: Duration::ZERO,
+            time_retry: clock::RETRY,
             interview_until: None,
             in_flight: VecDeque::new(),
         };
@@ -1406,13 +1471,18 @@ mod tests {
         assert!(server.time_asked.is_some());
         assert!(server.time_answer(&nest, &answer(9, (now - ZIGBEE_EPOCH) as u32)));
         assert!(server.time_asked.is_none());
-        assert!(server.next_time > Instant::now() + clock::RECHECK - Duration::from_secs(5));
+        assert!(server.next_time > since_boot() + clock::RECHECK - Duration::from_secs(5));
         // No time in the answer, or asked nothing.
         server.time_asked = Some((SystemTime::now(), 10));
         assert!(!server.time_answer(&nest, &answer(10, NO_TIME)));
         server.time_asked = Some((SystemTime::now(), 11));
         assert!(!server.time_answer(&nest, &[0x18, 11, 0x01, 0x00, 0x00, 0x86]));
         assert!(!server.time_answer(&nest, &answer(12, 0)));
+        // A coordinator whose clock starts in 2000, or in 1970.
+        for (sequence, t) in [(14, 0), (15, 0u32.wrapping_sub(ZIGBEE_EPOCH as u32))] {
+            server.time_asked = Some((SystemTime::now(), sequence));
+            assert!(!server.time_answer(&nest, &answer(sequence, t)));
+        }
         // One that waited too long is not trusted.
         server.time_asked = Some((SystemTime::now() - clock::ANSWER - Duration::from_secs(1), 13));
         assert!(!server.time_answer(&nest, &answer(13, (now - ZIGBEE_EPOCH) as u32)));

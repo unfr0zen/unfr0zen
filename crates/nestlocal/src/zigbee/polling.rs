@@ -12,16 +12,21 @@
 //! coordinator's next one; and the unit stays awake meanwhile.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::ezsp::{id, status, Ezsp};
+use super::role::Role;
 use crate::logf;
+use crate::matter::timer::since_boot;
 
-/// How often the NCP polls when nothing is due through the parent.
-const SLOW: Duration = Duration::from_secs(5);
-/// How often while something is: Silicon Labs' short poll default (its
-/// end-device-support plugin).
-const FAST: Duration = Duration::from_secs(1);
+/// How often the NCP polls when nothing is due through the parent. A
+/// coordinator's EmberZNet sends a message three times, 1.6 s apart, then
+/// gives it up: one sent just after a poll, as each request of an interview
+/// is, needs the next poll before that.
+const SLOW: Duration = Duration::from_secs(4);
+/// How often while something is. The unit is awake meanwhile, at far more
+/// than the polls take: the sooner each message comes, the sooner it sleeps.
+const FAST: Duration = Duration::from_millis(250);
 /// How long a unicast counts as awaiting its delivery result, which comes
 /// through the parent: longer than the stack's APS retries take.
 pub const DELIVERY: Duration = Duration::from_secs(30);
@@ -59,6 +64,8 @@ pub fn polling_fast() -> bool {
 #[derive(Default)]
 pub struct Polling {
     interval: Option<Duration>,
+    /// When it became that, since boot.
+    paced: Duration,
 }
 
 impl Polling {
@@ -82,8 +89,17 @@ impl Polling {
             );
         }
         self.interval = Some(interval);
+        self.paced = since_boot();
         POLLING_FAST.store(busy, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Whether a poll's status says the parent is gone. A poll of the stack's
+    /// own, before the first pace, does not; nor do a few fast ones that
+    /// failed just before a slow one: the NCP goes on counting across a
+    /// change of pace.
+    pub fn parent_lost(&self, status: u8, now: Duration) -> bool {
+        self.interval.is_some() && failed(status) && now >= self.paced + FAILING
     }
 
     /// Stops the NCP's polling, as on leaving the network.
@@ -94,6 +110,13 @@ impl Polling {
             ezsp.command(id::POLL_FOR_DATA, &poll_parameters(None))?;
         }
         Ok(())
+    }
+}
+
+/// A radio that failed polls no more: the unit may sleep.
+impl Drop for Polling {
+    fn drop(&mut self) {
+        POLLING_FAST.store(false, Ordering::SeqCst);
     }
 }
 
@@ -115,34 +138,59 @@ fn poll_parameters(interval: Option<Duration>) -> Vec<u8> {
 /// A unit whose parent stopped answering, looking for one: rejoins secured
 /// with the network key, on its channel first, then on all of them,
 /// alternating with trust centre rejoins (unencrypted, for a network key the
-/// unit missed); further apart each time, up to MAX_BACKOFF.
+/// unit missed); further apart each time, up to MAX_BACKOFF, the time the
+/// unit sleeps included.
 pub struct Orphan {
     channel: u8,
     attempts: u32,
-    next: Instant,
+    /// When the next is due, since boot.
+    next: Duration,
+    /// A router until a parent takes it.
+    router: bool,
 }
 
 const FIRST_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
 const ALL_CHANNELS: u32 = 0x07FF_F800;
+/// Rejoins a router asks for as an end device before it routes again.
+const DEMOTIONS: u32 = 3;
 
 impl Orphan {
-    pub fn new(channel: u8, now: Instant) -> Orphan {
-        Orphan { channel, attempts: 0, next: now }
+    pub fn new(channel: u8, now: Duration) -> Orphan {
+        Orphan { channel, attempts: 0, next: now, router: false }
+    }
+
+    /// A router that rejoins its network as a sleepy end device, keeping its
+    /// keys, its counters and its place on the coordinator; the first rejoin
+    /// is asked for here.
+    pub fn demoted(ezsp: &mut Ezsp, channel: u8, now: Duration) -> Result<Orphan, String> {
+        const RETRY_DEVICE_TYPE: u8 = 0x25;
+        ezsp.expect(id::SET_VALUE, &[RETRY_DEVICE_TYPE, 1, Role::SleepyEndDevice.node_type()])?;
+        let mut orphan = Orphan { router: true, ..Orphan::new(channel, now) };
+        orphan.tick(ezsp, now)?;
+        Ok(orphan)
     }
 
     /// Whether the next rejoin is due.
-    pub fn due(&self, now: Instant) -> bool {
+    pub fn due(&self, now: Duration) -> bool {
         now >= self.next
+    }
+
+    /// Whether it goes back to routing, which its radio does once reset: a
+    /// router no parent took, all in range being full for one.
+    pub fn routes_again(&self) -> bool {
+        self.router && self.attempts >= DEMOTIONS
     }
 
     /// Asks the stack for the next rejoin when it is due; the stack reports
     /// the network down, then up or still down.
-    pub fn tick(&mut self, ezsp: &mut Ezsp, now: Instant) -> Result<(), String> {
+    pub fn tick(&mut self, ezsp: &mut Ezsp, now: Duration) -> Result<(), String> {
         if now < self.next {
             return Ok(());
         }
         let (secured, channels) = attempt(self.attempts, self.channel);
+        // A router has the network's key.
+        let secured = secured || self.router;
         let mut params = vec![u8::from(secured)];
         params.extend(channels.to_le_bytes());
         logf!(
@@ -187,18 +235,44 @@ mod tests {
     }
 
     #[test]
-    fn polls_come_in_milliseconds_and_failures_are_told_after_about_15_seconds() {
-        assert_eq!(poll_parameters(Some(SLOW)), [0x88, 0x13, MILLISECONDS, 3]);
-        assert_eq!(poll_parameters(Some(FAST)), [0xE8, 0x03, MILLISECONDS, 15]);
+    fn a_radio_that_fails_while_polling_fast_lets_the_unit_sleep() {
+        let polling = Polling { interval: Some(FAST), ..Polling::default() };
+        POLLING_FAST.store(true, Ordering::SeqCst);
+        drop(polling);
+        assert!(!polling_fast());
+    }
+
+    #[test]
+    fn failures_carried_over_a_change_of_pace_do_not_lose_the_parent() {
+        let polling = Polling { interval: Some(SLOW), paced: Duration::from_secs(100) };
+        assert!(!polling.parent_lost(0x40, Duration::from_secs(105)));
+        assert!(polling.parent_lost(0x40, Duration::from_secs(115)));
+        assert!(!polling.parent_lost(0x00, Duration::from_secs(115)), "answered");
+        assert!(!Polling::default().parent_lost(0x40, Duration::from_secs(115)), "the stack's own poll");
+    }
+
+    #[test]
+    fn only_a_router_no_parent_took_goes_back_to_routing() {
+        let after = |attempts, router| Orphan { channel: 25, attempts, next: Duration::ZERO, router }.routes_again();
+        assert!(!after(DEMOTIONS - 1, true));
+        assert!(after(DEMOTIONS, true));
+        assert!(!after(DEMOTIONS, false), "an end device keeps looking");
+    }
+
+    #[test]
+    fn polls_come_in_milliseconds_and_failures_are_told_within_15_seconds() {
+        assert_eq!(poll_parameters(Some(SLOW)), [0xA0, 0x0F, MILLISECONDS, 3]);
+        assert_eq!(poll_parameters(Some(FAST)), [0xFA, 0x00, MILLISECONDS, 60]);
         // The NCP takes intervals below 0x8000 only.
         assert_eq!(poll_parameters(Some(Duration::from_secs(60)))[..2], 0x7FFFu16.to_le_bytes());
         assert_eq!(poll_parameters(None), [0, 0, INACTIVE, 1]);
     }
 
     #[test]
-    fn polling_slowly_never_lets_a_parent_drop_a_message() {
-        // A parent holds a message for a sleeping child 7.68 s.
-        assert!(SLOW < Duration::from_millis(7680));
+    fn polling_slowly_never_lets_a_parent_drop_a_message_or_its_sender_give_it_up() {
+        // A parent holds a message for a sleeping child 7.68 s, and EmberZNet
+        // gives one up after three times 1.6 s.
+        assert!(SLOW < Duration::from_millis(3 * 1600));
         assert!(FAST < SLOW);
     }
 

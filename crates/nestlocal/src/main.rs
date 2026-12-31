@@ -20,7 +20,7 @@ use nestlocal::device;
 
 use cloud::{liveness, store, structure, weather};
 use nlclient::{band, brightness, calibration, doom, eventlog, screen, settings_ui, settle, theme};
-use system::{clock, entropy, logger, network, power, wake};
+use system::{clock, entropy, logger, network, power, wake, wifi};
 use thermostat::{bridge, heatlink, motion, naming, remote};
 use update::scratch;
 
@@ -386,7 +386,10 @@ async fn run(config: flags::Config) {
         let updates =
             update::Updates::new(device::current().name, &config.releases, std::path::Path::new(&config.update_store));
         bridge.attach_updates(updates.clone());
-        tokio::spawn(updates.keep_checking());
+        // Only the update entity tells of a release.
+        if !config.mqtt.is_empty() {
+            tokio::spawn(updates.keep_checking());
+        }
     }
     let installing = integration.clone();
     tokio::spawn(clock::apply_zones(outdoor.clone(), config.settings.clone().into(), move || {
@@ -437,6 +440,9 @@ async fn run(config: flags::Config) {
         match zigbee::wakeup::arm() {
             Ok(()) => logf!("zigbee: the radio wakes the unit"),
             Err(e) => logf!("zigbee: {e}: while the unit sleeps, Zigbee messages wait for it to wake"),
+        }
+        if config.mqtt.is_empty() && !config.matter {
+            tokio::spawn(wifi::keep(config.settings.clone().into()));
         }
     }
     if !config.wake_iface.is_empty() {

@@ -15,4 +15,4 @@ mkdir -p "$1"
 if command -v zig >/dev/null 2>&1; then zig=zig; else zig="python3 -m ziglang"; fi
 $zig cc -target arm-linux-gnueabihf.2.28 -mcpu=cortex_a8 -Os -Wall -Wextra -Werror -fno-stack-protector \
     -fno-unwind-tables -fno-asynchronous-unwind-tables -nostdlib -shared -Wl,-soname,liblocalcloud.so \
-    -o "$1/liblocalcloud.so" "$dir/localcloud.c"
+    -o "$1/liblocalcloud.so" "$dir/localcloud.c" -ldl

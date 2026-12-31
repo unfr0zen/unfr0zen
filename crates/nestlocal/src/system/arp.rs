@@ -12,6 +12,10 @@
 //! an address (105.112.0.0). So before each sleep nestlocal reads the chip's
 //! offload, logs it when it changes, and sets it to answer for the
 //! interface's addresses alone.
+//!
+//! Associated, the chip also wakes for every DTIM beacon of its access point.
+//! While the unit sleeps with nothing coming over WiFi to be quick for, it
+//! hears one in several instead (listen).
 
 use std::sync::Mutex;
 
@@ -23,6 +27,11 @@ const ARP_OL_PEER_AUTO_REPLY: u32 = 0x8;
 const ARP_OL_NEEDED: u32 = ARP_OL_AGENT | ARP_OL_PEER_AUTO_REPLY;
 /// Entries in the chip's host table (the driver's ARPOL_MAX_ENTRIES).
 const HOST_ENTRIES: usize = 8;
+/// The most time between the beacons a chip that listens rarely hears, in
+/// their time units of 1.024 ms: what the access point has for the unit waits
+/// as long, and hostapd drops a station that leaves a new group key
+/// unanswered for about 3 s.
+const LISTEN: u32 = 1000;
 
 /// What was last logged, so that a state is logged once.
 static LOGGED: Mutex<String> = Mutex::new(String::new());
@@ -59,11 +68,31 @@ fn hosts(table: &[u8]) -> Vec<[u8; 4]> {
     table.as_chunks::<4>().0.iter().copied().take(HOST_ENTRIES).take_while(|e| *e != [0; 4]).collect()
 }
 
+fn brcmfmac(iface: &str) -> bool {
+    std::fs::read_link(format!("/sys/class/net/{iface}/device/driver")).is_ok_and(|driver| driver.ends_with("brcmfmac"))
+}
+
+/// Has the chip of `iface`, if brcmfmac's, hear as few DTIM beacons as
+/// LISTEN allows (`rarely`), or every one. Blocks for the chip's answers;
+/// off a network it has none.
+pub fn listen(iface: &str, rarely: bool) {
+    if brcmfmac(iface) {
+        let _ = chip::Chip::open(iface).and_then(|chip| set_listen(&chip, rarely));
+    }
+}
+
+fn set_listen(chip: &impl Iovars, rarely: bool) -> Result<(), String> {
+    let every = match rarely {
+        true => LISTEN / (chip.command(nl::WLC_GET_BCNPRD)? * chip.command(nl::WLC_GET_DTIMPRD)?).max(1),
+        false => 0,
+    };
+    chip.set("bcn_li_dtim", &every.to_ne_bytes())
+}
+
 /// Has the chip of `iface`, if brcmfmac's, answer ARP for the interface's
 /// IPv4 addresses while the unit sleeps. Blocks for the chip's answers.
 pub fn check(iface: &str) {
-    let driver = std::fs::read_link(format!("/sys/class/net/{iface}/device/driver")).unwrap_or_default();
-    if !driver.ends_with("brcmfmac") {
+    if !brcmfmac(iface) {
         return;
     }
     let addrs = chip::addresses(iface);
@@ -126,6 +155,8 @@ trait Iovars {
     /// At least `len` bytes of `name`.
     fn get(&self, name: &str, len: usize) -> Result<Vec<u8>, String>;
     fn set(&self, name: &str, value: &[u8]) -> Result<(), String>;
+    /// What a command that reads a number says.
+    fn command(&self, cmd: u32) -> Result<u32, String>;
 }
 
 /// brcmfmac's firmware commands, through nl80211's vendor command.
@@ -148,6 +179,8 @@ mod nl {
     pub const BRCM_OUI: u32 = 0x001018;
     pub const BRCMF_VNDR_CMDS_DCMD: u32 = 1;
     pub const BRCMF_NLATTR_DATA: u16 = 2;
+    pub const WLC_GET_BCNPRD: u32 = 75;
+    pub const WLC_GET_DTIMPRD: u32 = 77;
     pub const WLC_GET_VAR: u32 = 262;
     pub const WLC_SET_VAR: u32 = 263;
     /// struct brcmf_vndr_dcmd_hdr: cmd, len, offset, set, magic.
@@ -219,8 +252,13 @@ mod nl {
             None => buf.resize(buf.len() + len, 0),
         }
         let cmd = if set.is_some() { WLC_SET_VAR } else { WLC_GET_VAR };
+        ioctl(cmd, set.is_some(), &buf)
+    }
+
+    /// The vendor command's data for the firmware's ioctl `cmd`.
+    pub fn ioctl(cmd: u32, set: bool, buf: &[u8]) -> Vec<u8> {
         let mut d = Vec::with_capacity(DCMD_HDR as usize + buf.len());
-        for v in [cmd, buf.len() as u32, DCMD_HDR, set.is_some() as u32, 0] {
+        for v in [cmd, buf.len() as u32, DCMD_HDR, set as u32, 0] {
             d.extend_from_slice(&v.to_ne_bytes());
         }
         d.extend(buf);
@@ -363,14 +401,24 @@ mod chip {
         }
     }
 
+    /// At least `len` bytes of a vendor command's reply.
+    fn value(reply: &[u8], len: usize) -> Option<Vec<u8>> {
+        nl::attr(reply, nl::NL80211_ATTR_VENDOR_DATA)
+            .and_then(|data| nl::attr(data, nl::BRCMF_NLATTR_DATA))
+            .filter(|value| value.len() >= len)
+            .map(<[u8]>::to_vec)
+    }
+
     impl Iovars for Chip {
         fn get(&self, name: &str, len: usize) -> Result<Vec<u8>, String> {
             let reply = self.dcmd(&nl::dcmd(name, None, len)).map_err(|e| format!("reading {name}: {e}"))?;
-            nl::attr(&reply, nl::NL80211_ATTR_VENDOR_DATA)
-                .and_then(|data| nl::attr(data, nl::BRCMF_NLATTR_DATA))
-                .filter(|value| value.len() >= len)
-                .map(<[u8]>::to_vec)
-                .ok_or_else(|| format!("reading {name}: no value"))
+            value(&reply, len).ok_or_else(|| format!("reading {name}: no value"))
+        }
+
+        fn command(&self, cmd: u32) -> Result<u32, String> {
+            let reply = self.dcmd(&nl::ioctl(cmd, false, &[0; 4])).map_err(|e| format!("command {cmd}: {e}"))?;
+            let v = value(&reply, 4).ok_or_else(|| format!("command {cmd}: no value"))?;
+            Ok(u32::from_ne_bytes([v[0], v[1], v[2], v[3]]))
         }
 
         fn set(&self, name: &str, value: &[u8]) -> Result<(), String> {
@@ -402,6 +450,10 @@ mod chip {
         }
 
         fn set(&self, _name: &str, _value: &[u8]) -> Result<(), String> {
+            Err("no chip".into())
+        }
+
+        fn command(&self, _cmd: u32) -> Result<u32, String> {
             Err("no chip".into())
         }
     }
@@ -459,6 +511,27 @@ mod tests {
             }
             Ok(())
         }
+
+        /// Beacons 100 units apart, one in "dtim" of them a DTIM; off a
+        /// network without it.
+        fn command(&self, cmd: u32) -> Result<u32, String> {
+            let dtim = self.vars.borrow().get("dtim").map(|v| u32::from(v[0])).ok_or("not associated")?;
+            Ok(if cmd == nl::WLC_GET_DTIMPRD { dtim } else { 100 })
+        }
+    }
+
+    #[test]
+    fn a_chip_that_listens_rarely_still_hears_its_access_point_about_every_second() {
+        let listens = |dtim: u8, rarely| {
+            let chip = Fake::new(1, 9, &[UNIT]);
+            chip.vars.borrow_mut().extend([("dtim".into(), vec![dtim]), ("bcn_li_dtim".into(), vec![7; 4])]);
+            set_listen(&chip, rarely).unwrap();
+            let every = chip.vars.borrow()["bcn_li_dtim"].clone();
+            u32::from_ne_bytes(every.try_into().unwrap())
+        };
+        assert_eq!([1, 2, 3, 10].map(|dtim| listens(dtim, true)), [10, 5, 3, 1]);
+        assert_eq!(listens(3, false), 0, "every DTIM");
+        assert!(set_listen(&Fake::new(1, 9, &[UNIT]), true).is_err(), "off a network");
     }
 
     #[test]

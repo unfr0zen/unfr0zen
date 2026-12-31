@@ -265,6 +265,8 @@ static SLEEP_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 // An open exchange (a request, a report and its retransmits) holds the unit
 // up: asleep halfway through, it answers nothing.
 static EXCHANGE_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// When the next keep-alive report is due, since boot.
+static KEEP_ALIVE_DUE: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
 static THREAD_REQUIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn sleep_blocked() -> bool {
@@ -275,9 +277,25 @@ pub fn sleep_blocked() -> bool {
         || (THREAD_REQUIRED.load(std::sync::atomic::Ordering::SeqCst) && !crate::system::thread_sleep::ready())
 }
 
-/// Whether a Matter exchange is open, which holds the unit awake.
+/// Whether a Matter exchange is open, or about to be for a keep-alive report,
+/// which holds the unit awake.
 pub fn exchange_open() -> bool {
     EXCHANGE_OPEN.load(std::sync::atomic::Ordering::SeqCst)
+        || report_due(*KEEP_ALIVE_DUE.lock().unwrap(), timer::since_boot())
+}
+
+/// When a report due in `due_in` is due: one that is late, when it was.
+fn report_time(before: Option<Duration>, due_in: Option<Duration>, now: Duration) -> Option<Duration> {
+    match due_in {
+        Some(Duration::ZERO) => before.or(Some(now)),
+        due_in => due_in.map(|due_in| now + due_in),
+    }
+}
+
+/// Whether a report due at `due` needs the unit awake: from before the wake
+/// for it until its exchange is open, if it opens.
+fn report_due(due: Option<Duration>, now: Duration) -> bool {
+    due.is_some_and(|due| now + 2 * KEEP_ALIVE_LEAD >= due && now <= due + 2 * KEEP_ALIVE_LEAD)
 }
 
 /// The max interval granted to every subscription: the spec's publisher limit,
@@ -1036,10 +1054,13 @@ fn run_network<C: NetworkController>(
             if let Some(alarm) = alarm {
                 // A subscription waiting for its controller is due all along.
                 let due = waiting.until().or_else(|| rs_matter::dm::ImStats::next_keep_alive_at(&im));
-                let wake = keep_alive_wake(
-                    due.map(|due| due.saturating_duration_since(rs_matter::utils::timers::Instant::now()).into()),
-                    unix_now(),
-                );
+                let due_in: Option<Duration> =
+                    due.map(|due| due.saturating_duration_since(rs_matter::utils::timers::Instant::now()).into());
+                {
+                    let mut due = KEEP_ALIVE_DUE.lock().unwrap();
+                    *due = report_time(*due, due_in, timer::since_boot());
+                }
+                let wake = keep_alive_wake(due_in, unix_now());
                 if alarm_moved(armed, wake) {
                     match alarm.set(wake) {
                         Ok(()) => armed = wake,
@@ -2017,6 +2038,26 @@ mod tests {
             "due sooner than the lead: now"
         );
         assert_eq!(keep_alive_wake(None, 1000.0), None, "no subscription: no wake");
+    }
+
+    #[test]
+    fn a_keep_alive_report_holds_the_unit_from_its_wake_until_it_is_late() {
+        let due = Duration::from_secs(3600);
+        let held = |now: u64| report_due(Some(due), Duration::from_secs(now));
+        assert!(!held(3590), "asleep until the wake");
+        assert!(held(3600 - KEEP_ALIVE_LEAD.as_secs()), "woken for it");
+        assert!(held(3601));
+        assert!(!held(3610), "it never went out");
+        assert!(!report_due(None, due), "no subscription");
+    }
+
+    #[test]
+    fn a_late_report_stays_due_when_it_was() {
+        let s = Duration::from_secs;
+        assert_eq!(report_time(None, Some(s(60)), s(100)), Some(s(160)));
+        assert_eq!(report_time(Some(s(160)), Some(Duration::ZERO), s(200)), Some(s(160)), "late");
+        assert_eq!(report_time(None, Some(Duration::ZERO), s(200)), Some(s(200)));
+        assert_eq!(report_time(Some(s(160)), None, s(200)), None, "no subscription");
     }
 
     #[test]
