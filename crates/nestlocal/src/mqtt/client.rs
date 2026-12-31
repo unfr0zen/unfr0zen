@@ -10,6 +10,7 @@
 //! once. Publishes made while disconnected are dropped: on each connection
 //! the bridge publishes its whole state again.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -318,10 +319,18 @@ impl Connection {
     }
 
     /// Keeps a connection to the broker, for good.
-    pub async fn run(mut self, handler: Arc<impl Handler>) {
+    pub async fn run(self, handler: Arc<impl Handler>) {
+        self.run_over(crate::system::network::up, handler).await
+    }
+
+    /// `network` returns once there is one to dial over.
+    async fn run_over<F: Future<Output = ()>>(mut self, network: impl Fn() -> F, handler: Arc<impl Handler>) {
         let mut last_error = String::new();
         let mut logged = Instant::now();
         loop {
+            // Without a network the unit sleeps: it may be gone for good.
+            self.awake.store(false, Ordering::Relaxed);
+            network().await;
             self.awake.store(true, Ordering::Relaxed);
             let result = self.session(&*handler).await;
             // A session that was up holds the unit awake through the retry
@@ -351,7 +360,6 @@ impl Connection {
     }
 
     async fn connect(&self) -> std::io::Result<Box<dyn Stream>> {
-        crate::system::network::up().await;
         if self.broker.tls && self.options.tls.is_none() {
             return Err(std::io::Error::other("TLS broker, but no TLS configuration"));
         }
@@ -1254,6 +1262,35 @@ pub mod tests {
         let _broker = accept(&listener, &mut buf).await;
         until_connected(&client).await;
         assert_eq!(client.diagnostics(), (1, Some("connection closed by the broker".into())));
+    }
+
+    #[tokio::test]
+    async fn the_unit_sleeps_while_it_has_no_network() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, conn) = connection(listener.local_addr().unwrap().port());
+        let (up, network) = tokio::sync::watch::channel(false);
+        let network = move || {
+            let mut network = network.clone();
+            async move {
+                let _ = network.wait_for(|up| *up).await;
+            }
+        };
+        tokio::spawn(conn.run_over(network, Arc::new(Recorder::default())));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!client.holds_awake(), "none since the start");
+
+        up.send_replace(true);
+        let mut buf = BytesMut::new();
+        let broker = accept(&listener, &mut buf).await;
+        until_connected(&client).await;
+        up.send_replace(false);
+        drop(broker);
+        while client.is_connected() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        client.woke();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!client.holds_awake(), "gone, and the session with it");
     }
 
     #[tokio::test]
