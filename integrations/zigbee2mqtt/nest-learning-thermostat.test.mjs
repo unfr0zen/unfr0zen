@@ -753,9 +753,22 @@ test("theme inventory is nested and advertises Zigbee-sized chunks", async () =>
   };
   const endpoint = themeEndpoint(inventory);
   const result = await sendTheme(endpoint, { op: "inventory" }, true);
-  assert.deepEqual(JSON.parse(JSON.stringify(result.state.theme_install_inventory)), { ...inventory, chunk_size: 512 });
+  assert.deepEqual(JSON.parse(JSON.stringify(result.state.theme_install_inventory)), {
+    ...inventory,
+    chunk_size: 512,
+    last_failure: null,
+  });
   assert.equal(result.state.theme_install_protocol, 1);
   assert.deepEqual(endpoint.inspect().request, { op: "inventory" });
+});
+
+test("the last theme failure is passed on, and is null once the thermostat has none", async () => {
+  const last_failure = { id: "paper", sha256: "ab", error: "broken frame", action: "stock" };
+  const inventory = { protocol: 1, active: "stock", themes: [] };
+  const failure = async (response) =>
+    (await sendTheme(themeEndpoint(response), { op: "inventory" }, true)).state.theme_install_inventory.last_failure;
+  assert.deepEqual({ ...(await failure({ ...inventory, last_failure })) }, last_failure);
+  assert.equal(await failure(inventory), null);
 });
 
 test("the theme cluster's reports carry its protocol and inventory revision", () => {

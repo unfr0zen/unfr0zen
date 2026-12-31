@@ -1558,7 +1558,10 @@ const set = {
         const response = await themeRpc(endpoint, value);
         if (value.op === "inventory") {
           if (response.protocol !== 1) throw new Error("unsupported theme installer protocol");
-          state = { theme_install_protocol: 1, theme_install_inventory: { ...response, chunk_size: THEME_CHUNK_SIZE } };
+          // Zigbee2MQTT merges this into the inventory before it, which keeps
+          // a failure the thermostat has dropped unless it is sent as null.
+          const inventory = { last_failure: null, ...response, chunk_size: THEME_CHUNK_SIZE };
+          state = { theme_install_protocol: 1, theme_install_inventory: inventory };
         } else {
           if (response.job !== value.job || typeof response.state !== "string")
             throw new Error("mismatched theme response");
