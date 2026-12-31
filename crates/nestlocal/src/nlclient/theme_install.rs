@@ -222,6 +222,11 @@ pub fn device_inventory(catalog: &Catalog) -> Value {
     inventory(Path::new(theme::INSTALLED), catalog)
 }
 
+/// Drops the last failure from the inventory; true if there was one.
+pub(super) fn forget_failure(root: &Path) -> bool {
+    fs::remove_file(root.join(MANAGED).join("failure.json")).is_ok()
+}
+
 /// A number that changes with the inventory (FNV-1a of it): controllers read the inventory again when it does.
 pub fn inventory_revision(catalog: &Catalog) -> u32 {
     revision(&device_inventory(catalog))
@@ -716,7 +721,10 @@ impl Installer {
     /// A stale report must not undo a newer selection or install.
     pub fn recover(&self, catalog: &Catalog) -> bool {
         let path = Path::new(super::settings_ui::DIR).join("theme.failure");
-        self.recover_notice(catalog, &path, |id| activate(catalog, id))
+        self.recover_notice(catalog, &path, |id| {
+            catalog.recovering.store(true, std::sync::atomic::Ordering::SeqCst);
+            activate(catalog, id)
+        })
     }
 
     fn recover_notice(&self, catalog: &Catalog, path: &Path, select: impl Fn(&str) -> Result<(), String>) -> bool {
@@ -1520,6 +1528,8 @@ mod tests {
         assert!(service.recover_notice(&catalog, &event, select));
         assert_eq!(catalog.active_id(), "stock");
         assert_eq!(inventory(root.path(), &catalog)["last_failure"]["action"], "stock");
+        assert!(forget_failure(root.path()));
+        assert_eq!(inventory(root.path(), &catalog).get("last_failure"), None);
     }
 
     #[test]
