@@ -454,6 +454,7 @@ const THEME_CHUNK_SIZE = 512;
 const THEME_MAX_JSON = 65535;
 const THEME_TIMEOUT = 50000;
 const themeBusy = new WeakSet();
+const inventoryWaiting = new WeakSet();
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function themeExchange(endpoint, request, token, deadline, valid) {
@@ -1540,6 +1541,15 @@ const set = {
       if (key !== "theme_install") throw new Error("theme_install_inventory is read-only");
       const endpoint = meta.device.getEndpoint(THERMOSTAT);
       if (!endpoint?.supportsInputCluster(THEME_INSTALL)) throw new Error("theme installer unavailable");
+      // The inventory has no error reply: asked for during another request, it
+      // is read after that one, once however often it is asked for meanwhile.
+      if (value?.op === "inventory" && themeBusy.has(endpoint)) {
+        if (inventoryWaiting.has(endpoint)) return;
+        inventoryWaiting.add(endpoint);
+        const deadline = Date.now() + THEME_TIMEOUT;
+        while (themeBusy.has(endpoint) && Date.now() < deadline) await delay(100);
+        inventoryWaiting.delete(endpoint);
+      }
       let state;
       // Zigbee2MQTT merges state updates with its cached state. Correlate
       // status with this individual MQTT request as well as the persisted job.
@@ -1548,7 +1558,10 @@ const set = {
         const response = await themeRpc(endpoint, value);
         if (value.op === "inventory") {
           if (response.protocol !== 1) throw new Error("unsupported theme installer protocol");
-          state = { theme_install_protocol: 1, theme_install_inventory: { ...response, chunk_size: THEME_CHUNK_SIZE } };
+          // Zigbee2MQTT merges this into the inventory before it, which keeps
+          // a failure the thermostat has dropped unless it is sent as null.
+          const inventory = { last_failure: null, ...response, chunk_size: THEME_CHUNK_SIZE };
+          state = { theme_install_protocol: 1, theme_install_inventory: inventory };
         } else {
           if (response.job !== value.job || typeof response.state !== "string")
             throw new Error("mismatched theme response");

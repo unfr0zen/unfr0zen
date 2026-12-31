@@ -753,9 +753,22 @@ test("theme inventory is nested and advertises Zigbee-sized chunks", async () =>
   };
   const endpoint = themeEndpoint(inventory);
   const result = await sendTheme(endpoint, { op: "inventory" }, true);
-  assert.deepEqual(JSON.parse(JSON.stringify(result.state.theme_install_inventory)), { ...inventory, chunk_size: 512 });
+  assert.deepEqual(JSON.parse(JSON.stringify(result.state.theme_install_inventory)), {
+    ...inventory,
+    chunk_size: 512,
+    last_failure: null,
+  });
   assert.equal(result.state.theme_install_protocol, 1);
   assert.deepEqual(endpoint.inspect().request, { op: "inventory" });
+});
+
+test("the last theme failure is passed on, and is null once the thermostat has none", async () => {
+  const last_failure = { id: "paper", sha256: "ab", error: "broken frame", action: "stock" };
+  const inventory = { protocol: 1, active: "stock", themes: [] };
+  const failure = async (response) =>
+    (await sendTheme(themeEndpoint(response), { op: "inventory" }, true)).state.theme_install_inventory.last_failure;
+  assert.deepEqual({ ...(await failure({ ...inventory, last_failure })) }, last_failure);
+  assert.equal(await failure(inventory), null);
 });
 
 test("the theme cluster's reports carry its protocol and inventory revision", () => {
@@ -785,6 +798,25 @@ test("theme transport errors are correlated, unsupported devices do not write, a
   assert.equal(second.state.theme_install_status.request_id, "send-3");
   assert.match(second.state.theme_install_status.error, /busy/);
   assert.equal((await first).state.theme_install_status.state, "installed");
+});
+
+test("an inventory asked for during another request is read after it, once", async () => {
+  let inventories = 0;
+  const themes = ["ember", "clottie"].map((active) => themeEndpoint({ protocol: 1, active, themes: [] }));
+  // The thermostat answers each request with the theme shown as it comes.
+  const endpoint = {
+    supportsInputCluster: () => true,
+    write: (cluster, attributes, options) => {
+      const packet = attributes[1].value;
+      if (packet[0] === 1 && packet.readUInt16LE(5) === 0) inventories++;
+      return themes[inventories - 1].write(cluster, attributes, options);
+    },
+    read: (...args) => themes[inventories - 1].read(...args),
+  };
+  const asked = [1, 2, 3].map(() => sendTheme(endpoint, { op: "inventory" }));
+  const active = (await Promise.all(asked)).map(({ state }) => state?.theme_install_inventory.active);
+  assert.deepEqual(active, ["ember", "clottie", undefined]);
+  assert.equal(inventories, 2);
 });
 
 test("the light is lux from its log scale, and none is no reading", () => {
