@@ -787,6 +787,25 @@ test("theme transport errors are correlated, unsupported devices do not write, a
   assert.equal((await first).state.theme_install_status.state, "installed");
 });
 
+test("an inventory asked for during another request is read after it, once", async () => {
+  let inventories = 0;
+  const themes = ["ember", "clottie"].map((active) => themeEndpoint({ protocol: 1, active, themes: [] }));
+  // The thermostat answers each request with the theme shown as it comes.
+  const endpoint = {
+    supportsInputCluster: () => true,
+    write: (cluster, attributes, options) => {
+      const packet = attributes[1].value;
+      if (packet[0] === 1 && packet.readUInt16LE(5) === 0) inventories++;
+      return themes[inventories - 1].write(cluster, attributes, options);
+    },
+    read: (...args) => themes[inventories - 1].read(...args),
+  };
+  const asked = [1, 2, 3].map(() => sendTheme(endpoint, { op: "inventory" }));
+  const active = (await Promise.all(asked)).map(({ state }) => state?.theme_install_inventory.active);
+  assert.deepEqual(active, ["ember", "clottie", undefined]);
+  assert.equal(inventories, 2);
+});
+
 test("the light is lux from its log scale, and none is no reading", () => {
   const light = (measuredValue, id = 58) =>
     definition.fromZigbee
