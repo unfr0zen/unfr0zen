@@ -40,6 +40,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::matter::timer::since_boot;
 use crate::thermostat::bridge::Bridge;
+use crate::thermostat::schedule_control::clock_ready;
 use crate::{logf, system::clock};
 
 use clusters::{Nest, THERMOSTAT, THERMOSTAT_ENDPOINT, TIME};
@@ -1189,16 +1190,15 @@ impl Server {
         let Some(Value::Utc(t)) = values.iter().find(|(id, _)| *id == TIME_ATTRIBUTE).map(|(_, v)| v) else {
             return false;
         };
+        // NO_TIME, or the time of a coordinator whose own clock is not set.
+        let time = ZIGBEE_EPOCH + u64::from(*t);
+        if !clock_ready(time as i64) {
+            return false;
+        }
         if let Some(Value::U32(local)) = values.iter().find(|(id, _)| *id == LOCAL_TIME).map(|(_, v)| v) {
             self.take_zone(nest, *t, *local);
         }
-        if *t == NO_TIME
-            || !clock::answer(
-                asked,
-                UNIX_EPOCH + Duration::from_secs(ZIGBEE_EPOCH + u64::from(*t)),
-                "the Zigbee coordinator",
-            )
-        {
+        if !clock::answer(asked, UNIX_EPOCH + Duration::from_secs(time), "the Zigbee coordinator") {
             return false;
         }
         self.next_time = since_boot() + clock::RECHECK;
@@ -1209,7 +1209,7 @@ impl Server {
     /// Sets the unit's time zone to one at local's offset from t, both as
     /// the coordinator read them, unless a zone came by name over MQTT.
     fn take_zone(&self, nest: &Nest, t: u32, local: u32) {
-        if t == NO_TIME || local == NO_TIME || nest.bridge.outdoor.has_named_zone() {
+        if local == NO_TIME || nest.bridge.outdoor.has_named_zone() {
             return;
         }
         let offset = i64::from(local) - i64::from(t);
@@ -1478,6 +1478,11 @@ mod tests {
         server.time_asked = Some((SystemTime::now(), 11));
         assert!(!server.time_answer(&nest, &[0x18, 11, 0x01, 0x00, 0x00, 0x86]));
         assert!(!server.time_answer(&nest, &answer(12, 0)));
+        // A coordinator whose clock starts in 2000, or in 1970.
+        for (sequence, t) in [(14, 0), (15, 0u32.wrapping_sub(ZIGBEE_EPOCH as u32))] {
+            server.time_asked = Some((SystemTime::now(), sequence));
+            assert!(!server.time_answer(&nest, &answer(sequence, t)));
+        }
         // One that waited too long is not trusted.
         server.time_asked = Some((SystemTime::now() - clock::ANSWER - Duration::from_secs(1), 13));
         assert!(!server.time_answer(&nest, &answer(13, (now - ZIGBEE_EPOCH) as u32)));
