@@ -384,8 +384,11 @@ fn run(
                 || ezsp.heard().is_some_and(|at| now.duration_since(at) < polling::FOLLOW_UP);
             polling.pace(&mut ezsp, busy)?;
         }
-        ezsp.rest()?;
-        // The unit stays awake for the fast polls: they end on time.
+        // Asleep between fast polls, the radio would lose a command sent as one
+        // ends; and the unit stays awake for them: they end on time.
+        if !polling_fast() {
+            ezsp.rest()?;
+        }
         if ezsp.wait(Duration::from_millis(if polling_fast() { 100 } else { 1000 })) {
             while let Some(callback) = ezsp.callback()? {
                 match callback.id {

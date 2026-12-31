@@ -32,17 +32,25 @@ const ANSWER: Duration = Duration::from_millis(300);
 const STARTUP: Duration = Duration::from_millis(7500);
 /// How long the wake handshake may take: the SDK's Linux host allows this.
 const WAKE_HANDSHAKE: Duration = Duration::from_millis(300);
-/// How long chip select is held to wake an NCP whose nWAKE follows it: past
-/// its wake from deep sleep and its stack's power-up, when it checks the
-/// line and, finding it held, stays awake.
+/// How long the line that wakes the NCP is held where no handshake answers
+/// it (chip select, which nWAKE follows, or nHOST_INT low already): past its
+/// wake from deep sleep and its stack's power-up, when it checks the line
+/// and, finding it held, stays awake.
 const WAKE_HOLD: Duration = Duration::from_millis(20);
 /// The SPI protocol's report of a transaction cut short.
 const ABORTED: u8 = 0x02;
-/// How many chip select wakes are tried. One can find the NCP awake but
-/// asked to sleep (a poll of its own woke it): it then stays awake only for
-/// the pulse, sleeps again, and the alive check after is lost; the next
-/// pulse finds it asleep and keeps it awake.
+/// How many wakes are tried. One can come as a poll of its own wakes the
+/// NCP, asked to sleep: it then misses nWAKE falling, or stays awake only for
+/// the chip select pulse, sleeps again, and the alive check after is lost.
+/// The next one finds it asleep and keeps it awake.
 const WAKE_TRIES: u32 = 3;
+/// How many times a command that the NCP loses is sent. It answers the one
+/// after a lost command with the protocol's report of that.
+const SEND_TRIES: u32 = 4;
+
+/// How the errors of a command that the NCP lost begin.
+const NO_ANSWER: &str = "no answer from the radio";
+const NOT_TAKEN: &str = "SPI protocol error";
 
 #[repr(C)]
 #[derive(Default)]
@@ -71,6 +79,8 @@ pub struct Spi {
     host_int: File,
     reset: File,
     wake: Option<File>,
+    /// nWAKE is low since a handshake: the NCP waits for its release.
+    held: bool,
     chip_select: Option<ChipSelect>,
     /// Tests answer transactions from this script instead of the radio.
     #[cfg(test)]
@@ -154,6 +164,7 @@ impl Spi {
             host_int: gpio(radio.host_int, false).map_err(io("nHOST_INT"))?,
             reset: gpio(radio.reset, true).map_err(io("nRESET"))?,
             wake: radio.wake.map(|line| gpio(line, true)).transpose().map_err(io("nWAKE"))?,
+            held: false,
             chip_select: radio.chip_select.as_ref().map(ChipSelect::take).transpose()?,
         })
     }
@@ -189,6 +200,7 @@ impl Spi {
         let line = |file: &mut File, high: bool| file.write_all(if high { b"1" } else { b"0" });
         if let Some(wake) = &mut self.wake {
             line(wake, true).map_err(io("nWAKE"))?;
+            self.held = false;
         }
         line(&mut self.reset, false).map_err(io("nRESET"))?;
         // A host killed mid-transaction leaves chip select held, and the radio
@@ -269,17 +281,22 @@ impl Spi {
     pub fn wake(&mut self, how: crate::device::NcpWake) -> Result<(), String> {
         match how {
             crate::device::NcpWake::Handshake => {
-                let wake = self.wake.as_mut().ok_or("no nWAKE line to wake the radio with")?;
-                wake.write_all(b"0").map_err(io("nWAKE"))?;
-                let woke = self.wait_host_int(WAKE_HANDSHAKE);
-                let released = self.wake.as_mut().map_or(Ok(()), |wake| wake.write_all(b"1").map_err(io("nWAKE")));
-                released?;
-                if !woke {
-                    return Err("the radio did not answer the wake handshake".into());
+                for _ in 0..WAKE_TRIES {
+                    // Low already, nHOST_INT tells of something else, which
+                    // the NCP leaves it at as it sleeps.
+                    let low = self.host_int();
+                    let wake = self.wake.as_mut().ok_or("no nWAKE line to wake the radio with")?;
+                    wake.write_all(b"0").map_err(io("nWAKE"))?;
+                    self.held = true;
+                    if low {
+                        sleep(WAKE_HOLD);
+                    }
+                    if self.wait_host_int(WAKE_HANDSHAKE) {
+                        return Ok(());
+                    }
+                    self.release()?;
                 }
-                // The NCP releases nHOST_INT once it sees nWAKE released.
-                sleep(Duration::from_millis(1));
-                Ok(())
+                Err("the radio did not answer the wake handshake".into())
             }
             crate::device::NcpWake::ChipSelect => {
                 if self.chip_select.is_none() {
@@ -301,6 +318,34 @@ impl Spi {
         }
     }
 
+    /// Ends a handshake, once the NCP has the command: let go before, it can
+    /// be asleep again when the command comes.
+    fn release(&mut self) -> Result<(), String> {
+        if let (true, Some(wake)) = (std::mem::take(&mut self.held), &mut self.wake) {
+            wake.write_all(b"1").map_err(io("nWAKE"))?;
+            // The NCP releases nHOST_INT once it sees nWAKE released: low
+            // after, it tells of the answer.
+            sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    /// One EZSP frame to a sleeping NCP, which it wakes, and its answer back.
+    /// Sent again if the NCP lost it, asleep again when it came: after any
+    /// other failure, it may have done what the frame says.
+    pub fn ezsp_waking(&mut self, frame: &[u8], how: crate::device::NcpWake) -> Result<Vec<u8>, String> {
+        let mut tries = 1;
+        loop {
+            self.wake(how)?;
+            let answer = self.ezsp(frame);
+            self.release()?;
+            match answer {
+                Err(e) if tries < SEND_TRIES && (e == NO_ANSWER || e.starts_with(NOT_TAKEN)) => tries += 1,
+                answer => return answer,
+            }
+        }
+    }
+
     /// One EZSP frame out, its answer back.
     pub fn ezsp(&mut self, frame: &[u8]) -> Result<Vec<u8>, String> {
         if frame.len() > MAX_FRAME {
@@ -312,7 +357,7 @@ impl Spi {
         match answer.as_slice() {
             [EZSP_FRAME, _, rest @ ..] => Ok(rest.to_vec()),
             [0x00, cause] => Err(format!("the radio reset (cause {cause:#04x})")),
-            [error, detail] if *error < 0x05 => Err(format!("SPI protocol error {error:#04x} ({detail:#04x})")),
+            [error, detail] if *error < 0x05 => Err(format!("{NOT_TAKEN} {error:#04x} ({detail:#04x})")),
             other => Err(format!("unexpected answer {other:02x?}")),
         }
     }
@@ -321,12 +366,14 @@ impl Spi {
     fn transaction(&mut self, command: &[u8]) -> Result<Vec<u8>, String> {
         #[cfg(test)]
         if let Some(answer) = self.script.pop_front() {
+            self.release()?;
             return answer;
         }
         let mut out = command.to_vec();
         out.push(TERMINATOR);
         self.select(true)?;
-        let answer = self.xfer(&out, true).and_then(|_| self.answer());
+        let sent = self.xfer(&out, true);
+        let answer = self.release().and(sent).and_then(|_| self.answer());
         // Chip select back up, and the protocol's breathing space between
         // transactions.
         let end = self.xfer(&[0xFF], false);
@@ -345,7 +392,7 @@ impl Spi {
     fn answer(&mut self) -> Result<Vec<u8>, String> {
         let pause = self.chip_select.is_none();
         if pause && !self.wait_host_int(ANSWER) {
-            return Err("no answer from the radio".into());
+            return Err(NO_ANSWER.into());
         }
         let start = Instant::now();
         let first = loop {
@@ -354,7 +401,7 @@ impl Spi {
                 break byte;
             }
             if start.elapsed() > ANSWER {
-                return Err("no answer from the radio".into());
+                return Err(NO_ANSWER.into());
             }
             if pause {
                 sleep(Duration::from_millis(1));
@@ -438,15 +485,75 @@ mod tests {
     }
 
     #[test]
-    fn the_wake_handshake_waits_for_nhost_int_and_releases_nwake() {
+    fn the_wake_handshake_holds_nwake_until_the_ncp_has_the_command() {
         let path = std::env::temp_dir().join(format!("nestlocal-spi-handshake-{}", std::process::id()));
         std::fs::write(&path, "1\n").unwrap();
         let mut spi = fake(&path);
-        // nWAKE and nHOST_INT are one file here: nWAKE low reads as the
-        // NCP's answer.
+        // nWAKE and nHOST_INT are one file here, each level written after the
+        // last and the first one read: nWAKE low reads as the NCP's answer.
+        let levels = || std::fs::read_to_string(&path).unwrap();
         assert_eq!(spi.wake(crate::device::NcpWake::Handshake), Ok(()));
+        assert_eq!(levels(), "0\n");
+        spi.script = [Ok(vec![EZSP_FRAME, 1, 0x42])].into();
+        assert_eq!(spi.ezsp(&[0x42]), Ok(vec![0x42]));
+        assert_eq!(levels(), "01");
         spi.wake = None;
         assert!(spi.wake(crate::device::NcpWake::Handshake).unwrap_err().contains("nWAKE"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_ncp_that_misses_nwake_falling_gets_it_again() {
+        let path = |line: &str| std::env::temp_dir().join(format!("nestlocal-spi-{line}-{}", std::process::id()));
+        let (host_int, wake) = (path("missed-host-int"), path("missed-wake"));
+        std::fs::write(&host_int, "1\n").unwrap();
+        let mut spi = fake(&host_int);
+        spi.wake = Some(File::create(&wake).unwrap());
+        spi.script = [Ok(vec![EZSP_FRAME, 1, 0x42])].into();
+        let answers = host_int.clone();
+        std::thread::spawn(move || {
+            sleep(WAKE_HANDSHAKE + Duration::from_millis(50));
+            std::fs::write(answers, "0\n").unwrap();
+        });
+        assert_eq!(spi.ezsp_waking(&[0x42], crate::device::NcpWake::Handshake), Ok(vec![0x42]));
+        assert_eq!(std::fs::read_to_string(&wake).unwrap(), "0101");
+        let _ = (std::fs::remove_file(host_int), std::fs::remove_file(wake));
+    }
+
+    #[test]
+    fn a_wake_with_nhost_int_low_already_gives_the_ncp_its_time() {
+        let path = std::env::temp_dir().join(format!("nestlocal-spi-low-{}", std::process::id()));
+        std::fs::write(&path, "0\n").unwrap();
+        let began = Instant::now();
+        assert_eq!(fake(&path).wake(crate::device::NcpWake::Handshake), Ok(()));
+        assert!(began.elapsed() >= WAKE_HOLD);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_lost_command_is_sent_again_until_it_is_answered() {
+        let path = std::env::temp_dir().join(format!("nestlocal-spi-resend-{}", std::process::id()));
+        std::fs::write(&path, "1\n").unwrap();
+        let mut spi = fake(&path);
+        let lost = || Err(NO_ANSWER.to_string());
+        spi.script = [Ok(vec![ABORTED, 0x00]), lost(), Ok(vec![EZSP_FRAME, 1, 0x42])].into();
+        assert_eq!(spi.ezsp_waking(&[0x42], crate::device::NcpWake::Handshake), Ok(vec![0x42]));
+        spi.script = (0..=SEND_TRIES).map(|_| lost()).collect();
+        assert!(spi.ezsp_waking(&[0x42], crate::device::NcpWake::Handshake).is_err());
+        assert_eq!(spi.script.len(), 1, "it gives up");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_command_the_ncp_may_have_done_is_not_sent_again() {
+        let path = std::env::temp_dir().join(format!("nestlocal-spi-once-{}", std::process::id()));
+        std::fs::write(&path, "1\n").unwrap();
+        let mut spi = fake(&path);
+        for answer in [Err("answer [fe, 01, 42] without its terminator".to_string()), Ok(vec![0x00, 0x09])] {
+            spi.script = [answer, Ok(vec![EZSP_FRAME, 1, 0x42])].into();
+            assert!(spi.ezsp_waking(&[0x42], crate::device::NcpWake::Handshake).is_err());
+            assert_eq!(spi.script.len(), 1);
+        }
         let _ = std::fs::remove_file(path);
     }
 
@@ -467,6 +574,7 @@ mod tests {
             host_int: file(),
             reset: file(),
             wake: Some(file()),
+            held: false,
             chip_select: None,
             script: Default::default(),
         }

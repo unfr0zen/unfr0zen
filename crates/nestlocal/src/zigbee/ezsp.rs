@@ -230,10 +230,6 @@ impl Ezsp {
     /// An exchange whose command carries `control`, its sleep mode.
     fn exchange_with(&mut self, frame_id: u8, params: &[u8], control: u8) -> Result<(u8, Vec<u8>), String> {
         let resting = std::mem::take(&mut self.resting);
-        // nHOST_INT low: callbacks wait, and the NCP is awake for them.
-        if resting && !self.spi.host_int() {
-            self.awaken()?;
-        }
         self.sequence = self.sequence.wrapping_add(1);
         // version in the legacy form, the rest extended: the radio answers
         // all but version extended, and builds that answer right only for
@@ -243,16 +239,21 @@ impl Ezsp {
             _ => vec![self.sequence, control, EXTENDED, 0x00, frame_id],
         };
         frame.extend_from_slice(params);
-        let answer = match self.spi.ezsp(&frame) {
+        // nHOST_INT low: callbacks wait, and the NCP is awake for them.
+        let awake = !resting || self.spi.host_int();
+        let answer = match awake.then(|| self.spi.ezsp(&frame)) {
             // An NCP that went back to sleep before the command reached it
-            // lost it: wake it and send it again.
-            Err(e) if self.sleepy || resting => {
+            // lost it.
+            Some(Err(e)) if self.sleepy || resting => {
                 crate::logf!("zigbee: EZSP {frame_id:#04x}: {e}; waking the radio and sending it again");
-                self.awaken()?;
-                self.spi.ezsp(&frame)?
+                None
             }
-            answer => answer?,
+            answer => answer,
         };
+        let answer = answer.unwrap_or_else(|| {
+            self.wakes += 1;
+            self.spi.ezsp_waking(&frame, self.wake)
+        })?;
         let (answered, params) = parse(&answer)?;
         // A unicast the stack took gets a delivery result later.
         if frame_id == id::SEND_UNICAST && answered == id::SEND_UNICAST && params.first() == Some(&status::SUCCESS) {
@@ -262,11 +263,6 @@ impl Ezsp {
             return Err(format!("the radio refused EZSP {frame_id:#04x} (status {params:02x?})"));
         }
         Ok((answered, params.to_vec()))
-    }
-
-    fn awaken(&mut self) -> Result<(), String> {
-        self.wakes += 1;
-        self.spi.wake(self.wake).map_err(|e| format!("waking the radio: {e}"))
     }
 
     /// How many times the host woke the NCP from deep sleep.
