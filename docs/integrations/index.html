@@ -327,6 +327,7 @@ data:
             <ul>
                 <li>Install <a href="https://github.com/unfr0zen/homeassistant-unfr0zen" target="_blank" rel="noopener">unfr0zen's Home Assistant integration</a> and pick the thermostat in <b>Follow thermostat</b>, on the remote's device page or under Status → Settings in the unfr0zen panel. Any climate entity works, not only a Nest.</li>
                 <li><b>Room temperature.</b> The remote shows the followed thermostat's, through <a href="#external-temperature">External temperature</a>, which setup turns on with this option: don't send it readings of your own. On a gen 1 or gen 2 this needs firmware 5.9.1-6 or 5.9.4-5; on any other the remote keeps showing its own. Within about 40 minutes of the last one, after you stop following or while Home Assistant is away, it goes back to its own sensor, or without a base to a made-up temperature.</li>
+                <li><b>Eco.</b> The remote takes the followed thermostat's Eco temperature, within what a Nest allows: 4.5 to 21 °C for heating, 24.5 to 32 °C for cooling. Change it on the followed thermostat: one set on the remote goes back.</li>
                 <li><b>Schedule.</b> Following another thermostat set up in the integration, the two share one heating schedule, and an edit on either changes both. Following any other, the remote's own schedule is cleared.</li>
                 <li>Auto-Schedule and Home/Away Assist stay off on the remote.</li>
                 <li>When Home Assistant has sent nothing for 15 minutes the remote shows idle.</li>
