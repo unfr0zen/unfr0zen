@@ -263,6 +263,9 @@ fn holding() -> bool {
 }
 
 fn holder() -> Option<&'static str> {
+    if crate::system::wifi::needed() {
+        return Some("Wi-Fi in use");
+    }
     HOLDING.get().and_then(|holding| holding())
 }
 

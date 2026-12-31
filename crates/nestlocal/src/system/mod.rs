@@ -9,3 +9,4 @@ pub(crate) mod network;
 pub(crate) mod power;
 pub(crate) mod thread_sleep;
 pub(crate) mod wake;
+pub(crate) mod wifi;

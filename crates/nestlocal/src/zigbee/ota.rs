@@ -29,6 +29,7 @@ use super::ezsp::Ezsp;
 use super::{zcl, COORDINATOR, COORDINATOR_ENDPOINT, THERMOSTAT_ENDPOINT};
 use crate::logf;
 use crate::matter::timer::since_boot;
+use crate::system::{network, wifi};
 use crate::update::package::{self, ZigbeeImage, ZIGBEE_HEAD as HEAD};
 use crate::update::{self, Updates};
 
@@ -626,6 +627,8 @@ impl Ota {
                     let (sent, result) = mpsc::channel();
                     let version = s.version;
                     runtime.spawn(async move {
+                        let _wifi = wifi::need();
+                        let _ = tokio::time::timeout(wifi::JOIN, network::up()).await;
                         let _ = sent.send(updates.download(&url, Some(version)).await);
                     });
                     Bundle::Fetching(result)

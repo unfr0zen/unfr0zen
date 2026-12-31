@@ -14,6 +14,7 @@
 //! take a new zone at once.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -297,11 +298,20 @@ fn rule_offset(file: &[u8]) -> Option<(i64, bool)> {
     Some((if west { -seconds } else { seconds }, end < rest.len()))
 }
 
+/// When the time last came, in milliseconds since boot.
+static TOLD: AtomicU64 = AtomicU64::new(0);
+
+/// When the time last came, whoever gave it, since boot.
+pub fn told() -> Duration {
+    Duration::from_millis(TOLD.load(Ordering::Relaxed))
+}
+
 /// Sets the clock to t if it is off.
 pub fn set_clock(t: SystemTime, from: &str) {
+    let told = || TOLD.store(since_boot().as_millis() as u64, Ordering::Relaxed);
     let off = offset(t);
     if off.abs() <= SKEW.as_secs_f64() {
-        return;
+        return told();
     }
     let since = t.duration_since(UNIX_EPOCH).unwrap_or_default();
     let when = chrono::DateTime::from_timestamp(since.as_secs() as i64, since.subsec_nanos())
@@ -311,6 +321,7 @@ pub fn set_clock(t: SystemTime, from: &str) {
     if unsafe { libc::settimeofday(&tv, std::ptr::null()) } != 0 {
         return logf!("clock: setting it to {when} from {from}: {}", std::io::Error::last_os_error());
     }
+    told();
     let sign = if off < 0.0 { "-" } else { "" };
     logf!(
         "clock: set to {when} from {from} (was off by {sign}{})",
