@@ -1,5 +1,5 @@
 diff --git a/drivers/mtd/nand/raw/mxs_nand.c b/drivers/mtd/nand/raw/mxs_nand.c
-index bfc65b80b13..799b6acccc0 100644
+index bfc65b80b13..77780d7fcbc 100644
 --- a/drivers/mtd/nand/raw/mxs_nand.c
 +++ b/drivers/mtd/nand/raw/mxs_nand.c
 @@ -33,6 +33,8 @@
@@ -82,7 +82,70 @@ index bfc65b80b13..799b6acccc0 100644
  
  	return 0;
  }
-@@ -1604,6 +1615,137 @@ int mxs_nand_init_spl(struct nand_chip *nand)
+@@ -1291,6 +1302,52 @@ int mxs_nand_alloc_buffers(struct mxs_nand_info *nand_info)
+ 	return 0;
+ }
+ 
++/* The read and write cycles, in GPMI clocks: 10 ns each on this board. */
++static void mxs_nand_set_timing(struct mxs_nand_info *info, u32 address_setup,
++				u32 data_hold, u32 data_setup)
++{
++	writel((address_setup << GPMI_TIMING0_ADDRESS_SETUP_OFFSET) |
++	       (data_hold << GPMI_TIMING0_DATA_HOLD_OFFSET) |
++	       (data_setup << GPMI_TIMING0_DATA_SETUP_OFFSET),
++	       &info->gpmi_regs->hw_gpmi_timing0);
++}
++
++/*
++ * Whether ONFI timing modes 0 and 1 are all the chip offers, which let it take
++ * 30 ns or more to answer. One that names itself ONFI but whose parameters did
++ * not read may be such a chip: the S34MS04G2 can give them as zeroes.
++ */
++static bool mxs_nand_is_slow(struct mtd_info *mtd)
++{
++	struct nand_chip *nand = mtd_to_nand(mtd);
++	int i, modes = onfi_get_async_timing_mode(nand);
++	char id[4];
++
++	if (modes != ONFI_TIMING_MODE_UNKNOWN)
++		return !(modes & ~(ONFI_TIMING_MODE_0 | ONFI_TIMING_MODE_1));
++
++	/* Not nand_readid_op: it now sends a second address byte. */
++	nand->select_chip(mtd, 0);
++	nand->cmd_ctrl(mtd, NAND_CMD_READID, NAND_CTRL_CLE | NAND_CTRL_CHANGE);
++	nand->cmd_ctrl(mtd, 0x20, NAND_CTRL_ALE | NAND_CTRL_CHANGE);
++	nand->cmd_ctrl(mtd, NAND_CMD_NONE, NAND_NCE | NAND_CTRL_CHANGE);
++	for (i = 0; i < sizeof(id); i++)
++		id[i] = nand->read_byte(mtd);
++	nand->select_chip(mtd, -1);
++	return !memcmp(id, "ONFI", sizeof(id));
++}
++
++/*
++ * Gives a chip the controller's default cycles, a 30 ns read pulse. A slow one
++ * keeps those it was identified with.
++ */
++static void mxs_nand_choose_timing(struct mtd_info *mtd)
++{
++	if (!mxs_nand_is_slow(mtd))
++		mxs_nand_set_timing(nand_get_controller_data(mtd_to_nand(mtd)),
++				    1, 2, 3);
++}
++
+ /*
+  * Initializes the NFC hardware.
+  */
+@@ -1334,6 +1391,9 @@ static int mxs_nand_init_dma(struct mxs_nand_info *info)
+ 	mxs_reset_block(&info->gpmi_regs->hw_gpmi_ctrl0_reg);
+ 	mxs_reset_block(&info->bch_regs->hw_bch_ctrl_reg);
+ 
++	/* For any chip to be identified: the pulses its own kernel starts with. */
++	mxs_nand_set_timing(info, 3, 6, 8);
++
+ 	/*
+ 	 * Choose NAND mode, set IRQ polarity, disable write protection and
+ 	 * select BCH ECC.
+@@ -1604,6 +1664,137 @@ int mxs_nand_init_spl(struct nand_chip *nand)
  	return 0;
  }
  
@@ -220,7 +283,16 @@ index bfc65b80b13..799b6acccc0 100644
  int mxs_nand_init_ctrl(struct mxs_nand_info *nand_info)
  {
  	struct mtd_info *mtd;
-@@ -1684,6 +1826,17 @@ int mxs_nand_init_ctrl(struct mxs_nand_info *nand_info)
+@@ -1650,6 +1841,8 @@ int mxs_nand_init_ctrl(struct mxs_nand_info *nand_info)
+ 	if (nand_scan_ident(mtd, CONFIG_SYS_MAX_NAND_DEVICE, NULL))
+ 		goto err_free_buffers;
+ 
++	mxs_nand_choose_timing(mtd);
++
+ 	if (mxs_nand_setup_ecc(mtd))
+ 		goto err_free_buffers;
+ 
+@@ -1684,6 +1877,17 @@ int mxs_nand_init_ctrl(struct mxs_nand_info *nand_info)
  		mtd->_block_markbad = mxs_nand_hook_block_markbad;
  	}
  
