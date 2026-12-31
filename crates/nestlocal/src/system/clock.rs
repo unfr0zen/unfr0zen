@@ -20,12 +20,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
 
 use crate::logf;
+use crate::matter::timer::since_boot;
 
 /// Set the clock when it is off by more.
 pub const SKEW: Duration = Duration::from_secs(2);
 /// Until the first answer.
 pub const RETRY: Duration = Duration::from_secs(60);
+/// After it, the time asleep counted.
 pub const RECHECK: Duration = Duration::from_secs(6 * 3600);
+/// How often a wait that counts the time asleep looks, in time awake.
+const STEP: Duration = Duration::from_secs(60);
 /// Home Assistant's answer is late after this.
 pub const ANSWER: Duration = Duration::from_secs(5);
 /// 1900-01-01 to 1970-01-01, in seconds.
@@ -98,7 +102,10 @@ pub async fn keep_clock(server: String) {
             Ok(t) => {
                 failed = false;
                 set_clock(t, &server);
-                tokio::time::sleep(RECHECK).await;
+                let due = since_boot() + RECHECK;
+                while since_boot() < due {
+                    tokio::time::sleep(STEP).await;
+                }
             }
             Err(e) => {
                 if !failed {

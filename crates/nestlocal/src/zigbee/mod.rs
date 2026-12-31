@@ -294,7 +294,8 @@ fn run(
         week_next: 0,
         boost_step: None,
         time_asked: None,
-        next_time: Instant::now() + FIRST_REPORT,
+        next_time: since_boot() + FIRST_REPORT,
+        time_retry: clock::RETRY,
         interview_until: None,
         in_flight: VecDeque::new(),
     };
@@ -373,7 +374,8 @@ fn run(
             crate::nlclient::settings_ui::status("zigbee", "Paired successfully");
             server.interview_until = Some(Instant::now() + INTERVIEW);
             server.next_full = Instant::now() + FIRST_REPORT;
-            server.next_time = server.next_full;
+            server.next_time = since_boot() + FIRST_REPORT;
+            server.time_retry = clock::RETRY;
             joined = Some(on_network(&mut ezsp, settings, &mut polling)?);
             keep(&mut ezsp, store);
         }
@@ -419,6 +421,7 @@ fn run(
                         orphan = None;
                         let node = Reader(&ezsp.command(id::GET_NODE_ID, &[])?).u16()?;
                         logf!("zigbee: rejoined as {node:#06x}");
+                        server.returned();
                         joined = Some(on_network(&mut ezsp, settings, &mut polling)?);
                         keep(&mut ezsp, store);
                     }
@@ -456,6 +459,7 @@ fn run(
                 JOINED_NETWORK => {
                     orphan = None;
                     logf!("zigbee: the parent answers again");
+                    server.returned();
                     joined = Some(on_network(&mut ezsp, settings, &mut polling)?);
                 }
                 JOINING_NETWORK => {
@@ -500,7 +504,7 @@ fn run(
             keep(&mut ezsp, store);
             log_links(&mut ezsp, joined.map(|(role, _)| role));
         }
-        if on && Instant::now() >= server.next_time {
+        if on && since_boot() >= server.next_time {
             server.ask_time(&mut ezsp)?;
         }
         if on {
@@ -972,9 +976,10 @@ struct Server {
     boost_step: Option<SystemTime>,
     /// The time read on its way: when it was sent (wall clock) and its sequence.
     time_asked: Option<(SystemTime, u8)>,
-    /// When to ask for the time: a minute after a read that got no time,
-    /// else clock::RECHECK.
-    next_time: Instant,
+    /// When to ask for the time, since boot, and how long after a read that
+    /// gets none: twice as long each time, as every such read costs a wake.
+    next_time: Duration,
+    time_retry: Duration,
     /// Until when the coordinator's interview after joining is logged.
     interview_until: Option<Instant>,
     /// When each report frame awaiting its delivery went out, oldest first.
@@ -1151,11 +1156,24 @@ impl Server {
     fn ask_time(&mut self, ezsp: &mut Ezsp) -> Result<(), String> {
         self.sequence = self.sequence.wrapping_add(1);
         let request = zcl::read_request(self.sequence, &[TIME_ATTRIBUTE, LOCAL_TIME]);
-        if send(ezsp, (COORDINATOR, COORDINATOR_ENDPOINT), THERMOSTAT_ENDPOINT, TIME, &request)? {
-            self.time_asked = Some((SystemTime::now(), self.sequence));
+        if !send(ezsp, (COORDINATOR, COORDINATOR_ENDPOINT), THERMOSTAT_ENDPOINT, TIME, &request)? {
+            self.next_time = since_boot() + clock::RETRY;
+            return Ok(());
         }
-        self.next_time = Instant::now() + clock::RETRY;
+        self.time_asked = Some((SystemTime::now(), self.sequence));
+        self.next_time = since_boot() + self.time_retry;
+        self.time_retry = (2 * self.time_retry).min(clock::RECHECK);
         Ok(())
+    }
+
+    /// The unit is back on the network: a coordinator that gave no time is
+    /// asked within a minute, and no more often however the parent comes and
+    /// goes.
+    fn returned(&mut self) {
+        if self.time_retry > clock::RETRY {
+            self.next_time = self.next_time.min(since_boot() + clock::RETRY);
+            self.time_retry = clock::RETRY;
+        }
     }
 
     /// Takes the coordinator's answer to ask_time, if `payload` is one:
@@ -1183,7 +1201,8 @@ impl Server {
         {
             return false;
         }
-        self.next_time = Instant::now() + clock::RECHECK;
+        self.next_time = since_boot() + clock::RECHECK;
+        self.time_retry = clock::RETRY;
         true
     }
 
@@ -1365,7 +1384,8 @@ mod tests {
             week_next: 0,
             boost_step: None,
             time_asked: None,
-            next_time: Instant::now(),
+            next_time: Duration::ZERO,
+            time_retry: clock::RETRY,
             interview_until: None,
             in_flight: VecDeque::new(),
         };
@@ -1393,7 +1413,8 @@ mod tests {
             week_next: 0,
             boost_step: None,
             time_asked: None,
-            next_time: Instant::now(),
+            next_time: Duration::ZERO,
+            time_retry: clock::RETRY,
             interview_until: None,
             in_flight: VecDeque::new(),
         };
@@ -1433,7 +1454,8 @@ mod tests {
             week_next: 0,
             boost_step: None,
             time_asked: Some((SystemTime::now(), 9)),
-            next_time: Instant::now(),
+            next_time: Duration::ZERO,
+            time_retry: clock::RETRY,
             interview_until: None,
             in_flight: VecDeque::new(),
         };
@@ -1449,7 +1471,7 @@ mod tests {
         assert!(server.time_asked.is_some());
         assert!(server.time_answer(&nest, &answer(9, (now - ZIGBEE_EPOCH) as u32)));
         assert!(server.time_asked.is_none());
-        assert!(server.next_time > Instant::now() + clock::RECHECK - Duration::from_secs(5));
+        assert!(server.next_time > since_boot() + clock::RECHECK - Duration::from_secs(5));
         // No time in the answer, or asked nothing.
         server.time_asked = Some((SystemTime::now(), 10));
         assert!(!server.time_answer(&nest, &answer(10, NO_TIME)));

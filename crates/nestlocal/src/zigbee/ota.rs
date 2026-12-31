@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use super::ezsp::Ezsp;
 use super::{zcl, COORDINATOR, COORDINATOR_ENDPOINT, THERMOSTAT_ENDPOINT};
 use crate::logf;
+use crate::matter::timer::since_boot;
 use crate::update::package::{self, ZigbeeImage, ZIGBEE_HEAD as HEAD};
 use crate::update::{self, Updates};
 
@@ -285,7 +286,8 @@ pub struct Ota {
     image_type: u16,
     running: u32,
     sequence: u8,
-    next_query: Instant,
+    /// Since boot.
+    next_query: Duration,
     session: Option<Session>,
     /// A Wi-Fi fetch or unwrapping still running after its session stopped:
     /// the engine stays claimed until it ends, as it writes update::DOWNLOAD.
@@ -302,7 +304,7 @@ impl Ota {
             image_type: package::product(crate::device::current().name),
             running,
             sequence: 0,
-            next_query: Instant::now() + FIRST_QUERY,
+            next_query: since_boot() + FIRST_QUERY,
             session: None,
             draining: None,
         }
@@ -575,8 +577,8 @@ impl Ota {
         self.drain();
         let now = Instant::now();
         let (Some(updates), Some(s)) = (self.updates.clone(), &mut self.session) else {
-            if self.updates.is_some() && now >= self.next_query {
-                self.next_query = now + QUERY_EVERY;
+            if self.updates.is_some() && since_boot() >= self.next_query {
+                self.next_query = since_boot() + QUERY_EVERY;
                 self.query(ezsp, (COORDINATOR, COORDINATOR_ENDPOINT))?;
             }
             return Ok(());
@@ -780,7 +782,7 @@ mod tests {
             image_type: 0x8001,
             running: 0,
             sequence: 0,
-            next_query: Instant::now(),
+            next_query: Duration::ZERO,
             session: Some(Session::open(&dir.join("part"), (0, 1), 0x0005_0281, size).unwrap()),
             draining: None,
         };
@@ -830,7 +832,7 @@ mod tests {
             image_type: 0x8001,
             running: 0,
             sequence: 0,
-            next_query: Instant::now(),
+            next_query: Duration::ZERO,
             session: Some(Session::open(&dir.join("part"), (0, 1), 0x0005_0281, size).unwrap()),
             draining: None,
         }
