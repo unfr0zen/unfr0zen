@@ -29,6 +29,8 @@ impl Scene {
             label: format!("{scale}/{label}"),
             state: Rc::new(json!({
                 "dev": { "temperature_scale": scale, "current_humidity": 45,
+                    "away_temperature_low": 17.0, "away_temperature_low_enabled": true,
+                    "away_temperature_high": 26.0, "away_temperature_high_enabled": true,
                     "eco": { "mode": if mode == 4 { "manual-eco" } else { "schedule" } } },
                 "shared": { "target_temperature_type": target_mode, "target_temperature": 21.5,
                     "current_temperature": 20, "target_temperature_low": 18.5, "target_temperature_high":24,
@@ -131,10 +133,8 @@ impl Trial {
     fn draw(&mut self, scene: &Scene, now: f64, elapsed: f64, changed: bool) -> Result<(), String> {
         let mut ui = view_at(&scene.state, now, self.motion.target, self.theme.design, scene.clock(elapsed));
         ui.dial_px = self.size as f32;
-        if let Some(native) = &scene.native {
-            let shown = native.apply(&mut ui);
-            apply_target(&mut ui, shown);
-        }
+        let target = scene.native.as_ref().map_or(ui.thermostat.target, |native| native.apply(&mut ui));
+        apply_eco(&mut ui, &scene.state, target);
         let input = self.motion.input + u64::from(changed && scene.turn);
         self.motion.update(now, input, self.motion.home, self.frames == 0, self.target != ui.thermostat.target);
         self.target = ui.thermostat.target;
@@ -210,6 +210,12 @@ fn full_scenes() -> Vec<Scene> {
             }
         }
 
+        for (label, enabled) in [("eco-range", true), ("eco-range-heat-limit", false)] {
+            let mut scene = Scene::new(unit, 4, 0, label);
+            scene.set("shared", "target_temperature_type", json!("range"));
+            scene.set("dev", "away_temperature_high_enabled", json!(enabled));
+            scenes.push(scene);
+        }
         for (range, label, target) in
             [(1, "low-edit", 18.7), (2, "high-edit", 24.2), (3, "low-picked", 18.5), (4, "high-picked", 24.0)]
         {
