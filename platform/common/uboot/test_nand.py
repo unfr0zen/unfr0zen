@@ -140,6 +140,97 @@ int main(int argc, char **argv)
 }
 """
 
+TIMING = r"""
+#define CONFIG_IS_ENABLED(option) 0
+#define MODULE_GPMI 0
+#define MXS_NAND_DMA_DESCRIPTOR_COUNT 4
+#define MXS_DMA_CHANNEL_AHB_APBH_GPMI0 0
+#define MXS_DMA_CHANNEL_AHB_APBH_GPMI7 7
+#define GPMI_CTRL1_GPMI_MODE 0
+#define GPMI_CTRL1_ATA_IRQRDY_POLARITY 0
+#define GPMI_CTRL1_DEV_RESET 0
+#define GPMI_CTRL1_BCH_MODE 0
+#define GPMI_TIMING0_ADDRESS_SETUP_OFFSET 16
+#define GPMI_TIMING0_DATA_HOLD_OFFSET 8
+#define GPMI_TIMING0_DATA_SETUP_OFFSET 0
+#define clrsetbits_le32(address, clear, set) (*(address) = (*(address) & ~(clear)) | (set))
+#define writel(value, address) (*(address) = (value))
+typedef unsigned long ulong;
+struct mxs_dma_desc { int unused; };
+struct mxs_gpmi_regs { u32 hw_gpmi_ctrl0_reg, hw_gpmi_ctrl1, hw_gpmi_timing0; } gpmi;
+struct mxs_bch_regs { u32 hw_bch_ctrl_reg; } bch;
+struct mxs_nand_info { struct mxs_gpmi_regs *gpmi_regs; struct mxs_bch_regs *bch_regs; struct mxs_dma_desc **desc; };
+struct mtd_info { struct nand_chip *chip; };
+struct nand_chip {
+    struct mxs_nand_info *info;
+    int modes, selected;
+    const char *signature;
+    void (*select_chip)(struct mtd_info *, int);
+    void (*cmd_ctrl)(struct mtd_info *, int, unsigned);
+    u8 (*read_byte)(struct mtd_info *);
+};
+#define mtd_to_nand(mtd) ((mtd)->chip)
+#define nand_get_controller_data(nand) ((nand)->info)
+#define ONFI_TIMING_MODE_0 (1 << 0)
+#define ONFI_TIMING_MODE_1 (1 << 1)
+#define ONFI_TIMING_MODE_UNKNOWN (1 << 6)
+#define NAND_NCE 0x01
+#define NAND_CLE 0x02
+#define NAND_ALE 0x04
+#define NAND_CTRL_CLE (NAND_NCE | NAND_CLE)
+#define NAND_CTRL_ALE (NAND_NCE | NAND_ALE)
+#define NAND_CTRL_CHANGE 0x80
+#define NAND_CMD_NONE -1
+#define NAND_CMD_READID 0x90
+/* The chip: it gives its signature to exactly 90h and one address byte, 20h. */
+static char sent[32];
+static unsigned taken;
+static void select_chip(struct mtd_info *mtd, int chipnr) { mtd->chip->selected = chipnr; }
+static void cmd_ctrl(struct mtd_info *mtd, int data, unsigned ctrl)
+{
+    assert(mtd->chip->selected == 0);
+    if (data != NAND_CMD_NONE)
+        sprintf(sent + strlen(sent), "%c%02x", ctrl & NAND_CLE ? 'c' : ctrl & NAND_ALE ? 'a' : '?', data);
+    else
+        strcat(sent, ".");
+}
+static u8 read_byte(struct mtd_info *mtd)
+{
+    assert(mtd->chip->selected == 0 && taken < 4);
+    return strcmp(sent, "c90a20.") ? 0 : mtd->chip->signature[taken++];
+}
+static int onfi_get_async_timing_mode(struct nand_chip *chip) { return chip->modes; }
+static int check_module_fused(int module) { (void)module; return 0; }
+static struct mxs_dma_desc *mxs_dma_desc_alloc(void) { static struct mxs_dma_desc desc; return &desc; }
+static void mxs_dma_desc_free(struct mxs_dma_desc *desc) { (void)desc; }
+static void mxs_dma_init(void) {}
+static int mxs_dma_init_channel(int channel) { (void)channel; return 0; }
+static void mxs_dma_release(int channel) { (void)channel; }
+static void mxs_reset_block(u32 *reg) { if (reg == &gpmi.hw_gpmi_ctrl0_reg) gpmi.hw_gpmi_timing0 = 0x00010203; }
+"""
+
+TIMING_MAIN = r"""
+static void show(void)
+{
+    u32 cycles = gpmi.hw_gpmi_timing0;
+    printf("%u/%u/%u\n", cycles & 0xff, cycles >> 8 & 0xff, cycles >> 16);
+}
+int main(int argc, char **argv)
+{
+    /* The chip's timing modes and signature: the cycles that identify it, then those it is used with. */
+    struct mxs_nand_info info = { &gpmi, &bch, NULL };
+    struct nand_chip chip = { &info, strtol(argv[1], NULL, 0), -1, argv[2], select_chip, cmd_ctrl, read_byte };
+    struct mtd_info mtd = { &chip };
+
+    assert(argc == 3 && !mxs_nand_init_dma(&info));
+    show();
+    mxs_nand_choose_timing(&mtd);
+    assert(chip.selected == -1);
+    show();
+    return 0;
+}
+"""
+
 MARKBAD = r"""
 #define NAND_BBT_NO_OOB_BBM 0x1
 #define NAND_BBT_USE_FLASH 0x2
@@ -272,6 +363,9 @@ class NandTests(unittest.TestCase):
         start = source.index("#define MXS_NAND_UBI_EC_MAGIC")
         probe = source[start : source.index("int mxs_nand_init_ctrl(", start)]
         cls.geometry = build(work, "geometry", STUBS + CHIP + GEOMETRY + probe + GEOMETRY_MAIN)
+        names = ["mxs_nand_set_timing", "mxs_nand_is_slow", "mxs_nand_choose_timing", "mxs_nand_init_dma"]
+        timing = "\n".join(function(source, name) for name in names)
+        cls.timing = build(work, "timing", STUBS + TIMING + timing + TIMING_MAIN)
         source = patched(work, DIAMOND3, RAW / "mxs_nand.c")
         names = ["mxs_nand_probe_page", "mxs_nand_reads_bbt", "mxs_nand_use_bbt"]
         bbt = "\n".join(function(source, name) for name in names)
@@ -339,6 +433,23 @@ class NandTests(unittest.TestCase):
         self.assertIn("CONFIG_SYS_NAND_USE_FLASH_BBT=y", config)
         enabled = (UPSTREAM / RAW / "mxs_nand.c").read_text().split("#ifdef CONFIG_SYS_NAND_USE_FLASH_BBT", 1)[1]
         self.assertIn("NAND_BBT_USE_FLASH | NAND_BBT_NO_OOB", enabled.split("#endif", 1)[0])
+
+    def test_the_gen_e_reads_only_a_slow_chip_slowly(self):
+        # Setup/hold/address cycles of 10 ns: at least the 80/60/25 ns of the chip's own kernel, or the default.
+        slow, default = "8/6/3", "3/2/1"
+        unknown = 0x40  # U-Boot's, without ONFI parameters.
+        self.assertEqual(run(self.timing, 0x03, "ONFI").split(), [slow, slow])  # S34MS04G2: modes 0 and 1.
+        self.assertEqual(run(self.timing, 0x01, "ONFI").split(), [slow, slow])
+        self.assertEqual(run(self.timing, unknown, "ONFI").split(), [slow, slow])  # Its parameters did not read.
+        self.assertEqual(run(self.timing, 0x1F, "ONFI").split(), [slow, default])  # MT29F4G08ABBDA: modes 0 to 4.
+        self.assertEqual(run(self.timing, unknown, "\xff" * 4).split(), [slow, default])  # The Toshiba: no ONFI.
+
+    def test_the_gen_e_chooses_the_timing_before_it_reads_the_nand(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = patched(Path(directory), ONYX, RAW / "mxs_nand.c")
+        steps = ["init_dma(", "nand_scan_ident(", "choose_timing(", "setup_ecc(", "nand_scan_tail(", "verify_geometry("]
+        found = [function(source, "mxs_nand_init_ctrl").index(step) for step in steps]
+        self.assertEqual(found, sorted(found))
 
 
 class UbifsTests(unittest.TestCase):
