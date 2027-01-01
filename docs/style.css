@@ -1254,6 +1254,20 @@ a.card:hover {
   aspect-ratio: 8 / 7;
   object-fit: cover;
 }
+/* Keep the full dial and the phone's bottom controls in view. */
+.doc .phone-guide {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 196px), 1fr));
+  max-width: 520px;
+  text-align: center;
+}
+.doc .phone-guide img {
+  aspect-ratio: auto;
+  max-width: 196px;
+  margin: 0 auto;
+}
+.doc .phone-guide img[width="480"] {
+  border-radius: 50%;
+}
 /* The app's screenshots come framed as windows: shown whole, unbordered. */
 .doc figure img.app {
   aspect-ratio: auto;

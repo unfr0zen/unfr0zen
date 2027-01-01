@@ -165,6 +165,8 @@ Both frontends save logs to `~/.local/share/unfr0zen/logs/<timestamp>/unfr0zen.l
 
 ## Usage
 
+For local control from an iPhone, follow the [illustrated iPhone guide](apps/ios/README.md) to enable the thermostat integration, install the app with Xcode and pair by QR code.
+
 **App:** open it, tick the integrations on the Set up page, fill in their
 settings (the MQTT broker, Matter's pairing code), plug in the thermostat,
 press **Start** and follow the prompts.
