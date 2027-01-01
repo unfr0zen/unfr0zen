@@ -1,0 +1,320 @@
+# The checks of a pull request from a fork. GitHub holds a newcomer's until a
+# member approves the run (Settings > Actions > General), out of reach of the
+# pull request, and gives them no secrets. Branches of this repository build on
+# CircleCI: these are its app and lint workflows' checks (crates/.circleci/config.yml,
+# .circleci/lint.yml), but for the one on the private reference images. A check
+# changed there changes here.
+name: fork
+
+on: pull_request
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-${{ github.event.number }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  JOBS: "4"
+  CARGO_BUILD_JOBS: "4"
+
+jobs:
+  # Whether anything built changed, and the images at their Dockerfiles' tags.
+  changes:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      built: ${{ steps.changes.outputs.built }}
+      image: ${{ steps.changes.outputs.image }}
+      matter-image: ${{ steps.changes.outputs.matter-image }}
+    steps:
+      # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          # The merge commit and main's: what the pull request changes.
+          fetch-depth: 2
+          persist-credentials: false
+      - id: changes
+        run: |
+          built=false
+          git diff --name-only HEAD^1 > /tmp/changed
+          ! grep -E '^(crates|platform|utils|\.cargo|\.github/workflows)/|^integrations/(zigbee2mqtt|matter)/|^Cargo\.(toml|lock)$' /tmp/changed || built=true
+          echo "built=$built" >> "$GITHUB_OUTPUT"
+          PYTHONPATH=utils/ci python3 >> "$GITHUB_OUTPUT" <<'PY'
+          import configs
+          print("image=" + configs.image_tag())
+          print("matter-image=" + configs.image_tag(configs.MATTER_DOCKERFILE, configs.MATTER_IMAGE))
+          PY
+
+  lint:
+    needs: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: pipx run pre-commit==4.7.0 run --all-files --show-diff-on-failure
+      - name: PowerShell
+        shell: pwsh
+        run: |
+          Import-Module PSScriptAnalyzer
+          $failed = $false
+          foreach ($file in git ls-files "*.ps1") {
+            $findings = Invoke-ScriptAnalyzer -Path $file
+            if ($findings) { $findings | Format-Table -AutoSize | Out-String -Width 200; $failed = $true }
+            $text = Get-Content -Raw $file
+            if ((Invoke-Formatter -ScriptDefinition $text) -cne $text) { "${file}: not formatted (Invoke-Formatter)"; $failed = $true }
+          }
+          if ($failed) { exit 1 }
+
+  # What the app embeds, a module a job, each one's build/ kept for the jobs
+  # taking it. In a tarball, which an artifact's own zip would take modes from.
+  firmware:
+    name: firmware (${{ matrix.module }})
+    needs: changes
+    if: needs.changes.outputs.built == 'true'
+    runs-on: ubuntu-24.04-arm
+    container: ${{ needs.changes.outputs.image }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - module: recovery
+            command: |
+              git submodule update --init --depth 1 platform/diamond3/uboot/upstream
+              python3 platform/diamond3/bootstrap/build_bootstrap.py
+              sh platform/diamond3/uboot/build_uboot.sh
+              sh platform/onyx/uboot/build_uboot.sh
+          - module: j49
+            command: |
+              sh platform/j49/build.sh build/j49
+              sh platform/j49/dropbear.sh build/j49
+              sh platform/j49/busybox.sh build/j49
+          - module: zbwake
+            command: ZBWAKE_JOBS=$JOBS sh platform/common/zbwake/build.sh build/zbwake
+          - module: radio
+            command: |
+              sh platform/common/radio/fetch-sdk.sh .work/zigbee-sdk > /dev/null
+              sh platform/common/radio/thread/fetch-openthread.sh
+              sh platform/common/radio/thread/radio.sh
+          - module: thread
+            command: |
+              sh platform/common/radio/thread/fetch-openthread.sh
+              sh platform/common/radio/thread/host.sh
+          - module: doom
+            command: |
+              git submodule update --init --depth 1 platform/common/doom/doomgeneric
+              cc -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections \
+                -D_DEFAULT_SOURCE -DFEATURE_SOUND -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 \
+                -Iplatform/common/doom/doomgeneric/doomgeneric -Iplatform/common/doom/compat \
+                platform/common/doom/tests/platform_test.c -o /tmp/doom-platform-test
+              /tmp/doom-platform-test
+              sh platform/common/doom/build.sh build/doom-armv7
+          - module: nlclient
+            command: |
+              sh platform/common/nlclient/build.sh build
+              for test in custom_flow rcs_screen opentherm_worker band calibration settle remote; do
+                clang -std=c11 -Wall -Wextra -Werror platform/common/nlclient/tests/${test}_test.c -o /tmp/$test-test
+                /tmp/$test-test
+              done
+    steps:
+      - *checkout
+      - run: ${{ matrix.command }}
+      - run: tar cf build.tar build
+      # v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: build-${{ matrix.module }}
+          path: build.tar
+          retention-days: 1
+
+  # The gen 1's and gen 2's x-loaders and kernels, in x86 containers of their
+  # own (platform/j49/.circleci/config.yml).
+  omap:
+    needs: changes
+    if: needs.changes.outputs.built == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - run: |
+          sh platform/j49/xloader.sh build/j49
+          sh platform/j49/kernel.sh build/j49
+          sh platform/j49/kernel.sh build/diamond diamond
+          sh platform/diamond/xloader.sh build/diamond
+      - run: tar cf build.tar build
+      # v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: build-omap
+          path: build.tar
+          retention-days: 1
+
+  nestlocal:
+    needs: [changes, firmware, omap]
+    runs-on: ubuntu-24.04-arm
+    container: ${{ needs.changes.outputs.image }}
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      # v8.0.2
+      - &download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: build-*
+          path: .work/modules
+      - &unpack
+        name: Unpack the firmware
+        run: for module in .work/modules/*/build.tar; do tar xf "$module"; done
+      - run: |
+          cp build/j49/zbwake.ko build/zbwake/j49.ko
+          sh crates/unfr0zen-apply/build.sh
+          sh platform/common/radio/thread/nestlocal.sh
+
+  test:
+    needs: [changes, firmware, omap]
+    runs-on: ubuntu-24.04-arm
+    container: ${{ needs.changes.outputs.image }}
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *download
+      - *unpack
+      # The header of an ARM shared object, all the app's build and tests read
+      # of nestlocal's files: these jobs run beside its build.
+      - &placeholders
+        name: nestlocal's placeholders
+        run: |
+          mkdir -p build/thread build/wakefilter build/localcloud build/theme
+          for file in nestlocal-armv7 unfr0zen-apply-armv7 thread/nestlocal thread/thread-rcp \
+            wakefilter/libwakefilter.so localcloud/liblocalcloud.so theme/libunfr0zen-theme.so theme/libnestlocal_theme.so; do
+            printf '\177ELF\001\001\001\000\000\000\000\000\000\000\000\000\003\000\050\000' > "build/$file"
+          done
+      - name: Rust
+        run: cargo nextest run --workspace --locked --profile ci
+      - name: Zigbee2MQTT schedule controls
+        run: node --test integrations/zigbee2mqtt/nest-learning-thermostat.test.mjs
+      - name: Matter theme deployment descriptors
+        run: |
+          python3 -m pip install --quiet --target .work/matter-sdk 'python-matter-server[server]==8.1.2'
+          export PYTHONPATH="$PWD/.work/matter-sdk"
+          python3 -m unittest discover -s integrations/matter -v
+          python3 integrations/matter/start.py --help > /dev/null
+      - name: radio
+        run: python3 -m pytest platform/common/radio/tests
+      - name: radio firmware
+        run: |
+          for test in source-match radio personality; do
+            python3 platform/common/radio/thread/test-$test.py build/radio/radio.elf
+          done
+          # The EM357's Thread image has no Zigbee personality to select.
+          for test in source-match radio; do
+            python3 platform/common/radio/thread/test-$test.py build/radio-em357-thread/radio.elf
+          done
+      - name: Thread diagnostics
+        run: |
+          revision=$(sed -n 's/^revision=//p' platform/common/radio/thread/fetch-openthread.sh)
+          git init -q /tmp/openthread
+          git -C /tmp/openthread fetch -q --depth 1 https://github.com/openthread/openthread.git "$revision"
+          git -C /tmp/openthread checkout -q FETCH_HEAD
+          c++ -std=c++11 -Wall -Wextra -Werror -I /tmp/openthread/include \
+            platform/common/radio/thread/test-diagnostics.cpp -o /tmp/test-thread-diag
+          /tmp/test-thread-diag > /dev/null
+
+  clippy:
+    needs: [changes, firmware, omap]
+    runs-on: ubuntu-24.04-arm
+    container: ${{ needs.changes.outputs.image }}
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *download
+      - *unpack
+      - *placeholders
+      - run: |
+          rustup component add clippy
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+
+  # That the app compiles, links and packages for each operating system,
+  # unoptimized: nothing publishes these builds.
+  app:
+    name: app (${{ matrix.platform }})
+    needs: [changes, firmware, omap]
+    runs-on: ubuntu-24.04-arm
+    container: ${{ needs.changes.outputs.image }}
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            build: cargo zigbuild --target x86_64-unknown-linux-gnu.2.28
+            package: |
+              for device in diamond3 j49 diamond onyx; do
+                cargo run --locked -p unfr0zen-host --bin unfr0zen-bundle -- pack $device "$UNFR0ZEN_BUILD_VERSION" "dist/$device.tgz"
+              done
+          - platform: windows-x86_64
+            build: cargo build --target x86_64-pc-windows-gnu
+            package: cp target/x86_64-pc-windows-gnu/release/unfr0zen.exe dist/
+          - platform: macos
+            build: cargo zigbuild --target universal2-apple-darwin
+            package: UNFR0ZEN_BINARY=target/universal2-apple-darwin/release/unfr0zen sh utils/make_macos_app.sh
+    steps:
+      # v7.0.1, with the history and tags git describe names a build from.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - *download
+      - *unpack
+      - *placeholders
+      - run: echo "UNFR0ZEN_BUILD_VERSION=$(git describe --tags --always --dirty)" >> "$GITHUB_ENV"
+      - run: ${{ matrix.build }} --release --locked --bin unfr0zen
+      - run: |
+          mkdir -p dist
+          ${{ matrix.package }}
+
+  # connectedhomeip's certification tests against nestlocal serving a test unit
+  # (utils/matter/certify.py), each shard on a Docker network of its own: the
+  # units they serve announce the same discriminator.
+  matter:
+    needs: changes
+    if: needs.changes.outputs.built == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      MATTER_IMAGE: ${{ needs.changes.outputs.matter-image }}
+      SHARDS: "5"
+    steps:
+      - *checkout
+      - run: |
+          in_image() {
+            docker run --rm -v "$PWD:$PWD" -w "$PWD" -e CARGO_HOME="$PWD/.work/cargo" "$@"
+          }
+          in_image "$MATTER_IMAGE" cargo build --locked -p nestlocal --bin nestlocal --target-dir .work/matter-target
+          pids=
+          for shard in $(seq "$SHARDS"); do
+            docker network create --ipv6 --subnet "fd00:5540:$shard::/64" "matter-$shard"
+            in_image --network "matter-$shard" "$MATTER_IMAGE" python3 utils/matter/certify.py --shard "$shard/$SHARDS" \
+              --nestlocal "$PWD/.work/matter-target/debug/nestlocal" --out "$PWD/.work/matter-tests/$shard" \
+              > "/tmp/matter-$shard.log" 2>&1 &
+            pids="$pids $!"
+          done
+          status=0
+          for pid in $pids; do wait "$pid" || status=1; done
+          cat /tmp/matter-[0-9]*.log
+          exit $status
