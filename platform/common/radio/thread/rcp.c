@@ -3,7 +3,9 @@
 #include "stack/include/ember.h"
 #include "hal/hal.h"
 #include "hal/micro/cortexm3/spi-protocol.h"
+#include "hal/micro/cortexm3/ezsp-spi-serial-controller-autoselect.h"
 #include <openthread/instance.h>
+#include <openthread/link_raw.h>
 #include <openthread/ncp.h>
 #include <openthread/tasklet.h>
 #include <openthread/platform/alarm-milli.h>
@@ -20,6 +22,7 @@ extern void emRadioEnableAddressMatching(uint8_t);
 extern void emRadioEnableAutoAck(bool);
 extern void emRadioWakeUp(void);
 extern void emRadioSleep(void);
+extern void emRadioInit(EmberRadioPowerMode); /* 0 with the receiver on, 1 with it off */
 extern EmberStatus emRadioTransmit(uint8_t *);
 extern void emSetPhyRadioChannel(uint8_t);
 extern void emSetPhyRadioPower(int8_t);
@@ -38,6 +41,7 @@ extern void __real_emPacketReceivedInternalIsrCallback(const uint8_t *data, uint
 extern void __real_halInternalAssertFailed(const char *file, int line);
 extern void halHardFaultIsr(void);
 extern bool halHostSerialBusy(void);
+extern bool spipFlagWakeFallingEdge;
 
 static otInstance *instance;
 /* The stack's EUI-64 becomes the host's extended address; the factory one stays here. */
@@ -64,6 +68,27 @@ static bool energy_scan;
 static uint32_t energy_scan_start, energy_scan_duration;
 static int8_t energy_scan_max;
 static otRadioState energy_scan_restore;
+
+/* A sleepy end device's receiver is off but for a while after a poll. While the
+ * host sleeps, the radio polls the parent by itself, on the channel that came
+ * with the host's alarm (0: not at all), until anything else comes from the host. */
+#define POLL_MS      4000
+#define FAST_POLL_MS 250
+#define FAST_MS      4500 /* after a message: a Matter peer takes the node as active for 4 s */
+#define DATA_WAIT_MS 100  /* for a frame the parent announced, as OpenThread waits */
+#define ACK_MS       3    /* for a received frame's automatic ACK to leave */
+#define HOST_MS      50   /* awake after a command: the next one needs no wake */
+/* The host is to poll after this many without an ACK in a row, the parent may
+ * be gone, or this many at all, as it allows for 1000 frame counters used
+ * without its knowledge: none before its first secured frame. */
+#define LOST_POLLS   4
+#define OWN_POLLS    900
+static bool sleepy, listening, polling;
+static uint8_t poll_channel;
+static uint16_t pan, short_address;
+static uint32_t listen_since, listen_for, polled_at, message_at, host_at;
+static uint8_t poll_sequence, lost_polls;
+static uint16_t own_polls = OWN_POLLS;
 
 static int serial_send(const uint8_t *data, uint16_t length) {
     if (serial_length)
@@ -116,8 +141,31 @@ void __wrap_emPacketReceivedInternalIsrCallback(const uint8_t *data, uint8_t all
     rx_write = next;
 }
 
+static uint32_t elapsed(uint32_t since) { return otPlatAlarmMilliGetNow() - since; }
+
+/* OpenThread has a sleepy end device receiving all along. */
+static void receiver(bool on) {
+    if (on)
+        emRadioWakeUp();
+    else
+        emRadioSleep();
+    listening = on;
+}
+
+static void listen(uint32_t ms) {
+    listen_since = otPlatAlarmMilliGetNow();
+    listen_for = ms;
+}
+
+/* A data frame to one node that is not empty: 33 bytes are the longest header's, with the MIC and FCS. */
+static bool message(const uint8_t *psdu, uint8_t length) { return (psdu[0] & 0x27) == 0x21 && length > 33; }
+
 static void receive_pending(void) {
     while (rx_read != rx_write) {
+        if (rx_queue[rx_read].psdu[0] & 0x20) /* the parent's answer to a poll asks for an ACK, a broadcast does not */
+            listen(ACK_MS);
+        if (message(rx_queue[rx_read].psdu, rx_queue[rx_read].length))
+            message_at = otPlatAlarmMilliGetNow();
         halCommonMemSet(&rx_frame, 0, sizeof(rx_frame));
         rx_frame.mPsdu = rx_queue[rx_read].psdu;
         rx_frame.mLength = rx_queue[rx_read].length;
@@ -134,8 +182,14 @@ void otPlatRadioGetIeeeEui64(otInstance *i, uint8_t *address) {
     for (uint8_t n = 0; n < 8; n++)
         address[n] = factory_eui64[7 - n];
 }
-void otPlatRadioSetPanId(otInstance *i, otPanId pan) { emRadioSetPanId(pan); }
-void otPlatRadioSetShortAddress(otInstance *i, otShortAddress address) { emRadioSetNodeId(address); }
+void otPlatRadioSetPanId(otInstance *i, otPanId id) {
+    pan = id;
+    emRadioSetPanId(id);
+}
+void otPlatRadioSetShortAddress(otInstance *i, otShortAddress address) {
+    short_address = address;
+    emRadioSetNodeId(address);
+}
 void otPlatRadioSetExtendedAddress(otInstance *i, const otExtAddress *address) {
     halCommonMemMove(emLocalEui64, address->m8, 8);
     emPhySetEui64();
@@ -153,14 +207,14 @@ otError otPlatRadioEnable(otInstance *i) {
 otError otPlatRadioDisable(otInstance *i) {
     if (energy_scan)
         return OT_ERROR_BUSY;
-    emRadioSleep();
+    receiver(false);
     radio_state = OT_RADIO_STATE_DISABLED;
     return OT_ERROR_NONE;
 }
 otError otPlatRadioSleep(otInstance *i) {
     if (energy_scan || radio_state == OT_RADIO_STATE_TRANSMIT)
         return OT_ERROR_BUSY;
-    emRadioSleep();
+    receiver(false);
     radio_state = OT_RADIO_STATE_SLEEP;
     return OT_ERROR_NONE;
 }
@@ -169,9 +223,14 @@ otError otPlatRadioReceive(otInstance *i, uint8_t value) {
         return OT_ERROR_BUSY;
     channel = value;
     emSetPhyRadioChannel(channel);
-    emRadioWakeUp();
+    receiver(true);
     radio_state = OT_RADIO_STATE_RECEIVE;
     return OT_ERROR_NONE;
+}
+void otPlatRadioSetRxOnWhenIdle(otInstance *i, bool on) {
+    sleepy = !on;
+    if (on && radio_state == OT_RADIO_STATE_RECEIVE)
+        receiver(true);
 }
 otRadioFrame *otPlatRadioGetTransmitBuffer(otInstance *i) { return &tx_frame; }
 otError otPlatRadioTransmit(otInstance *i, otRadioFrame *frame) {
@@ -190,9 +249,11 @@ otError otPlatRadioTransmit(otInstance *i, otRadioFrame *frame) {
     return OT_ERROR_NONE;
 }
 int8_t otPlatRadioGetRssi(otInstance *i) {
-    return radio_state == OT_RADIO_STATE_RECEIVE ? emRadioEnergyDetection() : OT_RADIO_RSSI_INVALID;
+    return radio_state == OT_RADIO_STATE_RECEIVE && listening ? emRadioEnergyDetection() : OT_RADIO_RSSI_INVALID;
 }
-otRadioCaps otPlatRadioGetCaps(otInstance *i) { return OT_RADIO_CAPS_ACK_TIMEOUT | OT_RADIO_CAPS_ENERGY_SCAN; }
+otRadioCaps otPlatRadioGetCaps(otInstance *i) {
+    return OT_RADIO_CAPS_ACK_TIMEOUT | OT_RADIO_CAPS_ENERGY_SCAN | OT_RADIO_CAPS_RX_ON_WHEN_IDLE;
+}
 otRadioState otPlatRadioGetState(otInstance *i) { return radio_state; }
 int8_t otPlatRadioGetReceiveSensitivity(otInstance *i) { return -100; }
 otError otPlatRadioGetTransmitPower(otInstance *i, int8_t *value) {
@@ -220,7 +281,7 @@ otError otPlatRadioEnergyScan(otInstance *i, uint8_t c, uint16_t duration) {
     energy_scan = true;
     emRadioEnableAutoAck(false);
     emSetPhyRadioChannel(c);
-    emRadioWakeUp();
+    receiver(true);
     radio_state = OT_RADIO_STATE_RECEIVE;
     energy_scan_start = otPlatAlarmMicroGetNow();
     energy_scan_duration = (uint32_t)duration * 1000;
@@ -241,7 +302,7 @@ void threadRadioEnergyScanTick(void) {
         return;
     emSetPhyRadioChannel(channel);
     if (energy_scan_restore == OT_RADIO_STATE_SLEEP)
-        emRadioSleep();
+        receiver(false);
     emRadioEnableAutoAck(true);
     radio_state = energy_scan_restore;
     energy_scan = false;
@@ -266,6 +327,12 @@ void otPlatAlarmMilliStartAt(otInstance *i, uint32_t t0, uint32_t dt) {
     alarm_active = true;
 }
 void otPlatAlarmMilliStop(otInstance *i) { alarm_active = false; }
+static void start_cycles(void) {
+    *(volatile uint32_t *)0xe000edfc |= 1UL << 24; /* DEMCR.TRCENA */
+    *(volatile uint32_t *)0xe0001004 = 0;          /* DWT.CYCCNT */
+    *(volatile uint32_t *)0xe0001000 |= 1;         /* DWT.CTRL.CYCCNTENA */
+    last_cycles = 0;
+}
 uint64_t otPlatTimeGet(void) {
     /* DWT runs at the 24 MHz core clock. The awake main loop extends its wrap. */
     uint32_t cycles = *(volatile uint32_t *)0xe0001004;
@@ -310,6 +377,7 @@ static void report_fault(const char *file, int line) {
     while (*file && length < sizeof(report))
         report[length++] = *file++;
     INTERRUPTS_ON();
+    halHostCallback(true); /* the host may be asleep */
     while (true) {
         halResetWatchdog();
         if (halHostSerialTick(false)) {
@@ -353,6 +421,126 @@ void __assert_func(const char *file, int line, const char *function, const char 
     report_fault(file, line);
 }
 
+static void wake_host(void) {
+    host_alarm_pending = true;
+    halHostCallback(true);
+}
+
+static void poll_done(otInstance *i, otRadioFrame *frame, otRadioFrame *ack, otError error) {
+    polling = false;
+    own_polls++;
+    if (error == OT_ERROR_NO_ACK)
+        lost_polls++;
+    if (own_polls == OWN_POLLS || lost_polls == LOST_POLLS)
+        wake_host();
+}
+
+/* A transmission of OpenThread's is under way, from its backoff on, or a scan. */
+static bool radio_busy(void) {
+    return micro_alarm_active || radio_state == OT_RADIO_STATE_TRANSMIT || tx_complete || energy_scan;
+}
+
+static bool polls_parent(void) { return sleepy && poll_channel && own_polls < OWN_POLLS; }
+
+static uint32_t poll_period(void) { return elapsed(message_at) < FAST_MS ? FAST_POLL_MS : POLL_MS; }
+
+/* Asks the parent for a frame, once the last one it announced has come and the host has read it. */
+void threadRadioPollTick(void) {
+    if (!polls_parent() || polling || listening || radio_busy() || serial_length || elapsed(polled_at) < poll_period())
+        return;
+    /* A MAC data request, secured as OpenThread's, which fills in the frame counter, the key index and the MIC.
+     * The parent's address is the child's without the child's number. */
+    const uint8_t request[22] = {0x6b,
+                                 0x98,
+                                 ++poll_sequence,
+                                 LOW_BYTE(pan),
+                                 HIGH_BYTE(pan),
+                                 0,
+                                 HIGH_BYTE(short_address) & 0xfc,
+                                 LOW_BYTE(short_address),
+                                 HIGH_BYTE(short_address),
+                                 0x0d,
+                                 [15] = 4};
+    otRadioFrame *frame = otLinkRawGetTransmitBuffer(instance);
+    halCommonMemMove(frame->mPsdu, request, sizeof(request));
+    halCommonMemSet(&frame->mInfo, 0, sizeof(frame->mInfo));
+    frame->mLength = sizeof(request);
+    frame->mChannel = poll_channel;
+    frame->mInfo.mTxInfo.mRxChannelAfterTxDone = poll_channel;
+    frame->mInfo.mTxInfo.mMaxCsmaBackoffs = 4;
+    frame->mInfo.mTxInfo.mMaxFrameRetries = 3;
+    frame->mInfo.mTxInfo.mCsmaCaEnabled = true;
+    polling = otLinkRawTransmit(instance, poll_done) == OT_ERROR_NONE;
+    polled_at = otPlatAlarmMilliGetNow();
+}
+
+/* Whether the host is to poll now. Told once that the parent may be gone, it tries again at its own pace. */
+uint8_t threadRadioHostPolls(void) {
+    bool polls = poll_channel && (lost_polls >= LOST_POLLS || own_polls >= OWN_POLLS);
+    if (polls)
+        lost_polls = 0;
+    return polls;
+}
+
+/* Switches a sleepy end device's receiver off once it has listened long enough. */
+void threadRadioListenTick(void) {
+    if (sleepy && listening && radio_state == OT_RADIO_STATE_RECEIVE && !energy_scan && rx_read == rx_write &&
+        elapsed(listen_since) >= listen_for)
+        receiver(false);
+}
+
+/* How long the chip may sleep, until the next poll or alarm; 0 while there is something to do. */
+uint32_t threadRadioSleepTime(void) {
+    if (!sleepy || listening || polling || radio_busy() || rx_read != rx_write || serial_length || host_alarm_pending ||
+        otTaskletsArePending(instance) || elapsed(host_at) < HOST_MS)
+        return 0;
+    uint32_t now = otPlatAlarmMilliGetNow();
+    int32_t left = INT32_MAX;
+    if (polls_parent())
+        left = polled_at + poll_period() - now;
+    if (alarm_active && (int32_t)(alarm_at - now) < left)
+        left = alarm_at - now;
+    if (host_alarm_active && (int32_t)(host_alarm_at - now) < left)
+        left = host_alarm_at - now;
+    return left > 0 ? left : 0;
+}
+
+/* Deep sleep, which the host ends with nWAKE. Only the RAM and the slow timer last through it. */
+static void deep_sleep(uint32_t ms) {
+    uint8_t address[8];
+    INTERRUPTS_OFF();
+    if (spipFlagWakeFallingEdge || halHostSerialBusy()) {
+        INTERRUPTS_ON();
+        return;
+    }
+    otPlatTimeGet();
+    uint32_t start = otPlatAlarmMilliGetNow();
+    halPowerDown();
+    halSleepForMilliseconds(&ms); /* turns interrupts on */
+    halPowerUp();
+    /* It loads the factory's EUI-64 as well. */
+    halCommonMemMove(address, emLocalEui64, 8);
+    emRadioInit(1);
+    halCommonMemMove(emLocalEui64, address, 8);
+    emPhySetEui64();
+    start_cycles();
+    elapsed_cycles += (uint64_t)elapsed(start) * (24000000 / 64) / (MILLISECOND_TICKS_PER_SECOND / 64);
+    /* The power-up drops an nWAKE that fell meanwhile; the EM357's falls with nSSEL and is no handshake. */
+    if (nWAKE_IS_ASSERTED() && !halHostSerialBusy())
+        spipFlagWakeFallingEdge = true;
+}
+
+/* Whether a frame has one of the counters the host and the radio's own polls share: those of key ID mode 1, where the
+ * host's announcements to other channels have theirs. */
+static bool counted(const uint8_t *psdu) {
+    uint8_t to = psdu[1] >> 2 & 3, from = psdu[1] >> 6, security = 3;
+    if (to)
+        security += to == 3 ? 10 : 4;
+    if (from)
+        security += (from == 3 ? 8 : 2) + (psdu[0] & 0x40 ? 0 : 2);
+    return (psdu[0] & 8) && (psdu[security] >> 3 & 3) == 1;
+}
+
 /* Hands OpenThread a transmission's outcome. */
 void threadRadioTransmitTick(void) {
     if (!tx_complete)
@@ -364,7 +552,13 @@ void threadRadioTransmitTick(void) {
                     : tx_result == EMBER_MAC_NO_ACK_RECEIVED ? OT_ERROR_NO_ACK
                                                              : OT_ERROR_CHANNEL_ACCESS_FAILURE;
     otRadioFrame *ack = NULL;
+    listen(error == OT_ERROR_NONE && tx_pending ? DATA_WAIT_MS : 0);
+    if (message(phy_tx + 1, phy_tx[0]))
+        message_at = listen_since;
+    if (!polling && counted(phy_tx + 1)) /* the host learns its frame counter */
+        own_polls = 0;
     if (error == OT_ERROR_NONE && (phy_tx[1] & 0x20)) {
+        lost_polls = 0;
         ack_psdu[0] = 2 | (tx_pending ? 0x10 : 0);
         ack_psdu[1] = 0;
         ack_psdu[2] = phy_tx[3];
@@ -384,9 +578,7 @@ int threadMain(void) {
     /* The PHY's early-ACK lookup reads the stack's child status table; this
      * personality never joins a Zigbee network, so it reads Thread's instead. */
     emChildStatus = (uint16_t *)threadRadioChildStatus;
-    *(volatile uint32_t *)0xe000edfc |= 1UL << 24; /* DEMCR.TRCENA */
-    *(volatile uint32_t *)0xe0001004 = 0;          /* DWT.CYCCNT */
-    *(volatile uint32_t *)0xe0001000 |= 1;         /* DWT.CTRL.CYCCNTENA */
+    start_cycles();
     emRadioEnableAutoAck(true);
     tx_frame.mPsdu = phy_tx + 1;
     instance = otInstanceInitSingle();
@@ -411,20 +603,35 @@ int threadMain(void) {
         }
         if (host_alarm_active && (int32_t)(otPlatAlarmMilliGetNow() - host_alarm_at) >= 0) {
             host_alarm_active = false;
-            host_alarm_pending = true;
-            halHostCallback(true);
+            wake_host();
         }
         threadRadioTransmitTick();
+        threadRadioPollTick();
+        threadRadioListenTick();
+        uint32_t sleep_time = threadRadioSleepTime();
+        if (sleep_time)
+            deep_sleep(sleep_time);
+        /* The host's frame would take the poll's buffer; it waits longer for an answer than a poll lasts. */
+        if (polling)
+            continue;
+        if (spipFlagWakeFallingEdge || halHostSerialBusy())
+            host_at = otPlatAlarmMilliGetNow();
         if (halHostSerialTick(false)) {
+            host_at = otPlatAlarmMilliGetNow();
             uint8_t command = halHostFrame[0] ? halHostFrame[1] : 0;
-            if (command == 1 && halHostFrame[0] > 1)
+            if (command == 1 && halHostFrame[0] > 1) {
+                poll_channel = 0;
                 otNcpHdlcReceive(halHostFrame + 2, halHostFrame[0] - 1);
-            if (command == 3 && halHostFrame[0] == 5) {
+            }
+            bool alarm_set = command == 3 && halHostFrame[0] == 6;
+            if (alarm_set) {
                 uint32_t delay = (uint32_t)halHostFrame[2] | ((uint32_t)halHostFrame[3] << 8) |
                                  ((uint32_t)halHostFrame[4] << 16) | ((uint32_t)halHostFrame[5] << 24);
-                host_alarm_at = otPlatAlarmMilliGetNow() + delay;
+                /* The slow timer's "milliseconds" are 1/1024 s. */
+                host_alarm_at = otPlatAlarmMilliGetNow() + delay + delay / 1000 * (MILLISECOND_TICKS_PER_SECOND - 1000);
                 host_alarm_active = delay != 0;
                 host_alarm_pending = false;
+                poll_channel = halHostFrame[6];
             }
             /* The transmit port and boost the board's front end needs: boards sharing this image differ. */
             bool power_mode = command == 7 && halHostFrame[0] == 3;
@@ -438,6 +645,10 @@ int threadMain(void) {
                 uint16_t mode = emberGetTxPowerMode();
                 halHostFrame[2] = mode;
                 halHostFrame[3] = mode >> 8;
+            }
+            if (alarm_set) {
+                halHostFrame[0] = 2;
+                halHostFrame[2] = threadRadioHostPolls();
             }
             if (command == 4) {
                 halHostFrame[0] = 65;
@@ -463,6 +674,8 @@ int threadMain(void) {
             if (done) {
                 serial_length = serial_offset = 0;
             }
+            if (sleepy) /* the next command needs a wake */
+                halHostFrame[1] |= 8;
             halHostCallback(serial_length != 0 || host_alarm_pending);
             halHostSerialTick(true);
             if (done)

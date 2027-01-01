@@ -4,16 +4,18 @@ add_subdirectory("${OT_SOURCE}" openthread)
 target_sources(ot-daemon PRIVATE ../host-sleep.cpp ../host-cli.cpp)
 # Room for main.c's own user commands beside the nest-* set.
 target_compile_definitions(ot-config INTERFACE OPENTHREAD_CONFIG_CLI_MAX_USER_CMD_ENTRIES=2)
+# Half an hour between looks at a child's link to its parent, each of which wakes a sleepy end device.
+target_compile_definitions(ot-config INTERFACE OPENTHREAD_CONFIG_PARENT_SEARCH_CHECK_INTERVAL=1800)
 set_property(
     SOURCE "${OT_SOURCE}/src/posix/main.c" TARGET_DIRECTORY ot-daemon
     APPEND
-    PROPERTY COMPILE_DEFINITIONS otSysMainloopPoll=nestThreadMainloopPoll
+    PROPERTY COMPILE_DEFINITIONS otSysMainloopPoll=nestThreadMainloopPoll otSysMainloopUpdate=nestThreadMainloopUpdate
 )
 # The daemon build initializes the CLI from the platform's system.cpp, not main.c.
 set_property(
     SOURCE "${OT_SOURCE}/src/posix/platform/system.cpp" TARGET_DIRECTORY openthread-posix
     APPEND
-    PROPERTY COMPILE_DEFINITIONS otCliInit=nestThreadCliInit
+    PROPERTY COMPILE_DEFINITIONS otCliInit=nestThreadCliInit platformRadioUpdateFdSet=nestThreadRadioUpdateFdSet
 )
 set_property(
     SOURCE "${OT_SOURCE}/src/posix/platform/alarm.cpp" TARGET_DIRECTORY openthread-posix

@@ -1,14 +1,31 @@
 //! The Linux Thread stack may suspend only while its next alarm is armed
 //! and the radio interrupt is high. The daemon clears its deadline while busy.
+//! Its record (platform/common/radio/thread/host-sleep.cpp) has its process
+//! ID, whether the unit is a sleepy end device, and the deadline.
+
+const RECORD: &str = "/run/nestlocal-thread-sleep";
 
 #[cfg(any(target_os = "linux", test))]
 fn deadline_ready(state: &[u8], now_us: u64) -> bool {
     state.len() == 16 && u64::from_le_bytes(state[8..16].try_into().unwrap()).saturating_sub(now_us) > 200_000
 }
 
+fn sleepy(state: &[u8]) -> bool {
+    state.len() == 16 && state[4..8] != [0; 4]
+}
+
+fn thread() -> bool {
+    std::path::Path::new("/sys/class/net/thread0").exists()
+}
+
+/// Whether the unit has Thread, and not as a sleepy end device: the stack then works every second.
+pub fn router() -> bool {
+    thread() && !std::fs::read(RECORD).is_ok_and(|state| sleepy(&state))
+}
+
 #[cfg(target_os = "linux")]
 pub fn ready() -> bool {
-    let Ok(state) = std::fs::read("/run/nestlocal-thread-sleep") else {
+    let Ok(state) = std::fs::read(RECORD) else {
         return false;
     };
     if state.len() != 16 {
@@ -34,7 +51,7 @@ pub fn ready() -> bool {
 }
 
 pub fn blocked() -> bool {
-    std::path::Path::new("/sys/class/net/thread0").exists() && !ready()
+    thread() && !ready()
 }
 
 #[cfg(test)]
@@ -50,5 +67,14 @@ mod tests {
         assert!(deadline_ready(&state, 4_799_999));
         assert!(!deadline_ready(&state, 4_800_000));
         assert!(!deadline_ready(&state, 6_000_000));
+    }
+
+    #[test]
+    fn the_record_tells_a_sleepy_end_device_from_a_router() {
+        let mut state = [0; 16];
+        assert!(!sleepy(&state));
+        state[4] = 1;
+        assert!(sleepy(&state));
+        assert!(!sleepy(&state[..12]), "a record being written");
     }
 }

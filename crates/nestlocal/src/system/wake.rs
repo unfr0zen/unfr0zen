@@ -64,6 +64,7 @@ use std::time::Duration;
 
 use crate::logf;
 use crate::matter::timer::since_boot;
+use crate::system::thread_sleep;
 
 const SCPM: &str = "com.nestlabs.scpm.sleepd";
 const SNIFFER_PATH: &str = "/com/nestlabs/scpm/sniffer";
@@ -405,16 +406,12 @@ fn sleep_blocked(matter: bool, ready: bool, commissioning: bool) -> bool {
     matter && (!ready || commissioning)
 }
 
-fn thread() -> bool {
-    std::path::Path::new("/sys/class/net/thread0").exists()
-}
-
 /// Lets go of the unit once nothing holds it.
 fn release_when_idle(bus: zbus::Connection, matter: bool, ready: Arc<AtomicBool>) {
     tokio::spawn(async move {
         let woke = since_boot();
-        let mut logged = None;
-        tokio::time::sleep(if thread() { Duration::from_millis(100) } else { LET_GO }).await;
+        let mut logged = Vec::new();
+        tokio::time::sleep(if thread_sleep::router() { Duration::from_millis(100) } else { LET_GO }).await;
         while ready.load(Ordering::SeqCst) {
             wake_over();
             let reason = if matter && crate::matter::exchange_open() {
@@ -430,9 +427,9 @@ fn release_when_idle(bus: zbus::Connection, matter: bool, ready: Arc<AtomicBool>
                 release(&bus).await;
                 return;
             };
-            if logged != Some(reason) && since_boot() >= woke + WAKE_HOLD {
+            if !logged.contains(&reason) && since_boot() >= woke + WAKE_HOLD {
                 logf!("wake: held awake past {} s by {reason}", WAKE_HOLD.as_secs());
-                logged = Some(reason);
+                logged.push(reason);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -468,10 +465,10 @@ impl Current {
     }
 }
 
-/// Whether the current wake may end. Thread's own ticks wake the unit too
-/// often for each to last.
+/// Whether the current wake may end. A Thread router's own ticks wake the
+/// unit too often for each to last.
 fn wake_over() -> bool {
-    thread() || CURRENT.lock().unwrap().over(since_boot(), Arrivals::read())
+    thread_sleep::router() || CURRENT.lock().unwrap().over(since_boot(), Arrivals::read())
 }
 
 /// What has come for nestlocal so far, to compare with what had come before.
@@ -612,7 +609,7 @@ impl SleepClient {
                 || holding()
                 || (self.zigbee
                     && (crate::zigbee::wakeup::pending() || crate::zigbee::updating() || crate::zigbee::polling_fast()))
-                || crate::system::thread_sleep::blocked()
+                || thread_sleep::blocked()
         };
         if blocked() {
             return (ENTITY_PATH.into(), false);

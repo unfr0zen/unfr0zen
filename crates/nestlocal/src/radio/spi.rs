@@ -49,7 +49,7 @@ const WAKE_TRIES: u32 = 3;
 const SEND_TRIES: u32 = 4;
 
 /// How the errors of a command that the NCP lost begin.
-const NO_ANSWER: &str = "no answer from the radio";
+pub const NO_ANSWER: &str = "no answer from the radio";
 const NOT_TAKEN: &str = "SPI protocol error";
 
 #[repr(C)]

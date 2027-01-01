@@ -73,6 +73,35 @@ builds; the SPI handshake checks protocol version 2. `zbwake.ko` version 2
 the CPU awake for 100 ms on each IRQ to protect SPI transfers during suspend
 preparation. Reboot after replacing an already loaded older module.
 
+### Sleepy end device
+
+Wired with R and no C wire, the unit powers itself by power stealing, which can
+keep neither the receiver on nor Linux awake. It joins as a sleepy end device:
+the radio switches its receiver on for a poll of its parent and off after it
+(`OT_RADIO_CAPS_RX_ON_WHEN_IDLE`), and is in deep sleep between polls. The bridge
+wakes it with nWAKE (the gen2's with nSSEL) before a command, unless it answered
+one in the last 25 ms.
+
+A poll of OpenThread's would wake Linux, so the radio sends its own: a secured
+data request about every 4 s, or every 250 ms for 4.5 s after a message either
+way. It wakes Linux for what the parent has, for the daemon's alarm, after 4
+polls in a row without an ACK, and after 900 since the daemon's last frame with a
+frame counter of the same key, which tells the daemon how far that is: it allows for
+1000 used without its knowledge when it starts again. The daemon
+has the parent keep the unit for an hour, and polls it within that time itself.
+
+The radio polls only while the daemon is idle and attached: SPI command 3, which
+sets the alarm (its delay in milliseconds, 32 bits), also carries the channel to
+poll on, 0 for none, and the daemon's next Spinel frame ends the polls until its
+next alarm. Its answer says whether the daemon is to poll the parent itself. The
+daemon sets the alarm once the radio had nothing for 50 ms: frames come in
+bursts, which it would slow down by a third.
+
+A controller learns from the unit's session intervals (6 s idle, 1 s active) how
+long to wait for an answer.
+
+### Router
+
 OpenThread router maintenance schedules frequent host wakes. IRQ-driven suspend
 does not provide the same power profile as running a complete router stack on
 the EM3581. The RCP has separate 64-entry short- and extended-address source-match
@@ -83,7 +112,8 @@ host-side indirect queue to deliver data to polling sleepy children. The build
 redirects only the PHY object's child lookups, leaving SDK Zigbee state separate.
 Physical ACK timing and sleepy-child delivery require hardware validation.
 
-The built ARM tables and SDK early-ACK ISR can be tested without RF hardware:
+The built ARM tables, the SDK early-ACK ISR and a sleepy end device's radio, with a
+simulated host and parent, can be tested without RF hardware:
 
 ```sh
 python3 -m venv .work/thread-radio-test-venv
@@ -91,6 +121,7 @@ python3 -m venv .work/thread-radio-test-venv
 .work/thread-radio-test-venv/bin/python radio/thread/test-source-match.py build/radio/radio.elf
 .work/thread-radio-test-venv/bin/python radio/thread/test-radio.py build/radio/radio.elf
 .work/thread-radio-test-venv/bin/python radio/thread/test-personality.py build/radio/radio.elf
+.work/thread-radio-test-venv/bin/python radio/thread/test-end-device.py build/radio/radio.elf
 ```
 
 The radio supplies live calibrated RSSI, CCA threshold access and asynchronous
