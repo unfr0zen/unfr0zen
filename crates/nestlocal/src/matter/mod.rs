@@ -317,6 +317,7 @@ pub fn sleep_blocked() -> bool {
     SLEEP_BLOCKED.load(std::sync::atomic::Ordering::SeqCst)
         || ble::sleep_blocked()
         || ota::busy()
+        || srp::giving()
         || exchange_open()
         || (THREAD_REQUIRED.load(std::sync::atomic::Ordering::SeqCst) && !crate::system::thread_sleep::ready())
 }
@@ -942,7 +943,7 @@ fn run_network<C: NetworkController>(
     });
     let (refresh_mdns, mdns_refreshes) = async_channel::bounded::<()>(1);
     // Where Wi-Fi goes off, only for a pairing and while the unit is not on Thread: a controller that found it on
-    // Wi-Fi would lose it, and a border router does not announce what the unit announces itself.
+    // Wi-Fi would lose it, and a border router may not announce what the unit announces itself.
     let pairing = std::cell::Cell::new(false);
     let has_network = || {
         networks.lock(|networks| {
@@ -962,17 +963,19 @@ fn run_network<C: NetworkController>(
         let stays = || settings.wifi || pairing.get() || off_thread() || crate::system::wifi::ssh();
         !settings.thread || stays() && !for_bluetooth() && addresses().is_some()
     };
+    // The unit announces itself on Wi-Fi, or did last.
+    let announced = std::cell::Cell::new(false);
     let window_open = || !matches!(matter.comm_window_state(), CommWindowState::Closed);
     let mut mdns = pin!(async {
         if settings.thread {
             embassy_futures::select::select(
                 srp::run(&matter, &nest.bridge.serial, &on_wifi),
-                mdns(&matter, &crypto, &nest.bridge.serial, &mdns_refreshes, &on_wifi),
+                mdns(&matter, &crypto, &nest.bridge.serial, &mdns_refreshes, &on_wifi, &announced),
             )
             .coalesce()
             .await
         } else {
-            mdns(&matter, &crypto, &nest.bridge.serial, &mdns_refreshes, &on_wifi).await
+            mdns(&matter, &crypto, &nest.bridge.serial, &mdns_refreshes, &on_wifi, &announced).await
         }
     });
 
@@ -1265,14 +1268,16 @@ fn run_network<C: NetworkController>(
             // A window may run out while a commissioner is at work.
             let going_on = open || pairing.get() && adding;
             pairing.set(going_on || paired_at.is_some_and(|at| timer::since_boot() < at + PAIRED));
-            wifi = pairing.get().then(|| wifi.take().unwrap_or_else(crate::system::wifi::need));
             SLEEP_BLOCKED.store(open, std::sync::atomic::Ordering::SeqCst);
             // Off Thread, the unit stays awake until wifi.rs, which looks every 5 s, turns Wi-Fi on.
             let lost = thread_alone
                 && crate::system::wifi::usable()
                 && (1..THREAD_PATIENCE.as_secs() + 10).contains(&srp::missing().as_secs());
-            let busy = matter.is_icd_busy() || calling.get() || lost;
+            // No longer to be on Wi-Fi, it has yet to have a border router announce it.
+            let leaving = announced.get() && !on_wifi();
+            let busy = matter.is_icd_busy() || calling.get() || lost || leaving;
             EXCHANGE_OPEN.store(busy, std::sync::atomic::Ordering::SeqCst);
+            wifi = pairing.get().then(|| wifi.take().unwrap_or_else(crate::system::wifi::need));
             if let Some(alarm) = alarm {
                 // A subscription waiting for its controller is due all along.
                 let due = waiting.until().or_else(|| rs_matter::dm::ImStats::next_keep_alive_at(&im));
@@ -2058,6 +2063,7 @@ async fn mdns<C: Crypto + Copy>(
     serial: &str,
     refreshes: &async_channel::Receiver<()>,
     on_wifi: &impl Fn() -> bool,
+    announced: &std::cell::Cell<bool>,
 ) -> Result<(), Error> {
     use embassy_futures::select::{select4, Either4};
     use rs_matter::transport::network::mdns::builtin::{BuiltinMdns, Host};
@@ -2071,6 +2077,9 @@ async fn mdns<C: Crypto + Copy>(
     let mut waited = false;
     loop {
         if !on_wifi() {
+            if announced.take() {
+                srp::hand_over();
+            }
             srp::look_up(matter, on_wifi).await;
             continue;
         }
@@ -2099,7 +2108,7 @@ async fn mdns<C: Crypto + Copy>(
         let host = Host { hostname, ip: ipv4, ipv6: &ipv6 };
         let mut responder = BuiltinMdns::new();
         let announce = responder.run(
-            &socket,
+            srp::Mdns(&socket),
             &socket,
             &host,
             (!on.ipv4.is_unspecified()).then_some(ipv4),
@@ -2131,6 +2140,7 @@ async fn mdns<C: Crypto + Copy>(
                 }
             }
         };
+        announced.set(true);
         match select4(announce, changed, refreshes.recv(), resume::until(|| !on_wifi())).await {
             Either4::First(result) => return result,
             Either4::Second(()) => logf!("matter: the unit's addresses changed"),

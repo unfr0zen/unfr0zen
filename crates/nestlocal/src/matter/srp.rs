@@ -3,7 +3,8 @@
 //! radio, dataset, interface and IPv6 routes are managed by the launcher.
 
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use embassy_futures::select::{select, Either};
@@ -11,7 +12,7 @@ use rs_matter::{
     error::{Error, ErrorCode},
     transport::network::{
         mdns::{DottedName, MdnsRemoteService},
-        MatterLocalService, MatterRemoteService,
+        Address, MatterLocalService, MatterRemoteService, NetworkSend,
     },
     Matter,
 };
@@ -34,6 +35,30 @@ pub fn registered() -> bool {
 /// For how long the unit has been paired but not found over Thread.
 pub fn missing() -> Duration {
     Duration::from_secs(MISSING.load(Ordering::SeqCst).into())
+}
+
+/// A number in the services' TXT records, which controllers ignore. A border router may drop a service as it hears the
+/// unit announce that itself, and takes it up again only as it changes.
+static SEQUENCE: AtomicU16 = AtomicU16::new(0);
+
+/// The names a border router is being given, which the unit keeps quiet about on Wi-Fi, and until when at most.
+static GIVING: Mutex<(Vec<String>, Duration)> = Mutex::new((Vec::new(), Duration::ZERO));
+const GIVING_TIME: Duration = Duration::from_secs(15);
+
+fn give(names: Vec<String>) {
+    *GIVING.lock().unwrap() = (names, since_boot() + GIVING_TIME);
+}
+
+/// Whether the unit gave a border router services a moment ago, for which it stays awake.
+pub fn giving() -> bool {
+    since_boot() < GIVING.lock().unwrap().1
+}
+
+/// Has the border router announce the unit, which has stopped doing so itself.
+pub fn hand_over() {
+    SEQUENCE.fetch_add(1, Ordering::SeqCst);
+    REGISTERED.store(false, Ordering::SeqCst);
+    give(Vec::new());
 }
 
 /// The service a paired unit has for each of its controllers' fabrics, and the one it has while a window is open.
@@ -68,7 +93,7 @@ fn adding(matter: &Matter<'_>) -> Option<String> {
     })
 }
 
-fn services(matter: &Matter<'_>) -> Result<Vec<Service>, Error> {
+fn services(matter: &Matter<'_>, sequence: u16) -> Result<Vec<Service>, Error> {
     let mut descriptors = Vec::new();
     matter.mdns_services(|service| {
         descriptors.push(match service {
@@ -89,12 +114,12 @@ fn services(matter: &Matter<'_>) -> Result<Vec<Service>, Error> {
             kind.push(',');
             kind.push_str(subtype);
         }
+        let entries = service.txt_kvs.map(|(key, value)| match key {
+            "SII" if service.service_protocol == COMMISSIONABLE => format!("{key}={THREAD_ROUND_TRIP}"),
+            _ => format!("{key}={value}"),
+        });
         let mut txt = String::new();
-        for (key, value) in service.txt_kvs {
-            let entry = match key {
-                "SII" if service.service_protocol == COMMISSIONABLE => format!("{key}={THREAD_ROUND_TRIP}"),
-                _ => format!("{key}={value}"),
-            };
+        for entry in entries.chain([format!("SEQ={sequence}")]) {
             if entry.len() > 255 {
                 return Err(ErrorCode::NoSpace.into());
             }
@@ -197,12 +222,42 @@ impl HeadStart {
     }
 }
 
-/// Whether the border router took all that `wanted` has for controllers.
-fn taken(listing: &str, wanted: &[Service]) -> bool {
-    wanted.iter().filter(|service| service.kind == OPERATIONAL).all(|service| {
+/// When the unit keeps quiet for a border router, which refuses the names the unit has on Wi-Fi itself: at once about a
+/// new name, and at growing intervals about those it has not taken.
+#[derive(Default)]
+struct Offers {
+    names: Vec<String>,
+    next: Duration,
+    tries: u32,
+}
+
+impl Offers {
+    /// Whether the unit offers it the names it does not have (`open`) `now`. `served`: there is one.
+    fn due(&mut self, open: &[String], served: bool, now: Duration) -> bool {
+        if open.is_empty() || !served {
+            let soon = now + THREAD_PATIENCE;
+            self.next = if served { soon } else { self.next.min(soon) };
+            self.tries = 0;
+            return false;
+        }
+        if now < self.next && open.iter().all(|name| self.names.contains(name)) {
+            return false;
+        }
+        self.names = open.to_vec();
+        self.next = now + THREAD_PATIENCE * (1 << self.tries);
+        self.tries = (self.tries + 1).min(4);
+        true
+    }
+}
+
+/// The names that `wanted` has for controllers and the border router has not taken.
+fn untaken(listing: &str, wanted: &[Service]) -> Vec<String> {
+    let taken = |service: &Service| {
         let start = format!("instance:\"{}\", name:\"{}", service.name, service.kind);
         listing.lines().any(|line| line.contains(&start) && line.contains("state:Registered"))
-    })
+    };
+    let operational = wanted.iter().filter(|service| service.kind == OPERATIONAL);
+    operational.filter(|service| !taken(service)).map(|service| service.name.clone()).collect()
 }
 
 /// IPv6 addresses the Thread stack owns and can advertise through SRP.
@@ -248,12 +303,16 @@ pub async fn run(matter: &Matter<'_>, serial: &str, on_wifi: &impl Fn() -> bool)
         return Err(ErrorCode::Invalid.into());
     }
     let hostname = format!("unfr0zen-thread-{serial}");
+    // The daemon may have services from before, which the border router has dropped.
+    SEQUENCE.store(rand::random(), Ordering::SeqCst);
     let mut given = Vec::<Service>::new();
     let mut head_start = HeadStart::default();
+    let mut offers = Offers::default();
     let (mut polled, mut lost) = (None, None);
     loop {
         let attached = command("state").await.is_ok_and(|state| super::thread::attached(&state));
-        let mut wanted = services(matter)?;
+        let sequence = SEQUENCE.load(Ordering::SeqCst);
+        let mut wanted = services(matter, sequence)?;
         let new = adding(matter).filter(|name| !given.iter().any(|service| service.name == *name));
         let held = head_start.held(new, attached, on_wifi(), since_boot());
         wanted.retain(|service| held.as_ref() != Some(&service.name));
@@ -275,6 +334,15 @@ pub async fn run(matter: &Matter<'_>, serial: &str, on_wifi: &impl Fn() -> bool)
                 polled = None;
             }
             let listing = command("srp client service").await?;
+            let untaken = untaken(&listing, &wanted);
+            let registered = host.contains("state:Registered") && untaken.is_empty();
+            if on_wifi() {
+                let served = attached && (registered || command("srp client state").await?.contains("Enabled"));
+                if offers.due(&untaken, served, since_boot()) {
+                    given.retain(|service| !untaken.contains(&service.name));
+                    give(untaken);
+                }
+            }
             let mut changed = false;
             for (name, kind) in obsolete_services(&listing, &wanted) {
                 // One that is wanted again is added anew below.
@@ -299,14 +367,17 @@ pub async fn run(matter: &Matter<'_>, serial: &str, on_wifi: &impl Fn() -> bool)
             if !attached {
                 head_start = HeadStart::default();
             }
-            let registered = host.contains("state:Registered") && taken(&listing, &wanted);
-            Ok::<_, std::io::Error>(attached && registered && !changed)
+            let current = !changed && sequence == SEQUENCE.load(Ordering::SeqCst);
+            Ok::<_, std::io::Error>(attached && registered && current)
         }
         .await;
         let found = update.unwrap_or_else(|error| {
             logf!("matter: Thread SRP: {error}; retrying");
             false
         });
+        if found {
+            GIVING.lock().unwrap().0.clear();
+        }
         REGISTERED.store(found, Ordering::SeqCst);
         lost = (paired && !found).then(|| lost.unwrap_or_else(since_boot));
         let before = missing();
@@ -316,6 +387,25 @@ pub async fn run(matter: &Matter<'_>, serial: &str, on_wifi: &impl Fn() -> bool)
         }
         async_io::Timer::after(Duration::from_secs(2)).await;
     }
+}
+
+/// The unit's own mDNS on Wi-Fi, which says nothing of the names a border router is being given (`GIVING`): that leaves
+/// a name to who has it on the network already (RFC 6762 section 8.1).
+pub struct Mdns<S>(pub S);
+
+impl<S: NetworkSend> NetworkSend for Mdns<S> {
+    async fn send_to(&mut self, message: &[u8], to: Address) -> Result<(), Error> {
+        if giving() && answers_for(&GIVING.lock().unwrap().0, message) {
+            return Ok(());
+        }
+        self.0.send_to(message, to).await
+    }
+}
+
+/// Whether an mDNS message, of which rs-matter sends one for each service, is an answer about one of the `names`.
+fn answers_for(names: &[String], message: &[u8]) -> bool {
+    let answer = message.get(2).is_some_and(|flags| flags & 0x80 != 0);
+    answer && names.iter().any(|name| message.windows(name.len()).any(|label| label == name.as_bytes()))
 }
 
 /// Finds rs-matter the controllers it has to call, as the builtin mDNS does on Wi-Fi, until that takes over (`on_wifi`).
@@ -367,9 +457,11 @@ fn host(answer: &str) -> (Option<u16>, Option<IpAddr>) {
 mod tests {
     use super::*;
     use rs_matter::crypto::default_crypto;
-    use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT};
+    use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_COMM};
     use rs_matter::dm::{clusters::basic_info::BasicInfoConfig, AttrChangeNotifier};
     use rs_matter::sc::pase::{Spake2pVerifierPassword, Spake2pVerifierPasswordRef};
+    use rs_matter::transport::network::mdns::builtin::Host;
+    use rs_matter::transport::network::Ipv4Addr;
     use rs_matter::BasicCommData;
 
     struct Notify;
@@ -443,10 +535,11 @@ mod tests {
         let listing = "> instance:\"A\", name:\"_matter._tcp,_IFABRIC\", state:Registered, port:5540\r\n\
                        instance:\"B\", name:\"_matter._tcp,_IFABRIC\", state:Adding, port:5540\r\nDone\r\n";
         let (first, second) = (service("A", "_matter._tcp"), service("B", "_matter._tcp"));
-        assert!(taken(listing, std::slice::from_ref(&first)));
-        assert!(!taken(listing, &[first.clone(), second]));
-        assert!(!taken("Done\r\n", std::slice::from_ref(&first)));
-        assert!(taken(listing, &[first, service("C", "_matterc._udp")]), "a pairing window's is for no controller yet");
+        assert!(untaken(listing, std::slice::from_ref(&first)).is_empty());
+        assert_eq!(untaken(listing, &[first.clone(), second]), ["B"]);
+        assert_eq!(untaken("Done\r\n", std::slice::from_ref(&first)), ["A"]);
+        let window = service("C", "_matterc._udp");
+        assert!(untaken(listing, &[first, window]).is_empty(), "a pairing window's is for no controller yet");
     }
 
     #[test]
@@ -468,6 +561,53 @@ mod tests {
     }
 
     #[test]
+    fn the_unit_keeps_quiet_for_a_border_router_at_growing_intervals_until_it_takes_the_names() {
+        let mut offers = Offers::default();
+        let mut due = |open: &[&str], served, now| {
+            let open: Vec<_> = open.iter().map(|name| name.to_string()).collect();
+            offers.due(&open, served, Duration::from_secs(now))
+        };
+        let mut now = 100;
+        for pause in [60, 120, 240, 480, 960, 960] {
+            assert!(due(&["A"], true, now), "{now} s");
+            assert!(!due(&["A"], true, now + pause - 1), "{now} s");
+            now += pause;
+        }
+        assert!(due(&["A", "B"], true, now - 1), "a new one");
+        assert!(!due(&["B"], true, now));
+        assert!(!due(&[], true, now + 2), "it has them");
+        assert!(!due(&["A"], true, now + 4), "and renews one");
+        assert!(due(&["A"], true, now + 62));
+        for at in (now + 64..now + 122).step_by(10) {
+            assert!(!due(&["A"], false, at) && !due(&["A"], true, at + 5), "one that comes and goes");
+        }
+        assert!(due(&["A"], true, now + 124));
+        assert!(!due(&["A"], false, now + 200), "no border router");
+        assert!(due(&["A"], true, now + 300), "there again");
+    }
+
+    #[test]
+    fn the_unit_keeps_quiet_on_wifi_about_the_names_a_border_router_is_given() {
+        let info = BasicInfoConfig::new();
+        let matter = Matter::new(&info, TEST_DEV_COMM, &TEST_DEV_ATT, 5540);
+        let host = Host { hostname: "UNIT", ip: Ipv4Addr::new(192, 0, 2, 1), ipv6: &[] };
+        let message = |node| {
+            let mut buffer = [0; 1500];
+            let service = MatterLocalService::Commissioned { compressed_fabric_id: 1, node_id: node };
+            let (service, rest) = service.service(&matter, &mut buffer).unwrap();
+            let length = host.broadcast(&service, &mut *rest, 120, 120).unwrap();
+            rest[..length].to_vec()
+        };
+        let given = [instance(1, 2), instance(1, 3)];
+        for (node, quiet) in [(2, true), (3, true), (4, false)] {
+            assert_eq!(answers_for(&given, &message(node)), quiet, "node {node}");
+        }
+        let mut question = message(2);
+        question[2] &= 0x7F;
+        assert!(!answers_for(&given, &question));
+    }
+
+    #[test]
     fn commissioning_service_tracks_window_and_encodes_txt_for_cli() {
         let info = BasicInfoConfig { device_name: "Nest Thermostat", sii: Some(6000), ..BasicInfoConfig::new() };
         let comm = BasicCommData {
@@ -477,10 +617,10 @@ mod tests {
             discriminator: 3840,
         };
         let matter = Matter::new(&info, comm.into(), &TEST_DEV_ATT, 5540);
-        assert!(services(&matter).unwrap().is_empty());
+        assert!(services(&matter, 7).unwrap().is_empty());
         matter.open_basic_comm_window(900, default_crypto(rand::rng(), DAC_PRIVKEY), &Notify).unwrap();
         assert_eq!(adding(&matter), None, "no controller yet");
-        let announced = services(&matter).unwrap();
+        let announced = services(&matter, 7).unwrap();
         assert_eq!(announced.len(), 1);
         assert_eq!(announced[0].kind, "_matterc._udp");
         let command = &announced[0].add;
@@ -489,6 +629,7 @@ mod tests {
         let txt: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
         assert!(txt.windows(19).any(|bytes| bytes == b"\x12DN=Nest Thermostat"));
         assert!(txt.windows(9).any(|bytes| bytes == b"\x08SII=1000"), "the radio asks for messages more often");
+        assert!(txt.ends_with(b"\x05SEQ=7"), "has a border router announce it again");
         let mut on_wifi = None;
         let keep = |service| {
             on_wifi = Some(service);
@@ -498,6 +639,6 @@ mod tests {
         let Some(MatterLocalService::Commissionable { id, .. }) = on_wifi else { panic!("{on_wifi:?}") };
         assert_ne!(announced[0].name, format!("{id:016X}"), "one does not take the other's place");
         matter.close_comm_window(&Notify).unwrap();
-        assert!(services(&matter).unwrap().is_empty());
+        assert!(services(&matter, 7).unwrap().is_empty());
     }
 }
