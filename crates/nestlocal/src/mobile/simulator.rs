@@ -6,7 +6,6 @@ use crate::update::sha256_hex_of;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, Method, Request, Response, StatusCode};
-use qrcodegen_no_heap::{QrCode, QrCodeEcc, Version};
 use rustls::pki_types::{pem::PemObject, CertificateDer};
 use serde_json::{json, Value};
 use std::{
@@ -149,25 +148,12 @@ impl Console {
     }
 
     fn renew(&mut self) -> Result<(), Error> {
-        let mut bytes = [0; 32];
-        getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
-        let token = sha256_hex_of(bytes.as_slice())?;
-        let payload = format!("unfr0zen://pair?host={}&device=nest&pin={}&token={token}", self.ip, self.pin);
-        let mut output = [0; 4096];
-        let qr = QrCode::encode_text(
-            &payload,
-            &mut [0; 4096],
-            &mut output,
-            QrCodeEcc::Medium,
-            Version::MIN,
-            Version::MAX,
-            None,
-            true,
-        )
-        .map_err(|_| "QR payload too large")?;
-        self.code = (0..qr.size())
-            .map(|y| (0..qr.size()).map(|x| if qr.get_module(x, y) { '1' } else { '0' }).collect())
-            .collect();
+        let token = super::screen::secret()?;
+        self.code = super::screen::encode(self.ip, &self.pin, &token, |qr| {
+            (0..qr.size())
+                .map(|y| (0..qr.size()).map(|x| if qr.get_module(x, y) { '1' } else { '0' }).collect())
+                .collect()
+        })?;
         fs::write(self.api.dir.join("pair.sha256"), digest(&token))?;
         *self.api.started.lock().unwrap() = Instant::now();
         Ok(())

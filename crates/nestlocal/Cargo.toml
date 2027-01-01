@@ -6,10 +6,10 @@ edition.workspace = true
 description = "Nest's service stood in for on the thermostat itself, bridged to Home Assistant over MQTT"
 
 [features]
-simulator = ["dep:qrcodegen-no-heap"]
+simulator = []
 
 [dependencies]
-qrcodegen-no-heap = { version = "1.8.1", optional = true }
+qrcodegen-no-heap = "1.8.1"
 nest-sensors = { path = "sensors" }
 aes = "0.9"
 base64 = "0.23"
@@ -69,6 +69,7 @@ if-addrs = "0.16"
 rand = { version = "0.10", features = ["std", "std_rng", "thread_rng"] }
 socket2 = "0.6"
 zbus = { version = "6.9", default-features = false, features = ["tokio", "proxy", "service", "object-manager"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
 [dev-dependencies]
 tempfile = "3"

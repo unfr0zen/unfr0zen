@@ -77,7 +77,7 @@ struct State {
     set_up: bool,
     /// The screen is lit: someone may be in the Network settings.
     lit: bool,
-    ssh: bool,
+    local_server: bool,
     /// When the time last came, since boot.
     told: Duration,
 }
@@ -106,7 +106,7 @@ impl Keeper {
             self.off |= state.is_some();
             return None;
         };
-        if (state.on && self.off) || !state.set_up || (state.ssh && state.connected) {
+        if (state.on && self.off) || !state.set_up || (state.local_server && state.connected) {
             self.until = now + GRACE;
         }
         // Once a day: for the time, or for the network that SSH came over.
@@ -116,7 +116,7 @@ impl Keeper {
             }
         } else if state.saved
             && now >= self.looked + DAY
-            && (now >= state.told + DAY || (state.ssh && !state.connected))
+            && (now >= state.told + DAY || (state.local_server && !state.connected))
         {
             self.looked = now;
             self.look = Some(need());
@@ -168,9 +168,9 @@ async fn state(bus: &zbus::Connection, settings: &Path, looking: bool) -> Option
         needed: NEEDS.load(Ordering::SeqCst) > usize::from(looking),
         set_up: value(&nlclient, "startup_sequence_completed") == Some(b"1"),
         lit: lit(Path::new("/sys/class/backlight")),
-        ssh: ["/proc/net/tcp", "/proc/net/tcp6"]
+        local_server: ["/proc/net/tcp", "/proc/net/tcp6"]
             .iter()
-            .any(|table| std::fs::read_to_string(table).is_ok_and(|table| ssh_listens(&table))),
+            .any(|table| std::fs::read_to_string(table).is_ok_and(|table| local_service_listens(&table))),
         told: clock::told(),
     })
 }
@@ -204,11 +204,12 @@ fn lit(backlights: &Path) -> bool {
         .any(|light| std::fs::read(light.path().join("brightness")).is_ok_and(|level| level != b"0\n"))
 }
 
-/// Whether an SSH server listens, in /proc/net/tcp's or tcp6's text.
-fn ssh_listens(table: &str) -> bool {
+/// Whether SSH or the mobile API listens, in /proc/net/tcp's or tcp6's text.
+fn local_service_listens(table: &str) -> bool {
     table.lines().skip(1).any(|line| {
         let mut fields = line.split_whitespace().skip(1);
-        fields.next().is_some_and(|local| local.ends_with(":0016")) && fields.nth(1) == Some("0A")
+        fields.next().is_some_and(|local| local.ends_with(":0016") || local.ends_with(":20FB"))
+            && fields.nth(1) == Some("0A")
     })
 }
 
@@ -225,7 +226,7 @@ mod tests {
         needed: false,
         set_up: true,
         lit: false,
-        ssh: false,
+        local_server: false,
         told: Duration::from_secs(40),
     };
     const OFF: State = State { on: false, connected: false, ..ON };
@@ -342,7 +343,7 @@ mod tests {
 
     #[test]
     fn ssh_keeps_wifi_on_while_the_network_is_there() {
-        let ssh = State { ssh: true, ..ON };
+        let ssh = State { local_server: true, ..ON };
         let gone = State { connected: false, ..ssh };
         let mut keeper = Keeper::new(START);
         assert_eq!(keeper.next(after(5000), Some(ssh)), None);
@@ -350,21 +351,22 @@ mod tests {
         assert_eq!(keeper.next(after(5600), Some(gone)), Some(false));
         // Back the next day.
         let later = 5600 + DAY.as_secs();
-        assert_eq!(keeper.next(after(later), Some(State { ssh: true, ..OFF })), Some(true));
+        assert_eq!(keeper.next(after(later), Some(State { local_server: true, ..OFF })), Some(true));
         assert_eq!(keeper.next(after(later + 10), Some(ssh)), None);
         assert_eq!(keeper.next(after(later + 300), Some(ssh)), None);
     }
 
     #[test]
-    fn an_ssh_server_is_a_listener_on_port_22() {
+    fn local_servers_listen_on_ports_22_and_8443() {
         let table = |state: &str, port: &str| {
             format!(
                 "  sl  local_address rem_address   st tx_queue\n   0: 00000000:{port} 00000000:0000 {state} 00000000\n"
             )
         };
-        assert!(ssh_listens(&table("0A", "0016")));
-        assert!(!ssh_listens(&table("01", "0016")), "a connection");
-        assert!(!ssh_listens(&table("0A", "01BB")));
-        assert!(!ssh_listens(""));
+        assert!(local_service_listens(&table("0A", "0016")));
+        assert!(local_service_listens(&table("0A", "20FB")));
+        assert!(!local_service_listens(&table("01", "0016")), "a connection");
+        assert!(!local_service_listens(&table("0A", "01BB")));
+        assert!(!local_service_listens(""));
     }
 }

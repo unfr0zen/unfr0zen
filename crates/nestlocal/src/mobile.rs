@@ -1,5 +1,4 @@
-//! Optional phone API. The per-device certificate and pairing digest are
-//! provisioned separately from nlclient's loopback service and credentials.
+//! Optional phone API with a separate per-device certificate and a local pairing window.
 use crate::cloud::{json::Fields, liveness::Liveness};
 use crate::thermostat::bridge::Bridge;
 use crate::update::sha256_hex_of;
@@ -17,13 +16,17 @@ use std::{
 };
 use tokio::time::{sleep, timeout};
 
+mod screen;
+pub use screen::start;
+
 #[cfg(feature = "simulator")]
 pub(crate) mod simulator;
 
 const DIR: &str = "/media/data/nestlocal-mobile";
 
 pub fn configured() -> bool {
-    Path::new(DIR).join("cert.pem").is_file()
+    let dir = Path::new(DIR);
+    dir.join("cert.pem").is_file() && (dir.join("phone.sha256").is_file() || dir.join("pair.sha256").is_file())
 }
 
 // Ethernet IPv4, TCP destination port 8443 (0x20fb), matching the SSH filter layout.
@@ -34,6 +37,7 @@ struct Api {
     bridge: Arc<Bridge>,
     live: Arc<Liveness>,
     dir: std::path::PathBuf,
+    window: std::sync::Mutex<Option<screen::Window>>,
     started: std::sync::Mutex<Instant>,
     writing: tokio::sync::Mutex<()>,
 }
@@ -132,6 +136,7 @@ impl Api {
             bridge,
             live,
             dir: dir.into(),
+            window: std::sync::Mutex::new(None),
             started: std::sync::Mutex::new(Instant::now()),
             writing: tokio::sync::Mutex::new(()),
         }
@@ -149,12 +154,8 @@ impl Api {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "))
             .ok_or(Status::UNAUTHORIZED)?;
-        if req.uri().path() == "/api/v1/pair"
-            && req.method() == Method::POST
-            && local
-            && self.started.lock().unwrap().elapsed() < Duration::from_secs(300)
-        {
-            return pair(dir, token);
+        if req.uri().path() == "/api/v1/pair" && req.method() == Method::POST && local {
+            return self.redeem(token);
         }
         if !matches_file(&dir.join("phone.sha256"), token) {
             return Err(Status::UNAUTHORIZED);
@@ -187,13 +188,6 @@ impl Api {
         }
         Err(Status::CONFLICT)
     }
-}
-
-pub async fn serve(bridge: Arc<Bridge>, live: Arc<Liveness>) -> Result<(), String> {
-    let api = Arc::new(Api::new(bridge, live, Path::new(DIR)));
-    let tls = api.tls()?;
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:8443").await.map_err(|e| e.to_string())?;
-    listen(api, listener, tls).await
 }
 
 async fn listen(

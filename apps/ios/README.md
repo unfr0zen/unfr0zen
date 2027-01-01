@@ -22,7 +22,16 @@ Run `cargo test --locked -p nestlocal --features simulator` to include the simul
 
 ## Direct thermostat connection
 
-Use an unfr0zen build containing the mobile service in this checkout. An older installation has no phone API. Follow [BUILDING.md](../../BUILDING.md) to rebuild firmware and the installer, then install with SSH enabled. SSH setup includes the Wi-Fi wake filter. Direct control requires no MQTT broker. Reserve the thermostat's private IPv4 address in your router.
+Install the firmware and the iOS app from this checkout once. Older installations lack the on-screen pairing flow. See [BUILDING.md](../../BUILDING.md) to build the installer.
+
+1. In the installer, select **Set up → Features → iPhone** or pass `--iphone`. This installs nestlocal even without other integrations. The new screen also works when another integration installed this version of nestlocal. Leave `--stock-nlclient` off so the thermostat has the unfr0zen menu.
+2. Connect both devices to the same home Wi-Fi. The Nest needs a private IPv4 address. A DHCP reservation keeps the saved address stable.
+3. On the Nest, select **Settings → unfr0zen → Pair iPhone**. In the iPhone app, tap **Scan QR Code**, allow camera and local network access and scan the thermostat display. If the app is already connected to a simulator or bridge, forget that connection in Settings first.
+4. The thermostat shows **iPhone paired** and clears the code. Pairing and local control need no computer, SSH, MQTT broker or port forwarding.
+
+The code is valid once for five minutes. Back, Cancel and Wi-Fi address changes close the window. Reopen the screen for a fresh code. Keep the code private. One phone can be paired at a time. Select **Replace iPhone** to get a new code. The previous phone retains access until the new pairing succeeds.
+
+## Optional terminal provisioning
 
 On your Mac with Python 3.11+, OpenSSL and SSH access to the thermostat, run these commands from the repository root. Replace the example IP with your thermostat's LAN address.
 

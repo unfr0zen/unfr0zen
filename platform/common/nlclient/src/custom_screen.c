@@ -248,6 +248,8 @@ DECLARE_LAYOUT(SECTIONS);
 #define DOOM_IMAGE           IMAGES "G_unfr0zen_doom.png"
 /* nestlocal's files. */
 #define RUN                  "/var/run/unfr0zen/"
+#define PHONE_REQUEST        RUN "phone.request"
+#define PHONE_STATUS         RUN "phone.status"
 #define MATTER_STATUS        RUN "matter.status"
 #define ZIGBEE_STATUS        RUN "zigbee.status"
 #define MATTER_CODE          RUN "matter.code"
@@ -261,6 +263,7 @@ DECLARE_LAYOUT(SECTIONS);
 #define NOT_ENABLED          "Not enabled or service unavailable"
 
 /* The largest images shown: Doom's title is wider than the others. */
+#define PHONE_IMAGE_MAX      195 /* 65 modules at three pixels each. */
 #define IMAGE_MAX            192
 #define DOOM_IMAGE_MAX_WIDTH 256
 /* The spinner's frames, activity-0.png to activity-7.png. */
@@ -1126,6 +1129,10 @@ static int service_unready(const char *status) {
  * file once its service is ready. 0 once written, else nonzero. */
 static int request_action(int which, void *context) {
     struct custom_state *s = context;
+    if (which == REQUEST_PHONE || which == REQUEST_PHONE_REPLACE || which == REQUEST_PHONE_CANCEL) {
+        const char *command = which == REQUEST_PHONE ? "P" : which == REQUEST_PHONE_REPLACE ? "R" : "C";
+        return write_request(PHONE_REQUEST ".tmp", PHONE_REQUEST, command, 1);
+    }
     if (which == REQUEST_MATTER_CANCEL)
         return write_request(MATTER_CANCEL ".tmp", MATTER_CANCEL, "1", 1);
     if (which < 0) {
@@ -1208,7 +1215,7 @@ static void release_image(void *image) {
         destroy(image);
     }
 }
-/* The page's image: the logo at home, Doom's title, or nestlocal's Matter
+/* The page's image: the logo at home, Doom's title, or nestlocal's pairing
  * code once pairing has opened. */
 static void load_image(void *raw) {
     /* Reload on entry so a deployed PNG needs no executable rebuild. */
@@ -1217,18 +1224,21 @@ static void load_image(void *raw) {
     int error = 0;
     void *image = 0;
     enum custom_page page = state(raw)->flow.page;
-    const char *path = page == CUSTOM_MATTER_PAIRING ? RUN "matter.png"
-                       : page == CUSTOM_DOOM         ? DOOM_IMAGE
-                                                     : CUSTOM_IMAGE;
-    if (page == CUSTOM_HOME || page == CUSTOM_DOOM || (page == CUSTOM_MATTER_PAIRING && state(raw)->activity_started)) {
+    const char *path = page == CUSTOM_PHONE            ? RUN "phone.png"
+                       : page == CUSTOM_MATTER_PAIRING ? RUN "matter.png"
+                       : page == CUSTOM_DOOM           ? DOOM_IMAGE
+                                                       : CUSTOM_IMAGE;
+    if (page == CUSTOM_HOME || page == CUSTOM_DOOM ||
+        ((page == CUSTOM_MATTER_PAIRING || page == CUSTOM_PHONE) && state(raw)->activity_started)) {
         void *file = native_fopen(path, "rb");
         if (file) {
             native_fclose(file);
             image = native_image_load(path, &error);
         }
     }
-    if (image && (native_image_width(image) > (page == CUSTOM_DOOM ? DOOM_IMAGE_MAX_WIDTH : IMAGE_MAX) ||
-                  native_image_height(image) > IMAGE_MAX)) {
+    int limit = page == CUSTOM_PHONE ? PHONE_IMAGE_MAX : IMAGE_MAX;
+    if (image && (native_image_width(image) > (page == CUSTOM_DOOM ? DOOM_IMAGE_MAX_WIDTH : limit) ||
+                  native_image_height(image) > limit)) {
         release_image(image);
         image = 0;
     }
@@ -1335,7 +1345,8 @@ static void show(void *raw, int opening) {
     int schedule = custom_schedule_page(s->flow.page);
     if (schedule)
         schedule_detail(s);
-    if (s->flow.page != CUSTOM_HOME && !schedule && !doom && !theme) {
+    if (s->flow.page != CUSTOM_HOME && s->flow.page != CUSTOM_PHONE && s->flow.page != CUSTOM_PHONE_CONFIRM &&
+        !schedule && !doom && !theme) {
         read_status(s->flow.page, s->status, sizeof(s->status));
         if (s->flow.page == CUSTOM_MATTER && !s->flow.action_failed &&
             custom_matter_refresh(&s->flow, s->status, 0, &s->activity_started, 0))
@@ -1349,12 +1360,12 @@ static void show(void *raw, int opening) {
     choices_capacity(s, theme && s->themes.count + 1 > CHOICE_ROWS ? s->themes.count + 1 : CHOICE_ROWS);
     int activity = custom_activity(s->flow.page);
     int matter_pairing = s->flow.page == CUSTOM_MATTER_PAIRING;
-    int choice_count = s->flow.page == CUSTOM_SCHEDULE_HOME                                  ? 4
-                       : s->flow.page == CUSTOM_HOME || s->flow.page == CUSTOM_HOLD_DURATION ? 1
-                       : schedule                                                            ? 3
-                       : theme                                                               ? s->themes.count + 1
-                       : activity                                                            ? 1
-                                                                                             : 2;
+    int choice_count = s->flow.page == CUSTOM_SCHEDULE_HOME                                   ? 4
+                       : s->flow.page == CUSTOM_PHONE || s->flow.page == CUSTOM_HOLD_DURATION ? 1
+                       : schedule                                                             ? 3
+                       : theme                                                                ? s->themes.count + 1
+                       : activity                                                             ? 1
+                                                                                              : 2;
     s->flags[0] = s->flags[1] = s->flags[2] = 0;
     bytes_zero(s->choice_flags, s->choice_capacity * sizeof(u32));
     s->config.text_count = activity ? 3 : 2;
@@ -1380,7 +1391,28 @@ static void show(void *raw, int opening) {
         char name[LINE_SIZE];
         read_text("/etc/unfr0zen/version", name, sizeof(name), "unfr0zen");
         native_string_copy(&s->text[1], name);
-        localized_copy(s, &s->choices[0], "DONE");
+        char paired[PAIRED_SIZE];
+        read_text(RUN "phone.paired", paired, sizeof(paired), "");
+        s->flow.phone_paired = !paired[0] ? -1 : paired[0] == '1';
+        if (s->flow.phone_paired < 0)
+            choice_count = 1;
+        else
+            localized_copy(s, &s->choices[0], "Pair iPhone");
+        localized_copy(s, &s->choices[choice_count - 1], "DONE");
+        clear_choices(s, choice_count);
+    } else if (s->flow.page == CUSTOM_PHONE_CONFIRM) {
+        localized_copy(s, &s->text[0], "Replace paired iPhone?");
+        localized_copy(s, &s->text[1], "Scanning the new code will disconnect the current phone.");
+        localized_copy(s, &s->choices[0], "Replace iPhone");
+        localized_copy(s, &s->choices[1], "BACK");
+        clear_choices(s, 2);
+    } else if (s->flow.page == CUSTOM_PHONE) {
+        native_string_copy(&s->text[0], s->activity_started ? heading : custom_tr(s->locale, "Pair iPhone"));
+        localized_copy(s, &s->text[1],
+                       s->flow.action_failed ? "Pairing unavailable"
+                       : !s->status[0]       ? "Opening pairing..."
+                                             : s->status);
+        localized_copy(s, &s->choices[0], s->activity_started ? "CANCEL" : "BACK");
         clear_choices(s, 1);
     } else if (s->flow.page == CUSTOM_SCHEDULE_HOME) {
         schedule_texts(s, "Pause the schedule or hold your current temperature.");
@@ -1524,6 +1556,11 @@ static int click(void *raw) {
     read_text(MATTER_PAIRED, paired, sizeof(paired), "1");
     s->flow.matter_paired = paired[0] != '0';
     int result = custom_choose(&s->flow, selected, request_action, s);
+    if (s->flow.page == CUSTOM_PHONE && before != CUSTOM_PHONE) {
+        s->activity_started = s->activity_ticks = 0;
+        s->status[0] = 0;
+        keep_awake(raw);
+    }
     if (s->flow.page != before && custom_activity(s->flow.page)) {
         s->activity_ticks = 0;
         s->activity_started = 0;
@@ -1538,6 +1575,47 @@ static int click(void *raw) {
  * timeout, and lays the page out again when it changed. */
 static void refresh_status(void *raw) {
     struct custom_state *s = state(raw);
+    if (s->flow.page == CUSTOM_PHONE_CONFIRM)
+        return;
+    if (s->flow.page == CUSTOM_PHONE) {
+        if (s->flow.action_failed)
+            return;
+        char status[STATUS_SIZE];
+        read_text(PHONE_STATUS, status, sizeof(status), "Pairing unavailable");
+        void *pending = native_fopen(PHONE_REQUEST, "r");
+        if (pending) {
+            native_fclose(pending);
+            if (++s->activity_ticks >= 10) {
+                request_action(REQUEST_PHONE_CANCEL, s);
+                s->flow.action_failed = 1;
+                show(raw, 0);
+            }
+            return;
+        }
+        if (!same_text(status, s->status)) {
+            read_text(PHONE_STATUS, s->status, sizeof(s->status), "Pairing unavailable");
+            s->activity_started = starts_with(s->status, "Scan ");
+            load_image(raw);
+            if (s->activity_started && !PAGE_IMAGE(raw)) {
+                request_action(REQUEST_PHONE_CANCEL, s);
+                s->flow.action_failed = 1;
+                s->activity_started = 0;
+            }
+            show(raw, 1);
+        }
+        if (s->activity_started) {
+            if (++s->activity_ticks > 305) {
+                request_action(REQUEST_PHONE_CANCEL, s);
+                s->flow.action_failed = 1;
+                s->activity_started = 0;
+                load_image(raw);
+                show(raw, 1);
+            } else {
+                keep_awake(raw);
+            }
+        }
+        return;
+    }
     if (custom_schedule_page(s->flow.page)) {
         char previous[sizeof(s->detail)];
         bytes_copy(previous, s->detail, sizeof(previous));
@@ -1707,7 +1785,7 @@ static int draw(void *raw, void *context) {
     int inset = SCALED(s, pictured ? PICTURED_INSET : TEXT_INSET);
     y = (s->at_top ? 0 : (int)FLOAT(raw, LAYER_SCROLL_Y)) - y - inset;
     void *image = PAGE_IMAGE(raw);
-    if (image && (pictured || s->flow.page == CUSTOM_MATTER_PAIRING)) {
+    if (image && (pictured || s->flow.page == CUSTOM_MATTER_PAIRING || s->flow.page == CUSTOM_PHONE)) {
         draw_image_fn *draw_image = PTR(PTR(context, 0), CONTEXT_DRAW_IMAGE_SLOT);
 #ifdef CUSTOM_TRACE
         if (!s->image_traced) {
@@ -1720,11 +1798,12 @@ static int draw(void *raw, void *context) {
          * This remains correct when returning with a different selection. */
         int text_y = native_config_y(&s->config, context, WORD(base, COMMON_TEXT_BOX), 1, FIXED_ONE);
         int width = native_image_width(image), height = native_image_height(image);
-        int top = y + text_y -
-                  SCALED(s, IMAGE_LIFT + (custom_matter(s->flow.page)   ? MATTER_IMAGE_LIFT
-                                          : s->flow.page == CUSTOM_DOOM ? DOOM_IMAGE_LIFT
-                                                                        : 0)) -
-                  (s->display >= GEN3_WIDTH ? 0 : GEN2_TEXT_RISE);
+        int top =
+            y + text_y -
+            SCALED(s, IMAGE_LIFT + ((custom_matter(s->flow.page) || s->flow.page == CUSTOM_PHONE) ? MATTER_IMAGE_LIFT
+                                    : s->flow.page == CUSTOM_DOOM                                 ? DOOM_IMAGE_LIFT
+                                                                                                  : 0)) -
+            (s->display >= GEN3_WIDTH ? 0 : GEN2_TEXT_RISE);
         /* The home and Doom images are the gen 3's size, scaled down here;
          * nestlocal draws the Matter code at the display's own. */
         if (pictured && s->display != GEN3_WIDTH) {
@@ -1888,6 +1967,8 @@ static void enter_screen(void *screen) {
     schedule_refresh(raw_layer(screen));
 }
 static void exit_screen(void *screen) {
+    if (state(raw_layer(screen))->flow.page == CUSTOM_PHONE)
+        request_action(REQUEST_PHONE_CANCEL, state(raw_layer(screen)));
     state(raw_layer(screen))->active = 0;
     stop_refresh(raw_layer(screen));
     struct custom_state *s = state(raw_layer(screen));
@@ -1906,6 +1987,8 @@ static int screen_event(void *screen, void *event, void *target) {
 #endif
     /* Settings' inherited dispatcher sends EVENT_BACK for back navigation.
      * Consume it within a child page; the parent keeps the stock exit path. */
+    if (type == EVENT_BACK && state(raw)->flow.page == CUSTOM_PHONE)
+        request_action(REQUEST_PHONE_CANCEL, state(raw));
     if (type == EVENT_BACK && custom_back(&state(raw)->flow)) {
         show(raw, 1);
         return 1;

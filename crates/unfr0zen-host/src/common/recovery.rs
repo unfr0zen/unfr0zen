@@ -238,6 +238,7 @@ fn route(progress: &mut dyn Progress, config: &Config, mut board: Board, port: &
         let nestlocal = options.mqtt.is_some()
             || options.matter.is_some()
             || options.zigbee
+            || options.iphone
             || options.doom.is_some()
             || options.external_temperature;
         let pki = if nestlocal { Some(stored_pki(&config.data_dir.join("nestlocal-pki"))?) } else { None };

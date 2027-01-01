@@ -394,6 +394,8 @@ pub struct Settings {
     pub zigbee: bool,
     pub wwn_boiler: bool,
     pub doom: bool,
+    #[serde(default)]
+    pub iphone: bool,
     pub external_temperature: bool,
     /// Stands in for another thermostat (setup::Options::remote).
     #[serde(default)]
@@ -465,6 +467,7 @@ impl Settings {
             zigbee: options.zigbee,
             wwn_boiler: options.wwn_boiler,
             doom: options.doom.is_some(),
+            iphone: options.iphone,
             external_temperature: options.external_temperature,
             remote: options.remote,
             dark_theme: options.dark_theme,
@@ -513,7 +516,7 @@ impl Settings {
                 })
                 .transpose()?,
             matter,
-            wake_filter: if matter.is_some() || self.ssh {
+            wake_filter: if matter.is_some() || self.ssh || !self.stock_nlclient {
                 bundle.take(WAKE_FILTER).map_or_else(|| device(format!("bundle: no {WAKE_FILTER}")), Ok)?
             } else {
                 Vec::new()
@@ -522,6 +525,7 @@ impl Settings {
             thread: self.thread.then(|| bundle.take_overlay(THREAD)).transpose()?,
             zigbee: self.zigbee,
             wwn_boiler: self.wwn_boiler,
+            iphone: self.iphone,
             doom: self.doom.then(|| bundle.take_overlay(DOOM)).transpose()?,
             theme: Some(bundle.take_overlay(THEME)?),
             external_temperature: self.external_temperature,
@@ -737,6 +741,7 @@ mod tests {
             matter: Some(Matter { passcode: 20202021, discriminator: 3840 }),
             wake_filter: b"\x7fELF wake".to_vec(),
             local_cloud: b"\x7fELF local cloud".to_vec(),
+            iphone: true,
             doom: Some(bundle.overlay(DOOM).unwrap()),
             theme: Some(bundle.overlay(THEME).unwrap()),
             ssh: true,
@@ -784,7 +789,11 @@ mod tests {
         // SSH wakes the unit through nlsleepd's library.
         assert_eq!(asked.wake_filter, b"\x7fELF wake");
         let not = Settings::default().options(&bundle).unwrap();
-        assert!(not.external_temperature_screen.is_empty() && not.ssh_server.is_none() && not.wake_filter.is_empty());
+        assert!(not.external_temperature_screen.is_empty() && not.ssh_server.is_none());
+        // The installer needs this even on a previously integrated unit with no options this time.
+        assert_eq!(not.wake_filter, b"\x7fELF wake");
+        let stock = Settings { stock_nlclient: true, ..Settings::default() }.options(&bundle).unwrap();
+        assert!(stock.wake_filter.is_empty());
     }
 
     #[test]

@@ -50,7 +50,14 @@ placeholder. Pairing
 codes, theme names and service commands retain their original values.
 The UNFR0ZEN page has the
 **192×192 unfr0zen icon**, the line “unfr0zen” with the version of the app
-that set up the unit (`/etc/unfr0zen/version`), and DONE only. A separate
+that set up the unit (`/etc/unfr0zen/version`), and DONE. When nestlocal publishes `phone.paired`, **Pair iPhone** appears
+above DONE. The native screen sends `P` (pair), `R` (confirmed replacement)
+or `C` (cancel) in `phone.request`. The service publishes `phone.png` before
+the scan prompt in `phone.status` and removes it when pairing closes. The QR
+has a four-module margin and an integral scale, up to 195 px on gen 3 or
+130 px on the smaller displays. The Matter files are separate.
+
+A separate
 **SCHEDULE MODE** tile shows the
 [Material Design Icons calendar-clock](https://pictogrammers.com/library/mdi/icon/calendar-clock/)
 glyph, the schedule's state under its name (ON, OFF or ON HOLD, read from

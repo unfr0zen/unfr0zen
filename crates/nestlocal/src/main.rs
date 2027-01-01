@@ -433,19 +433,6 @@ async fn run(config: flags::Config) {
         }
         bridge.wake_for_boost();
     }
-    if mobile {
-        if let Err(e) = matter::wake_patterns::write(mobile::WAKE) {
-            logf!("mobile: cannot register wake pattern: {e}");
-        }
-        if let Some(bridge) = integration.clone() {
-            let live = live.clone();
-            tokio::spawn(async move {
-                if let Err(e) = mobile::serve(bridge, live).await {
-                    logf!("mobile: {e}");
-                }
-            });
-        }
-    }
     let mut broker_port = None;
     if let (false, Some(bridge)) = (config.mqtt.is_empty(), &bridge) {
         let password = match config.mqtt_password_file.as_str() {
@@ -492,6 +479,9 @@ async fn run(config: flags::Config) {
     }
     if let Some(bridge) = &bridge {
         bridge.start_schedule_control();
+        let first_boiler = (!integrated && !config.zigbee && !config.matter_thread && !wwn_boiler)
+            .then(|| (config.settings.clone().into(), config.event_log.clone().into()));
+        mobile::start(bridge.clone(), live.clone(), config.wake_iface.clone(), config.matter, first_boiler);
     }
     if matches!(device::current().name, "diamond3" | "onyx") {
         scratch::check();

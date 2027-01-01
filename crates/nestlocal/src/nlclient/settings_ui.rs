@@ -85,6 +85,12 @@ pub fn init(matter: bool, zigbee: bool, doom: bool, theme: bool) -> std::io::Res
     publish("features", format!("{features:x}").as_bytes())?;
     publish_activity_icons()?;
     for name in [
+        "phone.request",
+        "phone.taken",
+        "phone.png",
+        "phone.png.partial",
+        "phone.status",
+        "phone.paired",
         "display.request",
         "display.taken",
         "matter.request",
@@ -179,21 +185,24 @@ fn encode_matter_codes(
     let mut temporary = [0u8; 4096];
     let mut encoded = [0u8; 4096];
     let qr = Qr::compute(text, &mut temporary, &mut encoded).map_err(|e| e.to_string())?;
-    // Four modules of quiet zone, integral scaling, no interpolation, in
-    // the slot the gen 3's 192 pixels are on this display.
-    let modules = qr.size() + 8;
-    let scale = scaled(192) as u32 / modules;
+    Ok((qr_png(192, qr.size(), |x, y| qr.get_module(x, y))?, comm.compute_pretty_pairing_code().to_string()))
+}
+
+pub fn qr_png(slot: usize, width: u32, dark: impl Fn(i32, i32) -> bool) -> Result<Vec<u8>, String> {
+    // Four modules of quiet zone, integral scaling. Slots use gen 3 pixels.
+    let modules = width + 8;
+    let scale = scaled(slot) as u32 / modules;
     if scale == 0 {
-        return Err("Matter QR exceeds display slot".into());
+        return Err("QR exceeds display slot".into());
     }
     let size = modules * scale;
     let pixels: Vec<u8> = (0..size)
         .flat_map(|y| {
-            let qr = &qr;
+            let dark = &dark;
             (0..size).map(move |x| {
                 let mx = (x / scale) as i32 - 4;
                 let my = (y / scale) as i32 - 4;
-                if mx >= 0 && my >= 0 && mx < qr.size() as i32 && my < qr.size() as i32 && qr.get_module(mx, my) {
+                if mx >= 0 && my >= 0 && mx < width as i32 && my < width as i32 && dark(mx, my) {
                     0
                 } else {
                     255
@@ -209,7 +218,7 @@ fn encode_matter_codes(
         let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
         writer.write_image_data(&pixels).map_err(|e| e.to_string())?;
     }
-    Ok((png_bytes, comm.compute_pretty_pairing_code().to_string()))
+    Ok(png_bytes)
 }
 
 /// Calls `f` with the text of the file `name` nlclient writes in DIR (none

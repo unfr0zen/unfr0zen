@@ -194,6 +194,7 @@ Common options:
   --matter-thread       Serve Matter over Thread too (replaces the wireless Heat Link; excludes --zigbee)
   --zigbee              Join a Zigbee network as a router, or an end device without a C wire (replaces the wireless Heat Link)
   --external-temperature  Regulate from temperatures sent to it (turns off the 3rd generation's Bluetooth)
+  --iphone              Install nestlocal for Settings → unfr0zen → Pair iPhone
   --doom                Install Doom, launched from Settings → Doom
   --ssh                 Run an SSH server on the unit
   --block-cloud         Cut the unit off from Nest's and Google's servers

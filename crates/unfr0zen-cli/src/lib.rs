@@ -106,6 +106,9 @@ struct Args {
     /// install Doom (shareware episode), launched from the DOOM settings entry; hold the button 3 s to quit
     #[arg(long, help_heading = "Root filesystem options")]
     doom: bool,
+    /// install nestlocal for Wi-Fi control through Settings > unfr0zen > Pair iPhone
+    #[arg(long, conflicts_with = "stock_nlclient", help_heading = "Root filesystem options")]
+    iphone: bool,
     /// regulate from temperatures sent over MQTT, Zigbee or Matter, using one sensor named after the thermostat's room; gen 1 and gen 2 need an nlclient whose RCS input setup finds (5.9.1-6, 5.9.4-5); paired Nest sensors keep working alongside it on gen 3 and Thermostat E; needs --mqtt, --matter or --zigbee
     #[arg(long, help_heading = "Root filesystem options")]
     external_temperature: bool,
@@ -244,6 +247,7 @@ impl Args {
             zigbee: self.zigbee,
             wwn_boiler: self.wwn_boiler,
             doom: self.doom,
+            iphone: self.iphone,
             external_temperature: self.external_temperature,
             remote: self.remote,
             dark_theme: self.dark_theme,
@@ -503,6 +507,13 @@ fn update() -> unfr0zen_host::Result<String> {
 mod logged_arguments_tests {
     use super::{logged_arguments, Args};
     use clap::Parser;
+
+    #[test]
+    fn iphone_can_be_the_only_integration_and_needs_the_settings_screen() {
+        let options = Args::try_parse_from(["unfr0zen", "--iphone"]).unwrap().setup_inputs().build().unwrap();
+        assert!(options.iphone && !options.ssh && !options.wake_filter.is_empty());
+        assert!(Args::try_parse_from(["unfr0zen", "--iphone", "--stock-nlclient"]).is_err());
+    }
 
     #[test]
     fn a_remote_thermostat_takes_no_backplate_simulator() {

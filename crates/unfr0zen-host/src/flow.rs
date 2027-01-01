@@ -61,6 +61,7 @@ pub struct SetupInputs {
     pub wwn_boiler: bool,
     /// Doom, launched from the DOOM settings entry (through nestlocal).
     pub doom: bool,
+    pub iphone: bool,
     /// Regulate from an external thermometer's readings: nestlocal plays a Nest
     /// Temperature Sensor.
     pub external_temperature: bool,
@@ -118,6 +119,7 @@ impl SetupInputs {
             ("zigbee", on(self.zigbee)),
             ("wwn-boiler", on(self.wwn_boiler)),
             ("doom", on(self.doom)),
+            ("iphone", on(self.iphone)),
             ("external-temperature", on(self.external_temperature)),
             ("remote", on(self.remote)),
             ("dark-theme", on(self.dark_theme)),
@@ -223,7 +225,11 @@ impl SetupInputs {
                 .then(|| Matter::from_pairing_code(code.unwrap_or(nestlocal::DEFAULT_MATTER_CODE)))
                 .transpose()?,
             device_name: self.device_name.clone(),
-            wake_filter: if matter || self.ssh { assets::WAKE_FILTER.to_vec() } else { Vec::new() },
+            wake_filter: if matter || self.ssh || !self.stock_nlclient {
+                assets::WAKE_FILTER.to_vec()
+            } else {
+                Vec::new()
+            },
             local_cloud: assets::LOCAL_CLOUD.to_vec(),
             // Each device's run adds it from its bundle::Settings.
             record: Vec::new(),
@@ -231,6 +237,7 @@ impl SetupInputs {
             thread: self.matter_thread.then(assets::thread),
             zigbee: self.zigbee,
             wwn_boiler: self.wwn_boiler,
+            iphone: self.iphone,
             doom: self.doom.then(assets::doom),
             // Customizable home screen themes come with nestlocal wherever
             // the unit binds them: the setup decides on the unit.

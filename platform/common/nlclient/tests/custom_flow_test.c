@@ -287,10 +287,21 @@ int main(void) {
     assert(custom_root("legalinfo") == CUSTOM_HOME && custom_root("appsetup") == CUSTOM_HOME);
     /* UNFR0ZEN: Done leaves; Back has no page to go to. */
     struct custom_flow f = {.page = CUSTOM_HOME, .root = CUSTOM_HOME};
-    assert(custom_choose(&f, 0, request, 0) == 2);
+    f.phone_paired = -1;
+    assert(custom_choose(&f, 0, request, 0) == CHOOSE_EXIT);
+    f.phone_paired = 0;
+    assert(custom_choose(&f, 1, request, 0) == CHOOSE_EXIT);
     assert(!custom_back(&f));
+    assert(custom_choose(&f, 0, request, 0) == CHOOSE_STAY && f.page == CUSTOM_PHONE && last == REQUEST_PHONE);
+    assert(custom_choose(&f, 0, request, 0) == CHOOSE_STAY && f.page == CUSTOM_HOME && last == REQUEST_PHONE_CANCEL);
+    f.phone_paired = 1;
+    assert(custom_choose(&f, 0, request, 0) == CHOOSE_STAY && f.page == CUSTOM_PHONE_CONFIRM);
+    assert(custom_choose(&f, 1, request, 0) == CHOOSE_STAY && f.page == CUSTOM_HOME && last == REQUEST_PHONE_CANCEL);
+    custom_choose(&f, 0, request, 0);
+    assert(custom_choose(&f, 0, request, 0) == CHOOSE_STAY && f.page == CUSTOM_PHONE && last == REQUEST_PHONE_REPLACE);
+    assert(custom_back(&f) && f.page == CUSTOM_HOME);
     last = 99;
-    for (int choice = 1; choice < CHOICE_ROWS; choice++)
+    for (int choice = 2; choice < CHOICE_ROWS; choice++)
         assert(custom_choose(&f, choice, request, 0) == CHOOSE_STAY && f.page == CUSTOM_HOME && last == 99);
     /* Matter, paired: Enable pairing, its confirmation, the pairing; Back
      * goes up a page, and from Matter's own page out to the menu. */

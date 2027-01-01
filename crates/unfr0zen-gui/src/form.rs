@@ -42,6 +42,7 @@ pub struct Form {
     /// The serial of the unit on the bus, for the entity IDs' preview.
     serial: Option<String>,
     pub doom: bool,
+    iphone: bool,
     external_temperature: bool,
     /// A remote for another thermostat.
     remote: bool,
@@ -179,6 +180,7 @@ struct Remembered {
     ssh_key: Option<PathBuf>,
     usb_shell: bool,
     doom: bool,
+    iphone: bool,
     external_temperature: bool,
     remote: bool,
     dark_theme: bool,
@@ -220,6 +222,7 @@ impl Form {
             ssh_key: self.ssh_key.path.clone(),
             usb_shell: self.usb_shell,
             doom: self.doom,
+            iphone: self.iphone,
             external_temperature: self.external_temperature,
             remote: self.remote,
             dark_theme: self.dark_theme,
@@ -257,6 +260,7 @@ impl Form {
         form.ssh_key.path = r.ssh_key;
         form.usb_shell = r.usb_shell;
         form.doom = r.doom;
+        form.iphone = r.iphone;
         form.external_temperature = r.external_temperature;
         form.remote = r.remote;
         form.dark_theme = r.dark_theme;
@@ -340,6 +344,7 @@ impl Form {
             zigbee: self.radio == Radio::Zigbee,
             wwn_boiler: self.wwn_boiler && self.offers_wwn_boiler(),
             doom: self.doom,
+            iphone: self.iphone,
             external_temperature: self.external_temperature && self.external_temperature_enabled(),
             remote: self.is_remote(),
             dark_theme: self.dark_theme && self.offers_dark_theme(),
@@ -429,6 +434,9 @@ impl Form {
     /// card per integration chosen.
     pub fn next_steps(&self) -> Vec<(&'static str, String)> {
         let mut steps = vec![(crate::tr!("setup.next_mount"), crate::tr!("setup.next_mount_about").to_string())];
+        if self.iphone {
+            steps.push((crate::tr!("form.iphone"), crate::tr!("setup.next_iphone_about").to_string()));
+        }
         if self.mqtt.on {
             steps.push((crate::tr!("setup.next_ha"), crate::tr!("setup.next_ha_about").to_string()));
         }
@@ -823,6 +831,7 @@ impl Form {
                 crate::tr!("form.dark_theme_hint"),
             );
         }
+        crate::toggle_card(ui, &mut self.iphone, true, crate::tr!("form.iphone"), crate::tr!("setup.iphone_about"));
         crate::toggle_card(ui, &mut self.doom, true, crate::tr!("form.doom"), crate::tr!("setup.doom_about"));
     }
 
@@ -863,6 +872,7 @@ impl Form {
             (sent.ssh, crate::tr!("setup.ssh")),
             (sent.usb_shell, crate::tr!("setup.usb_console")),
             (sent.dark_theme, crate::tr!("form.dark_theme")),
+            (sent.iphone, crate::tr!("form.iphone")),
             (sent.doom, crate::tr!("form.doom")),
         ]
         .into_iter()
@@ -1513,6 +1523,7 @@ mod tests {
             root_password: "r00t".into(),
             device_name: "Hall".into(),
             radio: Radio::Zigbee,
+            iphone: true,
             doom: true,
             backplate_sim: true,
             allow_unsigned_updates: true,
@@ -1529,6 +1540,7 @@ mod tests {
         let back = Form::recalled(&path);
         assert_eq!((back.mqtt.on, back.mqtt.value.as_str(), back.mqtt_user.as_str()), (true, "broker.lan", "ha"));
         assert_eq!(back.device_name, "Hall");
+        assert!(back.inputs().iphone);
         assert!(back.radio == Radio::Zigbee && back.doom && back.matter.on && !back.backup_first);
         assert!(back.mqtt_password.is_empty() && back.root_password.is_empty());
         assert_eq!(back.matter.code, DEFAULT_MATTER_CODE, "the code is typed again");

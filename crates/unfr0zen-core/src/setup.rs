@@ -212,7 +212,7 @@ fn set_up_local_cloud(tree: &mut Tree, enabled: bool, theme: bool) -> Result<()>
 
 /// nlsleepd started with the wake pattern library for a unit with Matter, so
 /// that a controller looking the sleeping unit up wakes it, or with SSH, so
-/// that a connection wakes it; as stock without.
+/// that a connection wakes it. The mobile API adds a pattern after pairing.
 fn set_up_wake_patterns(tree: &mut Tree, enabled: bool) -> Result<()> {
     let (stock, preloaded) = NLSLEEPD_START;
     let mut script = text(tree, NLSLEEP)?.replace(preloaded, stock);
@@ -575,6 +575,8 @@ pub struct Options {
     pub wwn_boiler: bool,
     /// Doom's files: the DOOM settings entry offers it and nestlocal launches it.
     pub doom: Option<Overlay>,
+    /// Install nestlocal for on-screen iPhone pairing without another integration.
+    pub iphone: bool,
     /// Customizable home screen themes: the theme preload and
     /// nestlocal's theme library (THEME_PRELOAD, THEME_LIBRARY), preloaded into
     /// nlclient, bound to the unit's nlclient (nlclient::theme), and offered
@@ -693,6 +695,7 @@ fn installs_nestlocal(volume: &mut impl Volume, settings: &crate::bundle::Settin
     Ok(settings.mqtt.is_some()
         || settings.matter.is_some()
         || settings.zigbee
+        || settings.iphone
         || settings.doom
         || settings.external_temperature
         || settings.remote
@@ -1303,7 +1306,9 @@ pub fn set_up_with_screen<V: Volume>(
     {
         fetch(volume, &mut tree, &mut originals, &[NLSLEEP], false, true)?;
         fetch(volume, &mut tree, &mut originals, &[WAKE_FILTER, FIXED_WAKE_PATTERNS], false, false)?;
-        let wake = (options.matter.is_some() || options.ssh) && !options.wake_filter.is_empty();
+        // A phone can be paired after setup, without installing SSH or Matter.
+        let wake = (options.matter.is_some() || options.ssh || (!options.stock_nlclient && overlay.is_some()))
+            && !options.wake_filter.is_empty();
         if wake {
             tree.insert(WAKE_FILTER.into(), (std::mem::take(&mut options.wake_filter), 0o755));
         }
@@ -2216,7 +2221,20 @@ esac
     }
 
     #[test]
-    fn matter_installs_the_wake_pattern_library_for_nlsleepd_and_off_again_removes_it() {
+    fn iphone_alone_installs_the_service_and_wake_filter_without_ssh() {
+        let pki = nestlocal::generate_pki().unwrap();
+        let mut volume = nestlocal_unit(Some(&pki));
+        volume.files.insert(NLSLEEP.into(), ("0:0".into(), 0o755, NLSLEEPD_START.0.as_bytes().to_vec()));
+        let settings = Options { iphone: true, wake_filter: b"\x7fELF library".to_vec(), ..options() };
+        set_up(&mut volume, &settings, false).unwrap();
+        assert!(volume.files.contains_key(nestlocal::OPTIONS));
+        assert!(volume.files.contains_key(WAKE_FILTER));
+        assert!(!volume.files.contains_key(FIXED_WAKE_PATTERNS));
+        assert!(volume.text(NLSLEEP).contains("libwakefilter.so"));
+    }
+
+    #[test]
+    fn phone_pairing_keeps_the_wake_library_when_matter_is_removed() {
         let pki = nestlocal::generate_pki().unwrap();
         let mut volume = nestlocal_unit(Some(&pki));
         let script = "start_nlsleepd () {\n ${STARTDAEMON} -q -b -m -p \"${NLSLEEPD_PID_FILE}\" -a ${NLSLEEPD_APP} -- `${CAT} x`\n}\n";
@@ -2249,9 +2267,9 @@ esac
             false,
         )
         .unwrap();
-        assert!(changes.iter().any(|c| c.name == WAKE_FILTER && c.action == "remove"));
-        assert!(!volume.files.contains_key(WAKE_FILTER));
-        assert_eq!(volume.text(NLSLEEP), script);
+        assert!(!names(&changes).contains(WAKE_FILTER));
+        assert!(volume.files.contains_key(WAKE_FILTER));
+        assert!(volume.text(NLSLEEP).contains("libwakefilter.so"));
     }
 
     #[test]

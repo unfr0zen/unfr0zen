@@ -17,6 +17,8 @@ enum custom_page {
     CUSTOM_HOLD,
     CUSTOM_HOLD_DURATION,
     CUSTOM_SCHEDULE_HOME,
+    CUSTOM_PHONE,
+    CUSTOM_PHONE_CONFIRM,
 };
 
 static inline int custom_same(const char *a, const char *b) {
@@ -87,6 +89,9 @@ enum custom_request {
     REQUEST_HOLD_OFF = -4,
     REQUEST_HOLD_DURATION = -5,
     REQUEST_MATTER_CANCEL = -6,
+    REQUEST_PHONE = -7,
+    REQUEST_PHONE_REPLACE = -8,
+    REQUEST_PHONE_CANCEL = -9,
 };
 
 /* custom_choose's results: stay on the screen, or leave it. */
@@ -111,6 +116,8 @@ struct custom_flow {
     int hold_fraction;
     /* Matter has a controller: pairing asks before forgetting it. */
     int matter_paired;
+    /* Negative when nestlocal is not installed. */
+    int phone_paired;
 };
 
 /* Insert `name`'s screen before the current entry in the legacy menu's
@@ -267,9 +274,23 @@ static int custom_choose(struct custom_flow *flow, int choice, int (*request)(in
     if (choice < 0 || choice > (flow->page == CUSTOM_THEMES ? flow->theme_count : CHOICE_ROWS - 1))
         return CHOOSE_STAY;
     flow->action_failed = 0;
-    if (flow->page == CUSTOM_HOME) {
-        if (choice == 0)
-            return CHOOSE_EXIT;
+    if (flow->page == CUSTOM_HOME || flow->page == CUSTOM_PHONE_CONFIRM) {
+        if (choice == 1 || (flow->page == CUSTOM_HOME && flow->phone_paired < 0))
+            return custom_back_choice(flow);
+        if (choice == 0) {
+            if (flow->page == CUSTOM_HOME && flow->phone_paired) {
+                flow->page = CUSTOM_PHONE_CONFIRM;
+            } else {
+                int action = flow->page == CUSTOM_HOME ? REQUEST_PHONE : REQUEST_PHONE_REPLACE;
+                flow->action_failed = request(action, context) != 0;
+                flow->page = CUSTOM_PHONE;
+            }
+        }
+    } else if (flow->page == CUSTOM_PHONE) {
+        if (choice == 0) {
+            request(REQUEST_PHONE_CANCEL, context);
+            return custom_back_choice(flow);
+        }
     } else if (flow->page == CUSTOM_SCHEDULE_HOME) {
         if (choice == 3)
             return CHOOSE_EXIT;
