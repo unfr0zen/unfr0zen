@@ -156,7 +156,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True, type=ipaddress.IPv4Address)
     parser.add_argument("--serial", required=True)
-    parser.add_argument("--name", default="Downstairs")
+    parser.add_argument("--name", default="Nest Thermostat")
     parser.add_argument("--broker", default="127.0.0.1")
     parser.add_argument("--port", type=int)
     parser.add_argument("--tls", action="store_true")

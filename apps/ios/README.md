@@ -68,8 +68,10 @@ For older firmware, use one local HTTPS bridge per thermostat. It translates pho
    python3 -m venv .venv
    source .venv/bin/activate
    python -m pip install -r bridge/requirements.txt
-   python bridge/server.py --host 192.168.1.20 --serial SERIAL --name Downstairs --pair
+   python bridge/server.py --host 192.168.1.20 --serial SERIAL --pair
    ```
+
+   The app displays **Nest Thermostat** by default. Add `--name Downstairs` to use a custom name.
 
    The default broker is on this computer at 127.0.0.1 port 1883. For a remote broker use `--broker broker.example.org --tls` with a trusted certificate. TLS defaults to port 8883. Set `MQTT_USER` and `MQTT_PASSWORD` in the environment if required. Grant read access to state, availability, opentherm/state and opentherm/availability under the device prefix, and publish access to set/target, set/mode, set/preset and set/opentherm_hot_water_target. Leave forwarding off for local-only control.
 
