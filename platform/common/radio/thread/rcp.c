@@ -353,6 +353,29 @@ void __assert_func(const char *file, int line, const char *function, const char 
     report_fault(file, line);
 }
 
+/* Hands OpenThread a transmission's outcome. */
+void threadRadioTransmitTick(void) {
+    if (!tx_complete)
+        return;
+    tx_complete = false;
+    radio_state = OT_RADIO_STATE_RECEIVE;
+    otError error = (tx_result == EMBER_PHY_ACK_RECEIVED || (tx_result == EMBER_SUCCESS && !(phy_tx[1] & 0x20)))
+                        ? OT_ERROR_NONE
+                    : tx_result == EMBER_MAC_NO_ACK_RECEIVED ? OT_ERROR_NO_ACK
+                                                             : OT_ERROR_CHANNEL_ACCESS_FAILURE;
+    otRadioFrame *ack = NULL;
+    if (error == OT_ERROR_NONE && (phy_tx[1] & 0x20)) {
+        ack_psdu[0] = 2 | (tx_pending ? 0x10 : 0);
+        ack_psdu[1] = 0;
+        ack_psdu[2] = phy_tx[3];
+        ack_frame.mPsdu = ack_psdu;
+        ack_frame.mLength = 5;
+        ack_frame.mChannel = channel;
+        ack = &ack_frame;
+    }
+    otPlatRadioTxDone(instance, &tx_frame, ack, error);
+}
+
 int threadMain(void) {
     halInit();
     INTERRUPTS_ON();
@@ -391,25 +414,7 @@ int threadMain(void) {
             host_alarm_pending = true;
             halHostCallback(true);
         }
-        if (tx_complete) {
-            tx_complete = false;
-            radio_state = OT_RADIO_STATE_RECEIVE;
-            otError error = (tx_result == EMBER_PHY_ACK_RECEIVED || (tx_result == EMBER_SUCCESS && !(phy_tx[1] & 0x20)))
-                                ? OT_ERROR_NONE
-                            : tx_result == EMBER_SUCCESS ? OT_ERROR_NO_ACK
-                                                         : OT_ERROR_CHANNEL_ACCESS_FAILURE;
-            otRadioFrame *ack = NULL;
-            if (error == OT_ERROR_NONE && (phy_tx[1] & 0x20)) {
-                ack_psdu[0] = 2 | (tx_pending ? 0x10 : 0);
-                ack_psdu[1] = 0;
-                ack_psdu[2] = phy_tx[3];
-                ack_frame.mPsdu = ack_psdu;
-                ack_frame.mLength = 5;
-                ack_frame.mChannel = channel;
-                ack = &ack_frame;
-            }
-            otPlatRadioTxDone(instance, &tx_frame, ack, error);
-        }
+        threadRadioTransmitTick();
         if (halHostSerialTick(false)) {
             uint8_t command = halHostFrame[0] ? halHostFrame[1] : 0;
             if (command == 1 && halHostFrame[0] > 1)

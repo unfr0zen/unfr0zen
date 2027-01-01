@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""ARM radio scan/entropy contracts; SDK calls are mocked, RF is not simulated."""
+"""ARM radio scan, entropy and transmission contracts; SDK calls are mocked, RF is not simulated."""
 
 import runpy
 from pathlib import Path
 
 from unicorn import UC_HOOK_CODE
-from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1
+from unicorn.arm_const import (
+    UC_ARM_REG_LR,
+    UC_ARM_REG_PC,
+    UC_ARM_REG_R0,
+    UC_ARM_REG_R1,
+    UC_ARM_REG_R2,
+    UC_ARM_REG_R3,
+)
 
 rcp = runpy.run_path(str(Path(__file__).with_name("test-source-match.py")))
 cpu, call, symbols = rcp["cpu"], rcp["call"], rcp["symbols"]
@@ -16,7 +23,7 @@ events = []
 def mock(cpu, address, size, user):
     global threshold
     name = user
-    args = [cpu.reg_read(UC_ARM_REG_R0), cpu.reg_read(UC_ARM_REG_R1)]
+    args = [cpu.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3)]
     events.append((name, args))
     result = 0
     if name == "otPlatAlarmMicroGetNow":
@@ -38,6 +45,7 @@ def mock(cpu, address, size, user):
 
 for name in [
     "otPlatAlarmMicroGetNow",
+    "otPlatRadioTxDone",
     "emRadioEnergyDetection",
     "emSetPhyRadioChannel",
     "emRadioWakeUp",
@@ -99,4 +107,33 @@ assert call("otPlatEntropyGet", scratch, 3) == 1
 assert call("otPlatEntropyGet", 0, 3) == 7
 identity = bytes(cpu.mem_read(symbols["rcp_identity"], 64)).decode()
 assert identity == Path(rcp["sys"].argv[1]).with_name("radio.identity").read_text().strip()
-print("ARM RSSI, asynchronous scan/restore, CCA, entropy failure and firmware identity tests passed")
+
+
+def put(name, value, size=1):
+    cpu.mem_write(symbols[name], value.to_bytes(size, "little"))
+
+
+def called(tick, name, *arguments):
+    events.clear()
+    call(tick, *arguments)
+    return [args for event, args in events if event == name]
+
+
+def sent(status, psdu, pending=0):
+    """The error and the ACK that OpenThread is told of a transmission."""
+    cpu.mem_write(symbols["phy_tx"], bytes([len(psdu)]) + psdu)
+    put("tx_result", status)
+    put("tx_pending", pending)
+    put("tx_complete", 1)
+    ((_, _, ack, error),) = called("threadRadioTransmitTick", "otPlatRadioTxDone")
+    return error, ack != 0
+
+
+NO_ACK, CHANNEL_ACCESS_FAILURE = 14, 15
+acknowledged, broadcast = bytes([0x69, 0x98]) + bytes(30), bytes([0x49, 0x98]) + bytes(30)
+assert call("otPlatRadioReceive", 0, 15) == 0
+assert sent(0x8F, acknowledged) == (0, True)  # EMBER_PHY_ACK_RECEIVED
+assert sent(0x00, broadcast) == (0, False)
+assert sent(0x40, acknowledged) == (NO_ACK, False)  # EMBER_MAC_NO_ACK_RECEIVED
+assert sent(0x8D, acknowledged) == (CHANNEL_ACCESS_FAILURE, False)  # EMBER_PHY_TX_CCA_FAIL
+print("ARM scan/restore, CCA, entropy, transmission and firmware identity tests passed")
