@@ -9,6 +9,7 @@
 //! writer reads its pending Schedules, the others the unit's. It times out
 //! on the clock that counts the time the unit sleeps (timer.rs).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use embassy_time::{Duration, Instant};
@@ -71,6 +72,8 @@ pub struct Atomic {
 #[derive(Default)]
 pub struct Schedules {
     open: Mutex<Option<Atomic>>,
+    /// An atomic write timed out, whose writer has read what is not to come.
+    lapsed: AtomicBool,
 }
 
 impl Schedules {
@@ -79,8 +82,15 @@ impl Schedules {
         let mut atomic = self.open.lock().unwrap();
         if atomic.as_ref().is_some_and(|a| a.until <= Instant::now()) {
             *atomic = None;
+            self.lapsed.store(true, Ordering::SeqCst);
         }
         atomic
+    }
+
+    /// Whether an atomic write has timed out since the last call.
+    pub fn lapsed(&self) -> bool {
+        drop(self.atomic());
+        self.lapsed.swap(false, Ordering::SeqCst)
     }
 
     /// Schedules as `writer` reads it: its pending copy while its atomic
@@ -110,13 +120,13 @@ impl Schedules {
     }
 
     /// A write of Schedules, into `writer`'s pending copy: only inside its
-    /// own atomic write.
+    /// own atomic write, whose end at the latest it returns.
     pub fn write(
         &self,
         writer: &Writer,
         capacity: usize,
         value: ArrayAttributeWrite<TLVArray<'_, thermostat::ScheduleStruct<'_>>, thermostat::ScheduleStruct<'_>>,
-    ) -> Result<(), Error> {
+    ) -> Result<Instant, Error> {
         let mut atomic = self.atomic();
         let Some(open) = atomic.as_mut().filter(|a| a.writer == *writer) else {
             return Err(ErrorCode::InvalidInState.into());
@@ -148,7 +158,7 @@ impl Schedules {
             }
         }
         open.written = true;
-        Ok(())
+        Ok(open.until)
     }
 
     /// Ends `writer`'s atomic write: a commit applies what it wrote through
@@ -184,7 +194,7 @@ impl Schedules {
         response: thermostat::AtomicResponseBuilder<P>,
         current: impl FnOnce() -> Vec<Pending>,
         apply: impl FnOnce(&[Pending], &[Pending]) -> Result<(), ErrorCode>,
-        refused: impl FnOnce(),
+        ended: impl FnOnce(),
     ) -> Result<P, Error> {
         let attributes = request.attribute_requests()?.iter().collect::<Result<Vec<u32>, _>>()?;
         if attributes.is_empty() || attributes.iter().enumerate().any(|(i, a)| attributes[..i].contains(a)) {
@@ -211,9 +221,8 @@ impl Schedules {
             },
             kind => {
                 let status = self.finish(&writer, kind == AtomicRequestTypeEnum::CommitWrite, apply)?;
-                if kind == AtomicRequestTypeEnum::RollbackWrite || status != IMStatusCode::Success {
-                    refused();
-                }
+                // The writer has read what it wrote, which may not be what is there.
+                ended();
                 status
             }
         };
@@ -263,9 +272,10 @@ pub fn read<P: TLVBuilderParent>(
 }
 
 /// Who an operation comes from, for an atomic write: its fabric index and
-/// the peer's node and CATs (none without a session).
+/// the peer's node and CATs (none on no fabric).
 pub fn writer<'a>(ctx: &impl OperationContext, matter: &'a Matter<'a>, fabric: u8) -> Writer {
-    (fabric, Accessor::for_operation(ctx, matter).map(|a| a.subjects().to_string()).unwrap_or_default())
+    let accessor = || Accessor::for_operation(ctx, matter).map(|a| a.subjects().to_string());
+    (fabric, if fabric == 0 { String::new() } else { accessor().unwrap_or_default() })
 }
 
 /// thermostat/schedule.rs's day (0 Monday) as a ScheduleDayOfWeekBitmap bit.

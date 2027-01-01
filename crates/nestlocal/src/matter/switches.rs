@@ -18,7 +18,7 @@ use rs_matter::dm::clusters::app::on_off::{
     self, EffectVariantEnum, NoLevelControl, OffWithEffectRequest, OnOffHandler, OnOffHooks, OnWithTimedOffRequest,
     OutOfBandMessage, StartUpOnOffEnum,
 };
-use rs_matter::dm::clusters::decl::scenes_management::AttributeValuePairStruct;
+use rs_matter::dm::clusters::decl::scenes_management::{self, AttributeValuePairStruct};
 use rs_matter::dm::clusters::scenes::{SceneClusterHandler, SceneClusters, SceneInvalidator};
 use rs_matter::dm::{
     AttrId, Cluster, ClusterId, Dataver, EndptId, HandlerContext, InvokeContext, LifecycleOp, ReadContext, WriteContext,
@@ -149,6 +149,30 @@ impl OnOffHooks for Hooks {
     }
 }
 
+/// Whether the scene a controller recalled still holds.
+pub const RECALLED: (ClusterId, AttrId) =
+    (scenes_management::FULL_CLUSTER.id, scenes_management::AttributeId::FabricSceneInfo as AttrId);
+
+/// The scenes the switches are in, for their handlers: as a switch moves, its scene holds no longer, which controllers
+/// are told (`Handlers::run`).
+pub struct Recalled<'a> {
+    scenes: &'a dyn SceneInvalidator,
+    moved: (async_channel::Sender<EndptId>, async_channel::Receiver<EndptId>),
+}
+
+impl<'a> Recalled<'a> {
+    pub fn new(scenes: &'a dyn SceneInvalidator) -> Self {
+        Self { scenes, moved: async_channel::unbounded() }
+    }
+}
+
+impl SceneInvalidator for Recalled<'_> {
+    fn scenable_attribute_changed(&self, endpoint: EndptId) {
+        self.scenes.scenable_attribute_changed(endpoint);
+        let _ = self.moved.0.try_send(endpoint);
+    }
+}
+
 /// The switches' On/Off handlers, the cluster's handler on every switch
 /// endpoint: each request goes to its endpoint's.
 pub struct Handlers<'a> {
@@ -157,10 +181,11 @@ pub struct Handlers<'a> {
     handlers: Vec<OnOffHandler<'a, Hooks, NoLevelControl>>,
     /// Each handler's word to its hooks that the unit moved.
     moved: Vec<async_channel::Sender<()>>,
+    scenes: &'a Recalled<'a>,
 }
 
 impl<'a> Handlers<'a> {
-    pub fn new(mut rand: impl rand::Rng, switches: Arc<Switches>, scenes: &'a dyn SceneInvalidator) -> Self {
+    pub fn new(mut rand: impl rand::Rng, switches: Arc<Switches>, scenes: &'a Recalled<'a>) -> Self {
         let mut moved = Vec::new();
         let handlers = switches
             .all
@@ -178,7 +203,7 @@ impl<'a> Handlers<'a> {
                     .with_scene_invalidator(scenes)
             })
             .collect();
-        Self { dataver: Dataver::new_rand(&mut rand), switches, handlers, moved }
+        Self { dataver: Dataver::new_rand(&mut rand), switches, handlers, moved, scenes }
     }
 
     fn at(&self, endpoint: EndptId) -> Result<&OnOffHandler<'a, Hooks, NoLevelControl>, Error> {
@@ -279,7 +304,15 @@ impl on_off::ClusterHandler for Handlers<'_> {
         let ctx = &ctx;
         let mut all: Pin<Box<[Run<'_>]>> =
             Box::into_pin(self.handlers.iter().map(|h| Box::pin(h.run(ctx)) as Run<'_>).collect());
-        embassy_futures::select::select_slice(all.as_mut()).await.0
+        let tell = async {
+            while let Ok(endpoint) = self.scenes.moved.1.recv().await {
+                ctx.notify_attr_changed(endpoint, RECALLED.0, RECALLED.1);
+            }
+        };
+        match embassy_futures::select::select(embassy_futures::select::select_slice(all.as_mut()), tell).await {
+            embassy_futures::select::Either::First((ended, _)) => ended,
+            embassy_futures::select::Either::Second(()) => Ok(()),
+        }
     }
 
     fn on_off(&self, ctx: impl ReadContext) -> Result<bool, Error> {
@@ -387,16 +420,17 @@ mod tests {
     use serde_json::Value;
     use std::time::Duration;
 
-    /// The handlers' state machines, for a moment.
-    fn settle(handlers: &Handlers) {
+    /// The handlers' state machines, for a moment, and what they told of.
+    fn settle(handlers: &Handlers) -> Vec<(EndptId, ClusterId, AttrId)> {
         let run_ctx = ctx(0);
         futures_lite::future::block_on(embassy_futures::select::select(
             handlers.run(&run_ctx),
             async_io::Timer::after(Duration::from_millis(100)),
         ));
+        run_ctx.told.into_inner().unwrap()
     }
 
-    fn handlers<'a>(unit: &Arc<crate::matter::Nest>, scenes: &'a ScenesState<3>) -> Handlers<'a> {
+    fn handlers<'a>(unit: &Arc<crate::matter::Nest>, scenes: &'a Recalled<'a>) -> Handlers<'a> {
         Handlers::new(rand::rng(), Arc::new(Switches { nest: unit.clone(), all: switches(unit) }), scenes)
     }
 
@@ -404,6 +438,7 @@ mod tests {
     fn a_command_sets_the_unit_and_the_units_own_change_comes_back() {
         let unit = nest(crate::fields! {"learning_mode" => false, "auto_away_enable" => true}, crate::fields! {});
         let scenes = ScenesState::<3>::new();
+        let scenes = Recalled::new(&scenes);
         let handlers = handlers(&unit, &scenes);
         // Auto-Schedule (learning_mode) and Home/Away Assist (auto_away_enable).
         handlers.refresh();
@@ -423,6 +458,21 @@ mod tests {
     }
 
     #[test]
+    fn controllers_are_told_when_a_switch_leaves_its_scene() {
+        let unit = nest(crate::fields! {"learning_mode" => true}, crate::fields! {});
+        let scenes = ScenesState::<3>::new();
+        let scenes = Recalled::new(&scenes);
+        let handlers = handlers(&unit, &scenes);
+        handlers.refresh();
+        settle(&handlers);
+        let scene = (10, RECALLED.0, RECALLED.1);
+        assert!(!settle(&handlers).contains(&scene));
+        unit.bridge.apply("mqtt", "learning_mode", "OFF").unwrap();
+        handlers.refresh();
+        assert!(settle(&handlers).contains(&scene));
+    }
+
+    #[test]
     fn a_command_the_unit_refuses_fails_and_changes_nothing() {
         let unit = nest(
             crate::fields! {"learning_mode" => true},
@@ -433,6 +483,7 @@ mod tests {
             serde_json::json!({"0": {"1": {"entry_type": "setpoint", "time": 23400, "temp": 20.5, "type": "HEAT"}}});
         unit.bridge.store.merge(&key, &crate::fields! {"schedule_mode" => "HEAT", "days" => days}, 0, 0, true);
         let scenes = ScenesState::<3>::new();
+        let scenes = Recalled::new(&scenes);
         let handlers = handlers(&unit, &scenes);
         handlers.refresh();
         settle(&handlers);
@@ -455,6 +506,7 @@ mod tests {
         let (motion, sent) = crate::thermostat::motion::counting();
         let _ = unit.bridge.motion.set(motion);
         let scenes = ScenesState::<3>::new();
+        let scenes = Recalled::new(&scenes);
         let handlers = handlers(&unit, &scenes);
         handlers.handle_on(ctx(MOTION)).unwrap();
         settle(&handlers);
@@ -468,6 +520,7 @@ mod tests {
         let kv = test_matter().kv(DirKvBlobStore::new(dir.path().to_path_buf()));
         let unit = nest(crate::fields! {"learning_mode" => true}, crate::fields! {});
         let scenes = ScenesState::<3>::new();
+        let scenes = Recalled::new(&scenes);
         let handlers = handlers(&unit, &scenes);
         let toggle = Persisted { on_off: false, start_up_on_off: Some(StartUpOnOffEnum::Toggle) };
         Persist::new(&kv).store_tlv(kv_key("learning_mode"), toggle).unwrap();

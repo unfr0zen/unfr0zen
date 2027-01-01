@@ -1125,6 +1125,10 @@ impl ClusterHandler for Thermostat<'_> {
         ctx: impl ReadContext,
         builder: ArrayAttributeRead<ScheduleStructArrayBuilder<P>, ScheduleStructBuilder<P>>,
     ) -> Result<P, Error> {
+        if self.schedules.lapsed() {
+            self.dataver.changed();
+            ctx.notify_own_attr_changed(SCHEDULES);
+        }
         msch::read(&self.shown(&msch::writer(&ctx, self.matter, ctx.attr().fab_idx)), builder)
     }
 
@@ -1135,6 +1139,7 @@ impl ClusterHandler for Thermostat<'_> {
     ) -> Result<(), Error> {
         self.schedules
             .write(&msch::writer(&ctx, self.matter, ctx.attr().fab_idx), CAPACITY, value)
+            .map(|until| self.nest.lapses(until))
             .inspect_err(|e| crate::logf!("matter: Schedules write refused, {e:?}"))
     }
 
@@ -1195,7 +1200,7 @@ impl ClusterHandler for Thermostat<'_> {
         request: thermostat::AtomicRequestRequest<'_>,
         response: thermostat::AtomicResponseBuilder<P>,
     ) -> Result<P, Error> {
-        let refused = || {
+        let ended = || {
             self.dataver.changed();
             ctx.notify_own_attr_changed(SCHEDULES);
         };
@@ -1206,12 +1211,10 @@ impl ClusterHandler for Thermostat<'_> {
             || self.current(),
             |initial, p| {
                 self.commit_checked(initial, p)?;
-                self.dataver.changed();
-                ctx.notify_own_attr_changed(SCHEDULES);
                 ctx.notify_own_attr_changed(thermostat::AttributeId::ActiveScheduleHandle as u32);
                 Ok(())
             },
-            refused,
+            ended,
         )
     }
 }
@@ -1226,7 +1229,7 @@ mod tests {
     use super::*;
     use crate::fields;
     use crate::matter::schedules::pending;
-    use crate::matter::tests::{ctx, ctx_on, field, nest, test_matter};
+    use crate::matter::tests::{ctx, ctx_on, field, nest, test_matter, Ctx};
     use rs_matter::dm::clusters::decl::thermostat::ScheduleDayOfWeekBitmap;
     use rs_matter::tlv::{FromTLV, TLVArray, TLVElement, TLVTag, TLVWriteParent};
     use rs_matter::utils::storage::WriteBuf;
@@ -1887,10 +1890,14 @@ mod tests {
 
     /// Schedules as read: each schedule's handle, system mode, built-in, and transitions.
     fn schedules(t: &Thermostat) -> Vec<ReadSchedule> {
+        schedules_for(t, &ctx(1))
+    }
+
+    fn schedules_for(t: &Thermostat, reader: &Ctx) -> Vec<ReadSchedule> {
         let mut buf = [0u8; 2048];
         let mut wb = WriteBuf::new(&mut buf);
         let array = ScheduleStructArrayBuilder::new(TLVWriteParent::new("test", &mut wb), &TLVTag::Anonymous).unwrap();
-        t.schedules(ctx(1), ArrayAttributeRead::ReadAll(array)).unwrap();
+        t.schedules(reader, ArrayAttributeRead::ReadAll(array)).unwrap();
         let len = wb.get_tail();
         let list: TLVArray<'_, thermostat::ScheduleStruct<'_>> = TLVArray::new(TLVElement::new(&buf[..len])).unwrap();
         list.iter()
@@ -2496,6 +2503,27 @@ mod tests {
         t.nest.bridge.apply("mqtt", "heating_times", r#"{"tue":[{"time":"12:00","temp":23}]}"#).unwrap();
         assert_eq!(t.commit_checked(&initial, &initial), Err(ErrorCode::InvalidInState));
         assert_eq!(schedule::day(&t.nest.schedule().unwrap(), 1), [(720, 23.)]);
+    }
+
+    #[test]
+    fn controllers_are_told_when_an_atomic_write_times_out() {
+        let t = thermostat(fields! {}, fields! {"can_heat" => true});
+        heating(&t);
+        let told = |fabric| {
+            let reader = ctx_on(1, fabric);
+            schedules_for(&t, &reader);
+            let told = reader.told.into_inner().unwrap();
+            told.iter().filter(|(.., attr)| *attr == SCHEDULES).count()
+        };
+        atomic(&t, 1, BEGIN, &[]).unwrap();
+        write_schedules(&t, 1, &[]).unwrap();
+        assert_eq!((told(0), t.nest.lapsed()), (0, false), "still open");
+        assert_eq!(*t.nest.lapse.lock().unwrap(), t.atomic().as_ref().map(|open| open.until));
+        let now = embassy_time::Instant::now();
+        (*t.nest.lapse.lock().unwrap(), t.atomic().as_mut().unwrap().until) = (Some(now), now);
+        assert_eq!([t.nest.lapsed(), t.nest.lapsed()], [true, false], "time to look");
+        assert_eq!(told(0), 1, "timed out");
+        assert_eq!(told(0), 0, "once");
     }
 
     #[test]

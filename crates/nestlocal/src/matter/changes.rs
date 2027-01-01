@@ -1,13 +1,12 @@
 //! Which attributes a change reaches. Readings the unit takes on its own
 //! change every few minutes (its battery, humidity, backplate and room
-//! temperatures) and each would otherwise mark every attribute of every
-//! cluster changed, so every subscription would carry the whole node over
-//! Wi-Fi. A change to those alone marks only the clusters that read them,
+//! temperatures). A change to those alone marks only the clusters that read them,
 //! once it reaches thermostat/report.rs's step from the value last
 //! reported, and a change to nothing Matter reads marks nothing. So do the
 //! setpoints and the relays, which change with each adjustment and each
-//! heating cycle: they mark only the attributes that read them. Anything
-//! else marks everything, as before.
+//! heating cycle: they mark only the attributes that read them. After
+//! anything else the unit reads its own clusters, and marks what answers
+//! otherwise than before (answers.rs).
 //!
 //! A cluster outside these tables reads none of the fields in them: Humidity
 //! reads device.current_humidity, Backplate the state's backplate_temperature
@@ -59,6 +58,7 @@ pub enum Path {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Changed {
     Paths(Vec<Path>),
+    /// Every attribute may have.
     All,
 }
 
@@ -157,6 +157,7 @@ pub struct Seen {
     /// The state the clusters read (Nest::view).
     state: Fields,
     external: Option<f64>,
+    outdoor: Option<f64>,
     remote: usize,
     source: Option<&'static str>,
     sensed: Sensed,
@@ -181,8 +182,9 @@ impl Seen {
                 .filter(|o| o.local_schedules.is_some() || !o.paired_modes.is_empty())
                 .map(|o| (o.key, (o.local_schedules, o.paired_modes)))
                 .collect(),
-            state: nest.view().state,
+            state: nest.view().state.clone(),
             external: nest.external_reading(),
+            outdoor: nest.outdoor_temperature(),
             remote: nest.remote_status(),
             source: nest.temperature_source(),
             sensed: {
@@ -214,23 +216,29 @@ impl Seen {
         if !moved("external_temperature", as_number(self.external).as_ref(), as_number(now.external).as_ref()) {
             reported.external = self.external;
         }
+        if !moved("external_temperature", as_number(self.outdoor).as_ref(), as_number(now.outdoor).as_ref()) {
+            reported.outdoor = self.outdoor;
+        }
         if !light_moved(self.sensed.light, now.sensed.light) {
             reported.sensed.light = self.sensed.light;
         }
         let changed = self.changes(&reported, serial);
-        // A full report sends every reading as it is now, held ones too.
+        // Then the held readings are told of too.
         *self = if changed == Changed::All { now } else { reported };
         changed
     }
 
     /// What changed from `self` to `now`, on the unit `serial`.
-    fn changes(&self, now: &Seen, serial: &str) -> Changed {
+    pub fn changes(&self, now: &Seen, serial: &str) -> Changed {
         let mut paths = Vec::new();
         if self.source != now.source || self.local != now.local {
             return Changed::All;
         }
         if self.external != now.external {
             paths.push(Path::Cluster(EXTERNAL_TEMPERATURE, ExternalTemperature::CLUSTER.id));
+        }
+        if self.outdoor != now.outdoor {
+            paths.push(thermostat_attr(thermostat_cluster::AttributeId::OutdoorTemperature));
         }
         if self.remote != now.remote {
             paths.push(Path::Cluster(REMOTE_STATUS, RemoteStatus::CLUSTER.id));
@@ -303,16 +311,11 @@ fn differing<'a>(before: &'a Fields, after: &'a Fields) -> impl Iterator<Item = 
 }
 
 /// Tells the subscriptions what changed.
-pub fn notify(notifier: &impl AttrChangeNotifier, changed: &Changed) {
-    match changed {
-        Changed::All => notifier.notify_all_changed(),
-        Changed::Paths(paths) => {
-            for path in paths {
-                match *path {
-                    Path::Attr(e, c, a) => notifier.notify_attr_changed(e, c, a),
-                    Path::Cluster(e, c) => notifier.notify_cluster_changed(e, c),
-                }
-            }
+pub fn notify(notifier: &impl AttrChangeNotifier, paths: &[Path]) {
+    for path in paths {
+        match *path {
+            Path::Attr(e, c, a) => notifier.notify_attr_changed(e, c, a),
+            Path::Cluster(e, c) => notifier.notify_cluster_changed(e, c),
         }
     }
 }
@@ -330,6 +333,7 @@ mod tests {
             objects,
             local: BTreeMap::new(),
             state,
+            outdoor: None,
             external: None,
             remote: 0,
             source: Some("backplate"),
@@ -576,6 +580,11 @@ mod tests {
             Changed::Paths(vec![Path::Cluster(EXTERNAL_TEMPERATURE, ExternalTemperature::CLUSTER.id)])
         );
         now.external = Some(20.04);
+        assert_eq!(seen.advance(now.clone(), "S"), Changed::Paths(vec![]));
+        let outdoor = thermostat_attr(thermostat_cluster::AttributeId::OutdoorTemperature);
+        now.outdoor = Some(12.0);
+        assert_eq!(seen.advance(now.clone(), "S"), Changed::Paths(vec![outdoor]));
+        now.outdoor = Some(12.04);
         assert_eq!(seen.advance(now, "S"), Changed::Paths(vec![]));
     }
 

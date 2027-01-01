@@ -27,6 +27,8 @@ const IDLE: Duration = Duration::from_secs(120);
 const PROTOCOL: u32 = 0;
 const REQUEST: u32 = 1;
 const RESPONSE: u32 = 2;
+/// Each controller has its own.
+pub const REPLY: (u32, u32) = (ID, RESPONSE);
 /// The inventory's revision, reported as it changes (theme_install::inventory_revision).
 const REVISION: u32 = 3;
 

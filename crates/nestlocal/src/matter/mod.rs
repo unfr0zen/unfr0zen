@@ -14,6 +14,7 @@
 //! rs-matter runs on a thread of its own, on its own executor; the store's
 //! watcher wakes it to report changes to subscribed controllers.
 
+mod answers;
 mod attempt;
 mod attestation;
 mod ble;
@@ -142,11 +143,15 @@ pub struct Nest {
     /// success means. Otherwise Matter, like MQTT and Zigbee, reads what the
     /// unit holds (`Bridge::buckets`).
     written: std::sync::Mutex<std::collections::BTreeMap<String, i64>>,
+    /// The view every read takes while the unit reads many attributes at once: it takes a few ms to make.
+    still: std::sync::Mutex<Option<Arc<View>>>,
+    /// When the atomic writes that hold something (schedules.rs) have timed out.
+    lapse: std::sync::Mutex<Option<embassy_time::Instant>>,
 }
 
 impl Nest {
     pub fn new(bridge: Arc<Bridge>) -> Self {
-        Self { bridge, written: Default::default() }
+        Self { bridge, written: Default::default(), still: Default::default(), lapse: Default::default() }
     }
 
     /// The stand-in sensor's reading while it is fresh.
@@ -172,12 +177,36 @@ impl Nest {
     }
 
     /// The buckets and the computed state, as of now.
-    pub fn view(&self) -> View {
+    pub fn view(&self) -> Arc<View> {
+        if let Some(view) = &*self.still.lock().unwrap() {
+            return view.clone();
+        }
         let buckets = self.bridge.buckets_written(&self.written.lock().unwrap());
         let dev = buckets.get("device").cloned().unwrap_or_default();
         let sh = buckets.get("shared").cloned().unwrap_or_default();
         let state = self.bridge.state(&dev, &sh);
-        View { dev, sh, state }
+        Arc::new(View { dev, sh, state })
+    }
+
+    /// Keeps the view as it is now until `view_moves`.
+    fn hold_view(&self) {
+        let now = self.view();
+        *self.still.lock().unwrap() = Some(now);
+    }
+
+    fn view_moves(&self) {
+        *self.still.lock().unwrap() = None;
+    }
+
+    /// An atomic write holds something until `at`.
+    fn lapses(&self, at: embassy_time::Instant) {
+        let mut lapse = self.lapse.lock().unwrap();
+        *lapse = (*lapse).max(Some(at));
+    }
+
+    /// Whether one may have timed out since the last call.
+    fn lapsed(&self) -> bool {
+        self.lapse.lock().unwrap().take_if(|at| *at <= embassy_time::Instant::now()).is_some()
     }
 
     /// Runs a command, as MQTT's set/<name> would.
@@ -382,7 +411,7 @@ pub fn start(settings: Settings, bridge: Arc<Bridge>) {
     }
 }
 
-/// What wakes the reporting loop: `all` for changes it marks everywhere,
+/// What wakes the reporting loop: `all` for changes that may reach anything,
 /// `values` for those changes.rs narrows to what they reach.
 struct Changes {
     all: async_channel::Receiver<()>,
@@ -411,6 +440,10 @@ fn watch_changes(bridge: &Bridge) -> Changes {
     let band = changed.clone();
     bridge.band.on_change(move || {
         let _ = band.try_send(());
+    });
+    let outdoor = valued.clone();
+    bridge.outdoor.on_change(move || {
+        let _ = outdoor.try_send(());
     });
     let offset = valued.clone();
     bridge.calibration.on_change(move || {
@@ -849,7 +882,8 @@ fn run_network<C: NetworkController>(
     let node = Node { endpoints: &endpoints };
     let scenes = ScenesState::<SCENES>::new();
     let switches = Arc::new(Switches { nest: nest.clone(), all: shape.switches.clone() });
-    let switch_handlers = switches::Handlers::new(rand, switches, &scenes);
+    let recalled = switches::Recalled::new(&scenes);
+    let switch_handlers = switches::Handlers::new(rand, switches, &recalled);
     switch_handlers.seed(&kv, switches::first_since_boot(&settings.storage))?;
     // One for every endpoint with the cluster, which Groups asks whether one identifies.
     let identify = IdentifyHandler::new_with(Dataver::new_rand(&mut rand.clone()), WakeScreen(nest.clone()));
@@ -948,24 +982,30 @@ fn run_network<C: NetworkController>(
     // A running hot water boost also changes with time alone, stepping down
     // to a shorter length or ending: reported then too.
     let mut boosting = None;
+    let next_step = || {
+        let left = bridge::hot_water_boost_step(&nest.view().dev)?;
+        // On the clock that counts the time the unit sleeps (timer.rs).
+        Some(embassy_time::Instant::now() + embassy_time::Duration::from_millis((left * 1000.0) as u64 + 1000))
+    };
+    let mut step = next_step();
+    // Before a controller reads anything.
+    let mut told = futures_lite::future::block_on(answers::Told::new(&im, &nest));
     let mut report = pin!(async {
-        let mut seen = changes::Seen::of(&nest);
         loop {
             if shape.hot_water {
                 if let Err(e) = water_heater::report_boost(&im, &nest, &mut boosting) {
                     logf!("matter: hot water boost event: {e:?}");
                 }
             }
-            let step = bridge::hot_water_boost_step(&nest.view().dev);
             let stepped = async {
-                match step {
-                    // On the clock that counts the time the unit sleeps (timer.rs).
-                    Some(left) => {
-                        embassy_time::Timer::after(embassy_time::Duration::from_millis((left * 1000.0) as u64 + 1000))
-                            .await;
+                let boost = async {
+                    match step {
+                        Some(at) => embassy_time::Timer::at(at).await,
+                        None => std::future::pending::<()>().await,
                     }
-                    None => std::future::pending::<()>().await,
-                }
+                };
+                // The writer of an atomic write that timed out has read what is not to come.
+                embassy_futures::select::select(boost, resume::until(|| nest.lapsed())).await;
             };
             use embassy_futures::select::Either3;
             let valued =
@@ -981,14 +1021,11 @@ fn run_network<C: NetworkController>(
                 reshaped.set(true);
                 break;
             }
-            let now = changes::Seen::of(&nest);
-            if valued == Some(true) {
-                changes::notify(&im, &seen.advance(now, &nest.bridge.serial));
-            } else {
-                im.notify_all_changed();
-                seen = now;
-            }
+            // A step that comes while the news are gathered is due right after.
+            step = next_step();
             switch_handlers.refresh();
+            let more = || !changes.all.is_empty() || !changes.values.is_empty();
+            changes::notify(&im, &told.news(&im, &nest, valued == Some(true), more).await);
         }
         Ok::<(), Error>(())
     });
@@ -1234,7 +1271,8 @@ fn run_network<C: NetworkController>(
             let lost = thread_alone
                 && crate::system::wifi::usable()
                 && (1..THREAD_PATIENCE.as_secs() + 10).contains(&srp::missing().as_secs());
-            EXCHANGE_OPEN.store(matter.is_icd_busy() || calling.get() || lost, std::sync::atomic::Ordering::SeqCst);
+            let busy = matter.is_icd_busy() || calling.get() || lost;
+            EXCHANGE_OPEN.store(busy, std::sync::atomic::Ordering::SeqCst);
             if let Some(alarm) = alarm {
                 // A subscription waiting for its controller is due all along.
                 let due = waiting.until().or_else(|| rs_matter::dm::ImStats::next_keep_alive_at(&im));
@@ -2341,6 +2379,8 @@ mod tests {
     pub(super) struct Ctx {
         attr: AttrDetails,
         cmd: CmdDetails,
+        /// The attributes the handlers told of.
+        pub told: std::sync::Mutex<Vec<(EndptId, ClusterId, AttrId)>>,
     }
 
     /// A context for a peer on another fabric.
@@ -2367,6 +2407,7 @@ mod tests {
                 cluster_status: rs_matter::utils::sync::blocking::Mutex::new(core::cell::Cell::new(None)),
             },
             cmd: CmdDetails::new(endpoint, 0, 0, 1, false, None),
+            told: Default::default(),
         }
     }
 
@@ -2442,14 +2483,18 @@ mod tests {
     }
 
     impl AttrChangeNotifier for Ctx {
-        fn notify_attr_changed(&self, _: EndptId, _: ClusterId, _: AttrId) {}
+        fn notify_attr_changed(&self, endpoint: EndptId, cluster: ClusterId, attr: AttrId) {
+            self.told.lock().unwrap().push((endpoint, cluster, attr));
+        }
         fn notify_cluster_changed(&self, _: EndptId, _: ClusterId) {}
         fn notify_endpoint_changed(&self, _: EndptId) {}
         fn notify_all_changed(&self) {}
     }
 
     impl OwnAttrChangeNotifier for Ctx {
-        fn notify_own_attr_changed(&self, _: AttrId) {}
+        fn notify_own_attr_changed(&self, attr: AttrId) {
+            self.notify_attr_changed(self.attr.endpoint_id, self.attr.cluster_id, attr);
+        }
         fn notify_own_cluster_changed(&self) {}
         fn notify_own_endpoint_changed(&self) {}
     }
