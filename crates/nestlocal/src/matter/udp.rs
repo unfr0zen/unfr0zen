@@ -5,7 +5,7 @@
 //! the sender's address, and take the better route even for a socket that names another interface. So the answer goes
 //! to Thread's interface as a whole packet.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Error as IoError;
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
@@ -24,6 +24,9 @@ pub struct Socket {
     /// The unit's addresses that messages from Thread came to. rs-matter gets such a message's sender with the place
     /// in here, from 1, as its flow, and sends the session's next one there.
     asked: RefCell<Vec<Ipv6Addr>>,
+    groups: RefCell<Vec<Ipv6Addr>>,
+    /// The interfaces that are in all of them.
+    joined: Cell<[u32; 2]>,
 }
 
 impl Socket {
@@ -35,7 +38,7 @@ impl Socket {
         } else {
             None
         };
-        Ok(Self { udp, packets, asked: RefCell::default() })
+        Ok(Self { udp, packets, asked: RefCell::default(), groups: RefCell::default(), joined: Cell::default() })
     }
 
     fn flow(&self, address: Ipv6Addr) -> u32 {
@@ -45,6 +48,21 @@ impl Socket {
             asked.len() - 1
         });
         place as u32 + 1
+    }
+
+    /// Joins the groups on Wi-Fi's interface, on or off, and on Thread's, which is another once its daemon has started
+    /// again.
+    fn join_all(&self) {
+        let interfaces = [interface(c"wlan0"), thread()];
+        if self.joined.replace(interfaces) == interfaces {
+            return;
+        }
+        for group in self.groups.borrow().iter() {
+            for interface in interfaces.into_iter().filter(|index| *index != 0) {
+                // Fails where it is in the group already.
+                let _ = self.udp.get_ref().join_multicast_v6(group, interface);
+            }
+        }
     }
 
     /// Sends an answer to a message from Thread; None if it is none, or the interface is gone.
@@ -71,7 +89,13 @@ impl NetworkSend for &Socket {
 
 impl NetworkReceive for &Socket {
     async fn wait_available(&mut self) -> Result<(), Error> {
-        Ok(self.udp.readable().await?)
+        let join = async {
+            loop {
+                self.join_all();
+                async_io::Timer::after(Duration::from_secs(1)).await;
+            }
+        };
+        Ok(futures_lite::future::or(self.udp.readable(), join).await?)
     }
 
     async fn recv_from(&mut self, buffer: &mut [u8]) -> Result<(usize, Address), Error> {
@@ -91,19 +115,31 @@ impl NetworkMulticast for &Socket {
         if joined.is_err() {
             // No interface is up yet, and rs-matter tries again at once.
             async_io::Timer::after(Duration::from_secs(1)).await;
+        } else if let IpAddr::V6(group) = address {
+            // That is on the interface of the kernel's best route alone.
+            self.groups.borrow_mut().push(group);
+            self.joined.take();
         }
         joined
     }
 
     async fn leave(&mut self, address: IpAddr) -> Result<(), Error> {
-        (&self.udp).leave(address).await
+        self.groups.borrow_mut().retain(|group| *group != address);
+        let left = (&self.udp).leave(address).await;
+        // On the other interfaces as well.
+        while (&self.udp).leave(address).await.is_ok() {}
+        left
     }
 }
 
 /// The index of Thread's interface, which changes as its daemon starts again; 0 without one.
 fn thread() -> u32 {
+    interface(c"thread0")
+}
+
+fn interface(name: &std::ffi::CStr) -> u32 {
     // SAFETY: the name is a C string.
-    unsafe { libc::if_nametoindex(c"thread0".as_ptr()) }
+    unsafe { libc::if_nametoindex(name.as_ptr()) }
 }
 
 /// The address and the interface a message came to.
@@ -204,9 +240,7 @@ mod tests {
         assert_eq!(receive(&socket, &mut buffer).unwrap(), (3, from, None));
         super::super::set_ipv6(&socket, libc::IPV6_RECVPKTINFO, 1).unwrap();
         sender.send_to(b"de", to).unwrap();
-        // SAFETY: the name is a C string.
-        let lo = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
-        assert_eq!(receive(&socket, &mut buffer).unwrap(), (2, from, Some((own, lo))));
+        assert_eq!(receive(&socket, &mut buffer).unwrap(), (2, from, Some((own, interface(c"lo")))));
         assert_eq!(&buffer[..2], b"de");
     }
 }
