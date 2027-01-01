@@ -340,11 +340,9 @@ code, which takes the offset off them. The safety temperatures, at which the
 backplate runs the equipment by itself should the head unit stop, are left as
 they are, for its own reading.
 
-What the last reading took goes to `calibration.state` (`pid offset reading`,
-the reading in hundredths of a °C before the offset), from which nestlocal
-reports the backplate's own temperature. nestlocal offers the offset once an
-nlclient has written that file; the setup finds both calls in every build
-from 5.6-7 on.
+What the last reading took goes to `calibration.state` (`pid offset`).
+nestlocal offers the offset once an nlclient has written that file; the setup
+finds both calls in every build from 5.6-7 on.
 
 ## The backplate's readings after a start
 

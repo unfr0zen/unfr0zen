@@ -237,14 +237,8 @@ impl Bridge {
     /// than the backplate regulates: nlclient updates shared's only in steps
     /// of half a degree. Without the stock rounding, the room and backplate
     /// temperatures are the buckets' own, to the hundredth. The backplate's
-    /// is its own reading, which the bucket has with the calibration on it.
+    /// has the calibration on it, whichever sensor regulates.
     pub fn state(&self, dev: &Fields, sh: &Fields) -> Fields {
-        let calibrated = self.calibration.uncorrected(number(dev.get("backplate_temperature"))).map(|reading| {
-            let mut dev = dev.clone();
-            dev.insert("backplate_temperature".into(), reading.into());
-            dev
-        });
-        let dev = calibrated.as_ref().unwrap_or(dev);
         let mut s = state(dev, sh);
         if let Some(offset) = self.calibration.offset(dev) {
             s.insert("backplate_temperature_offset".into(), num(crate::nlclient::calibration::celsius(offset)));

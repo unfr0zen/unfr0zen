@@ -384,9 +384,9 @@ fn watch_changes(bridge: &Bridge) -> Changes {
     bridge.band.on_change(move || {
         let _ = band.try_send(());
     });
-    let uncorrected = valued.clone();
+    let offset = valued.clone();
     bridge.calibration.on_change(move || {
-        let _ = uncorrected.try_send(());
+        let _ = offset.try_send(());
     });
     if let Some(themes) = bridge.themes() {
         let themes_changed = changed.clone();
