@@ -18,8 +18,9 @@ transport on supported firmware. There is no dataset field in the GUI; the
 commissioner supplies Thread credentials over IP or BLE. Thread discovery includes
 the protocol version through the daemon's `nest-discover` command. Matter's UDP
 socket accepts both Wi-Fi and Thread traffic, with mDNS on Wi-Fi and SRP on
-Thread. Phone commissioning compatibility and automatic transport failover
-require device testing.
+Thread, and answers what came over Thread there, past Linux's route over Wi-Fi
+(`crates/nestlocal/src/matter/udp.rs`). Phone commissioning compatibility and
+automatic transport failover require device testing.
 
 The service keeps OpenThread state under `/media/data/nestlocal-thread` (0700).
 Matter's credential directory is also private when Thread is selected. Setting up again

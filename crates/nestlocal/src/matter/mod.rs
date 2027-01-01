@@ -36,6 +36,8 @@ mod thermostat;
 mod thread;
 mod time_zone;
 pub mod timer;
+#[cfg(target_os = "linux")]
+mod udp;
 pub mod wake_patterns;
 mod water_heater;
 mod wifi;
@@ -690,16 +692,20 @@ fn matter_socket(address: std::net::SocketAddr) -> std::io::Result<async_io::Asy
 /// a firewall or the controller knows.
 #[cfg(target_os = "linux")]
 fn prefer_lasting_source(socket: &std::net::UdpSocket) -> std::io::Result<()> {
+    set_ipv6(socket, libc::IPV6_ADDR_PREFERENCES, libc::IPV6_PREFER_SRC_PUBLIC)
+}
+
+#[cfg(target_os = "linux")]
+fn set_ipv6(socket: &std::net::UdpSocket, option: libc::c_int, value: libc::c_int) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
-    let public = libc::IPV6_PREFER_SRC_PUBLIC;
-    // SAFETY: the option's value is an int, which `public` is.
+    // SAFETY: the option's value is an int, which `value` is.
     let result = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
             libc::IPPROTO_IPV6,
-            libc::IPV6_ADDR_PREFERENCES,
-            (&raw const public).cast(),
-            std::mem::size_of_val(&public) as libc::socklen_t,
+            option,
+            (&raw const value).cast(),
+            std::mem::size_of_val(&value) as libc::socklen_t,
         )
     };
     if result == 0 {
@@ -853,6 +859,8 @@ fn run_network<C: NetworkController>(
     let mut respond = pin!(responder.run::<4, 4>());
     let mut im_job = pin!(im.run());
     let socket = matter_socket(MATTER_SOCKET_BIND_ADDR)?;
+    #[cfg(target_os = "linux")]
+    let socket = udp::Socket::new(socket, settings.thread)?;
     let btp = rs_matter::transport::network::btp::Btp::new();
     let network = || {
         rs_matter::transport::network::ChainedNetwork::new(
