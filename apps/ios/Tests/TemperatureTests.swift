@@ -68,7 +68,7 @@ import Foundation
     home.restart()
     confirm(23)
     await Task.yield()
-    precondition(home.offline && !home.syncing && home.reading?.target == 21)
+    precondition(home.connecting && !home.syncing && home.reading?.target == 21)
     print("Temperature checks passed")
   }
 }

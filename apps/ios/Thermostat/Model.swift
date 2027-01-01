@@ -60,11 +60,23 @@ func degrees(_ value: Double?) -> String {
   var busy: Bool { blocking || syncing }
   var syncing: Bool { !desired.isEmpty }
   var message: String?
-  var offline = false
+  enum Reachability { case connecting, online, offline }
+  private var reachability = Reachability.connecting
+  var offline: Bool { reachability == .offline }
+  var connecting: Bool { connection != nil && reachability == .connecting }
+  var canControl: Bool { reachability == .online }
+  var connectionLabel: String {
+    switch reachability {
+    case .connecting: return "Connecting…"
+    case .offline: return "Offline"
+    case .online: return route?.remote == true ? "Cellular" : "Local"
+    }
+  }
   private var regularTarget: Double? = 20
 
   func preview() {
     demo = true
+    reachability = .online
     regularTarget = 20
     confirmed = .sample
   }
@@ -78,7 +90,7 @@ func degrees(_ value: Double?) -> String {
     connection = nil
     confirmed = nil
     demo = false
-    offline = false
+    reachability = .connecting
     message = nil
   }
 
@@ -108,6 +120,7 @@ func degrees(_ value: Double?) -> String {
       cached: connection.publicIP)
   }
   var status: String {
+    if link == .unavailable { return "No network connection. Check your Wi-Fi and try again." }
     if link == .cellular {
       if connection?.cellular != true {
         return "Cellular access is off. Enable it at home in Settings."
@@ -156,7 +169,7 @@ func degrees(_ value: Double?) -> String {
     }
     nextLookup = .distantPast
     lookupFailed = false
-    if connection != nil { offline = true }
+    if connection != nil { reachability = .connecting }
   }
 
   func enableCellular(_ enabled: Bool) {
@@ -172,10 +185,6 @@ func degrees(_ value: Double?) -> String {
 
   func refresh() async {
     guard let connection, !busy else { return }
-    guard let route else {
-      offline = true
-      return
-    }
     // A poll can finish after a write on the same connection. The revision
     // catches that race even when the network generation hasn't changed.
     let before = revision
@@ -183,16 +192,35 @@ func degrees(_ value: Double?) -> String {
     func valid() -> Bool {
       !Task.isCancelled && self.connection?.token == connection.token && generation == current
     }
+    // The path monitor can still be starting, or the thermostat waking up.
+    // Retry a fast initial failure once. A slow timeout already gave it time.
+    let retryAt = ContinuousClock.now + .milliseconds(1500)
+    func read() async throws -> Reading {
+      guard let route else { throw Problem.offline }
+      return try await request(connection, route, nil)
+    }
     do {
-      let state = try await request(connection, route, nil)
+      let state: Reading
+      do {
+        state = try await read()
+      } catch {
+        guard valid(), before == revision, connecting, ContinuousClock.now < retryAt,
+          (error as? Problem) != .access
+        else { throw error }
+        try await Task.sleep(until: retryAt, clock: .continuous)
+        guard valid(), before == revision else { return }
+        state = try await read()
+      }
       guard valid(), before == revision else { return }
       confirmed = state
-      offline = false
+      reachability = .online
     } catch {
-      if valid(), before == revision { offline = true }
+      if valid(), before == revision { reachability = .offline }
       return
     }
-    guard !route.remote, connection.cellular == true, Date() >= nextLookup else { return }
+    guard let route, !route.remote, connection.cellular == true, Date() >= nextLookup else {
+      return
+    }
     do {
       let address = try await Route.discover()
       guard valid() else { return }
@@ -221,7 +249,7 @@ func degrees(_ value: Double?) -> String {
   private var deadline = ContinuousClock.now
 
   func adjust(_ control: Temperature, to value: Double) {
-    guard !blocking, !offline, let state = reading else { return }
+    guard !blocking, canControl, let state = reading else { return }
     if control == .room {
       guard !state.eco, ["heat", "cool"].contains(state.mode), state.target != nil else { return }
     } else {
@@ -276,7 +304,7 @@ func degrees(_ value: Double?) -> String {
 
   private var revision = 0
   func change(_ key: String, _ value: String) {
-    guard !busy, !offline, var state = reading else { return }
+    guard !busy, canControl, var state = reading else { return }
     if demo {
       switch key {
       case "target":

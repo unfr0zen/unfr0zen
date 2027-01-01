@@ -32,7 +32,7 @@ struct Root: View {
                 description: Text(home.status))
               Button("Connection settings") { settings = true }
             } else {
-              ProgressView("Connecting…")
+              ProgressView("Connecting to thermostat…")
             }
           }.padding()
         } else {
@@ -61,7 +61,12 @@ struct Root: View {
         }
       }
       .safeAreaInset(edge: .bottom) {
-        if home.offline && home.reading != nil {
+        if home.connecting && home.reading != nil {
+          HStack {
+            ProgressView()
+            Text("Reconnecting…")
+          }.padding(8).background(frost, in: Capsule())
+        } else if home.offline && home.reading != nil {
           Label("Offline · Last readings", systemImage: "wifi.slash").padding(8).background(
             frost, in: Capsule())
         } else if home.blocking {
@@ -180,7 +185,7 @@ struct Root: View {
                   .accessibilityAddTraits(state.eco == away ? .isSelected : [])
               }
             }
-          }.padding(2).background(frost, in: Capsule()).disabled(home.busy || home.offline)
+          }.padding(2).background(frost, in: Capsule()).disabled(home.busy || !home.canControl)
           if state.eco {
             Text("Away uses Eco temperatures.").font(.footnote).foregroundStyle(.secondary)
           } else {

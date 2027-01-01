@@ -7,7 +7,7 @@ struct Controls: View {
   @Environment(\.colorScheme) private var scheme
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   private var heating: Bool {
-    !water && !home.offline && state.mode != "off" && state.action == "heating"
+    !water && home.canControl && state.mode != "off" && state.action == "heating"
   }
   private func glow(_ size: CGFloat) -> some View {
     let dark = scheme == .dark
@@ -160,7 +160,7 @@ struct Controls: View {
             }
           }.disabled(home.busy)
         }
-      }.disabled(home.blocking || home.offline).padding(14)
+      }.disabled(home.blocking || !home.canControl).padding(14)
     }
   }
   func tile(_ label: String, _ icon: String) -> some View {
@@ -201,7 +201,7 @@ struct SettingsView: View {
             info(
               "Connection",
               home.route?.remote == true ? "antenna.radiowaves.left.and.right" : "wifi",
-              home.offline ? "Offline" : home.route?.remote == true ? "Cellular" : "Local")
+              home.connectionLabel)
             Toggle(
               "Cellular access",
               isOn: Binding(
