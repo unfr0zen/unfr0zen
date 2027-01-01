@@ -26,6 +26,10 @@ const C2_PATH: &str = "/org/unfr0zen/matter/service/c2";
 const AD_PATH: &str = "/org/unfr0zen/matter/advertisement";
 /// The ATT MTU every LE link has.
 const MIN_MTU: u16 = 23;
+/// Matter's fast advertising, every 20 to 60 ms, in 0.625 ms units. BlueZ 5.47
+/// leaves the interval to the kernel, whose 1.28 s takes up most of the 10 s
+/// some commissioners give a connection.
+const ADVERTISING: [(&str, &str); 2] = [("adv_min_interval", "32"), ("adv_max_interval", "96")];
 const SERVICE_UUID: &str = "0000fff6-0000-1000-8000-00805f9b34fb";
 const C1_UUID: &str = "18ee2ef5-263d-4559-959f-4f9c429f9d11";
 const C2_UUID: &str = "18ee2ef5-263d-4559-959f-4f9c429f9d12";
@@ -214,6 +218,12 @@ async fn register(matter: &Matter<'_>, comm: &BasicCommData, serial: &str) -> Re
     let adapter_proxy =
         zbus::Proxy::new(&bus, "org.bluez", adapter.clone(), "org.bluez.Adapter1").await.map_err(|e| e.to_string())?;
     adapter_proxy.set_property("Powered", true).await.map_err(|e| e.to_string())?;
+    let controller = adapter.as_str().trim_start_matches("/org/bluez/");
+    for (interval, value) in ADVERTISING {
+        if let Err(e) = std::fs::write(format!("/sys/kernel/debug/bluetooth/{controller}/{interval}"), value) {
+            crate::logf!("matter BLE: {interval}: {e}");
+        }
+    }
     // A BlueZ that starts again does not know what this registers below.
     let owners = adapter_proxy.receive_owner_changed().await.map_err(|e| e.to_string())?;
     let (sender, events) = async_channel::bounded(8);
