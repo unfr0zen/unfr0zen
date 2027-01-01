@@ -117,6 +117,8 @@ pub struct Settings {
     pub storage: PathBuf,
     /// Enables Thread network commissioning and SRP alongside Wi-Fi discovery.
     pub thread: bool,
+    /// nlclient's settings file, whose wiring decides the unit's role on its Thread network.
+    pub wiring: PathBuf,
 }
 
 /// A passcode Matter accepts: 1 to 99999998, none of the trivial ones.
@@ -304,6 +306,9 @@ const SUBSCRIPTION_MAX_INTERVAL: u16 = 60 * 60;
 /// How long after a start the controllers with a subscription are waited for.
 const RESUME_LIMIT: Duration = Duration::from_secs(SUBSCRIPTION_MAX_INTERVAL as u64 - 5 * 60);
 
+/// The longest message and its answer take about 0.6 s over Thread, in milliseconds here.
+const THREAD_ROUND_TRIP: u32 = 1000;
+
 /// The first wait before Matter starts again after stopping, doubled on
 /// each stop in a row up to the last.
 const RESTART_WAIT: Duration = Duration::from_secs(30);
@@ -456,7 +461,8 @@ fn run(
     alarm: Option<&crate::system::wake::Alarm>,
 ) -> Result<bool, Error> {
     if settings.thread {
-        run_network(settings, nest, changes, alarm, thread::ThreadNetworks::new(), thread::Controller::default())
+        let controller = thread::Controller::new(crate::zigbee::role::wanted(&settings.wiring));
+        run_network(settings, nest, changes, alarm, thread::ThreadNetworks::new(), controller)
     } else {
         run_network(settings, nest, changes, alarm, wifi::WifiNetworks::new(), wifi::Controller::default())
     }
@@ -713,6 +719,11 @@ fn prepare_storage(path: &Path) -> std::io::Result<()> {
 trait NetworkController {
     type Store: Networks;
 
+    /// Whether the unit is a sleepy end device on its network.
+    fn sleepy(&self) -> bool {
+        false
+    }
+
     fn root<'a>(
         &'a self,
         matter: &'a Matter<'a>,
@@ -746,6 +757,11 @@ fn run_network<C: NetworkController>(
         // Changes are reported as they happen; a sleeping unit keeps alive no more than it must.
         min_subscription_max_interval_secs: SUBSCRIPTION_MAX_INTERVAL,
         max_subscription_max_interval_secs: SUBSCRIPTION_MAX_INTERVAL,
+        // How long a controller waits for an answer before it sends again, the unit idle and active: a sleepy end
+        // device's radio asks for what has come every 4 s or 250 ms (platform/common/radio/thread/rcp.c), and then
+        // wakes the unit.
+        sii: controller.sleepy().then_some(6000),
+        sai: controller.sleepy().then_some(THREAD_ROUND_TRIP),
         ..BasicInfoConfig::new()
     }));
     let comm = BasicCommData {
@@ -755,6 +771,10 @@ fn run_network<C: NetworkController>(
         discriminator: settings.discriminator,
     };
     let matter = Matter::new(info, comm.clone().into(), attestation, MATTER_PORT);
+    if settings.thread {
+        // Sent again before its answer can be there, a message would only hold the next one up.
+        matter.transport().set_icd_fast_poll_interval(THREAD_ROUND_TRIP);
+    }
     prepare_storage(&settings.storage).map_err(|_| ErrorCode::StdIoError)?;
     let kv = matter.kv(DirKvBlobStore::new(settings.storage.clone()));
     matter.startup(&kv)?;

@@ -490,6 +490,7 @@ async fn run(config: flags::Config) {
             discriminator: config.matter_discriminator,
             storage: config.matter_store.clone().into(),
             thread: config.matter_thread,
+            wiring: config.settings.clone().into(),
         };
         matter::start(settings, bridge);
     }

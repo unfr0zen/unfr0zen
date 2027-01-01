@@ -1,9 +1,9 @@
-//! The unit's role on its Zigbee network, chosen when it joins. A router's
-//! receiver never turns off, a steady draw that a thermostat powering itself
-//! by power stealing (R wired, no C wire: a trickle through the equipment's
-//! control circuit, the battery covering the rest) cannot afford. Wired so,
-//! it joins as a sleepy end device instead, its receiver and the radio's
-//! processor off between polls of its parent; otherwise as a router.
+//! The unit's role on its Zigbee or Thread network, chosen when it joins. A
+//! router's receiver never turns off, a steady draw that a thermostat powering
+//! itself by power stealing (R wired, no C wire: a trickle through the
+//! equipment's control circuit, the battery covering the rest) cannot afford.
+//! Wired so, it joins as a sleepy end device instead, its receiver and the
+//! radio's processor off between polls of its parent; otherwise as a router.
 
 use std::fmt;
 use std::path::Path;

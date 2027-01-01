@@ -43,7 +43,8 @@ with the Zigbee NCP in `../runtime.c`.
 The `thread-rcp` binary (`crates/nestlocal/src/bin/thread-rcp.rs`) carries HDLC
 bytes over Nest's existing SPI wiring and exposes a pseudo-terminal. `ot-daemon`
 runs the Thread stack on Linux and creates `thread0`, a 1280-byte-MTU IPv6 TUN
-interface. `ot-ctl -I thread0` controls that instance. The installed service uses full-device router mode (`mode rdn`).
+interface. `ot-ctl -I thread0` controls that instance. nestlocal joins the network as a router (`mode rdn`), or
+wired with R and no C wire as a [sleepy end device](#sleepy-end-device) (`mode -`).
 The Linux host uses OpenThread's Thread 1.3 profile with SRP enabled. The RCP
 provides software transmit security and timed transmission, using the EM3581's
 24 MHz DWT cycle counter for its microsecond clock. Certification and sleepy-end-
@@ -223,12 +224,9 @@ independent.
 
 ## Matter transport
 
-With `thread0` up and a child attached, provide a Linux IPv6 route through it to
-the controller's network. On a unit with no existing IPv6 default route:
-
-```sh
-ip -6 route add default dev thread0
-```
+nestlocal brings `thread0` up when Matter has a Thread network, and gives Linux
+its addresses and an IPv6 default route with metric 2048, after Wi-Fi's. Without
+a network the interface is down and the radio in deep sleep.
 
 Run the built nestlocal with its usual settings plus `-matter-thread`. Stop the
 existing instance and prevent its supervisor from restarting it first. This

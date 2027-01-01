@@ -1,6 +1,7 @@
 //! Matter DNS-SD registration through a dedicated OpenThread daemon on thread0.
 //! The radio, dataset, interface and IPv6 routes are managed by the launcher.
 
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
 use rs_matter::{
@@ -112,27 +113,37 @@ fn obsolete_services<'a>(listing: &'a str, wanted: &[Service]) -> Vec<(&'a str, 
 }
 
 /// IPv6 addresses the Thread stack owns and can advertise through SRP.
-fn thread_addresses(listing: &str) -> Vec<std::net::Ipv6Addr> {
+fn thread_addresses(listing: &str) -> Vec<Ipv6Addr> {
     listing
         .lines()
-        .filter_map(|line| line.trim().trim_start_matches("> ").parse::<std::net::Ipv6Addr>().ok())
+        .filter_map(|line| line.trim().trim_start_matches("> ").parse::<Ipv6Addr>().ok())
         .filter(|address| !address.is_unspecified() && !address.is_multicast() && !address.is_unicast_link_local())
         .collect()
 }
 
+/// Whether the kernel's IPv6 routes, as in /proc/net/ipv6_route, have a default one over Thread.
+fn routed(routes: &str) -> bool {
+    let default = format!("{:032} 00 ", 0);
+    routes.lines().any(|route| route.starts_with(&default) && route.ends_with(" thread0"))
+}
+
+fn ip(args: &[&str]) -> std::io::Result<()> {
+    let status = std::process::Command::new("ip").arg("-6").args(args).args(["dev", "thread0"]).status()?;
+    status.success().then_some(()).ok_or_else(|| std::io::Error::other(format!("ip -6 {args:?} failed")))
+}
+
+/// Gives Linux the Thread stack's addresses, and a default route after Wi-Fi's:
+/// both go as the interface does (thread.rs's clear_dataset).
 async fn sync_addresses() -> std::io::Result<()> {
-    let listing = command("ipaddr").await?;
+    let addresses = thread_addresses(&command("ipaddr").await?);
     let local = if_addrs::get_if_addrs()?;
-    for address in thread_addresses(&listing) {
-        if local.iter().any(|iface| iface.name == "thread0" && iface.ip() == std::net::IpAddr::V6(address)) {
-            continue;
+    for address in &addresses {
+        if !local.iter().any(|iface| iface.name == "thread0" && iface.ip() == IpAddr::V6(*address)) {
+            ip(&["addr", "add", &format!("{address}/128")])?;
         }
-        let status = std::process::Command::new("ip")
-            .args(["-6", "addr", "add", &format!("{address}/128"), "dev", "thread0"])
-            .status()?;
-        if !status.success() {
-            return Err(std::io::Error::other("cannot assign Thread address to Linux"));
-        }
+    }
+    if !addresses.is_empty() && !routed(&std::fs::read_to_string("/proc/net/ipv6_route")?) {
+        ip(&["route", "add", "default", "metric", "2048"])?;
     }
     Ok(())
 }
@@ -203,6 +214,17 @@ mod tests {
             thread_addresses("> fd00::1234\r\nfe80::1\r\nff03::1\r\n::\r\nDone\r\n"),
             vec!["fd00::1234".parse::<std::net::Ipv6Addr>().unwrap()]
         );
+    }
+
+    #[test]
+    fn only_a_default_route_over_thread_counts() {
+        let zero = "0".repeat(32);
+        let route = |destination: &str, prefix: &str, iface: &str| {
+            format!("{destination} {prefix} {zero} 00 {zero} 00000800 00000000 00000000 00000001 {iface:>8}\n")
+        };
+        let others = route(&zero, "00", "wlan0") + &route("fd000000000000000000000000000001", "80", "thread0");
+        assert!(!routed(&others));
+        assert!(routed(&(others + &route(&zero, "00", "thread0"))));
     }
 
     #[test]

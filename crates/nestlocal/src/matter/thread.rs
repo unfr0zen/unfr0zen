@@ -1,7 +1,8 @@
 //! Matter's Thread network controller, backed by the dedicated OpenThread CLI socket.
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use embassy_futures::select::{select, Either};
 use rs_matter::dm::clusters::net_comm::{
     NetCtl, NetCtlError, NetCtlStatus, NetworkCommissioningStatusEnum, NetworkCommissioningStatusMap as _,
     NetworkScanInfo, NetworkType, ThreadCapabilitiesBitmap, WirelessCreds,
@@ -13,6 +14,8 @@ use rs_matter::error::{Error, ErrorCode};
 use rs_matter::dm::networks::wireless::{Thread, WirelessNetwork, WirelessNetworks};
 use rs_matter::tlv::{FromTLV, ToTLV};
 use rs_matter::utils::init::{init, Init, IntoFallibleInit};
+
+use crate::zigbee::role::Role;
 
 #[path = "thread_diag.rs"]
 mod diagnostics;
@@ -60,25 +63,43 @@ struct Status {
 pub struct Controller {
     status: Mutex<Status>,
     socket: std::path::PathBuf,
-}
-impl Default for Controller {
-    fn default() -> Self {
-        Self { status: Mutex::default(), socket: "/run/openthread-thread0.sock".into() }
-    }
+    role: Role,
 }
 impl Controller {
+    pub fn new(role: Role) -> Self {
+        Self { status: Mutex::default(), socket: "/run/openthread-thread0.sock".into(), role }
+    }
     async fn command(&self, line: &str) -> std::io::Result<String> {
         super::srp::command_to(&self.socket, line).await
     }
     async fn attached(&self) -> Result<bool, Error> {
-        let state = self.command("state").await.map_err(io_error)?;
-        Ok(matches!(response_value(&state), Some("child" | "router" | "leader")))
+        self.command("state").await.map(|state| attached(&state)).map_err(io_error)
     }
 }
 
-/// Remove the radio's active credentials when Matter has no configured network.
+/// Whether the daemon's `state` is that of a unit on a network.
+pub fn attached(state: &str) -> bool {
+    matches!(response_value(state), Some("child" | "router" | "leader"))
+}
+
+/// The daemon's link mode for a role, and what else a sleepy end device needs:
+/// its radio polls the parent by itself (platform/common/radio/thread/rcp.c),
+/// so the daemon, which each poll of its own wakes the unit for, polls once an
+/// hour. It asks the parent whether it still has the unit after half an hour
+/// without a word, in place of the parent telling it every two minutes.
+fn link(role: Role) -> (&'static str, &'static [&'static str]) {
+    match role {
+        Role::Router => ("rdn", &[]),
+        Role::SleepyEndDevice => {
+            ("-", &["childtimeout 3600", "childsupervision interval 0", "childsupervision checktimeout 1800"])
+        }
+    }
+}
+
+/// Remove the radio's active credentials when Matter has no configured network. While the interface is up,
+/// the radio's receiver is on.
 pub async fn clear_dataset() -> Result<(), Error> {
-    for line in ["thread stop", "dataset clear", "dataset commit active"] {
+    for line in ["thread stop", "ifconfig down", "dataset clear", "dataset commit active"] {
         super::srp::command(line).await.map_err(io_error)?;
     }
     Ok(())
@@ -138,7 +159,12 @@ impl NetCtl for Controller {
     }
 
     fn supported_thread_features(&self) -> ThreadCapabilitiesBitmap {
-        ThreadCapabilitiesBitmap::IS_FULL_THREAD_DEVICE | ThreadCapabilitiesBitmap::IS_ROUTER_CAPABLE
+        match self.role {
+            Role::Router => {
+                ThreadCapabilitiesBitmap::IS_FULL_THREAD_DEVICE | ThreadCapabilitiesBitmap::IS_ROUTER_CAPABLE
+            }
+            Role::SleepyEndDevice => ThreadCapabilitiesBitmap::IS_SLEEPY_END_DEVICE_CAPABLE,
+        }
     }
 
     async fn scan<F>(&self, network: Option<&[u8]>, mut f: F) -> Result<(), NetCtlError>
@@ -173,25 +199,33 @@ impl NetCtl for Controller {
         };
         let id = dataset_id(dataset_tlv)?;
         let hex: String = dataset_tlv.iter().map(|byte| format!("{byte:02x}")).collect();
-        let result = async {
+        let (mode, rest) = link(self.role);
+        let join = async {
             let current = self.command("dataset active -x").await.ok();
-            if current.as_deref().and_then(response_value) != Some(hex.as_str()) || !self.attached().await? {
+            let current_mode = self.command("mode").await.map_err(io_error)?;
+            if current.as_deref().and_then(response_value) != Some(hex.as_str())
+                || response_value(&current_mode) != Some(mode)
+                || !self.attached().await?
+            {
                 self.command("thread stop").await.map_err(io_error)?;
                 self.command(&format!("dataset set active {hex}")).await.map_err(io_error)?;
-                self.command("mode rdn").await.map_err(io_error)?;
+                self.command(&format!("mode {mode}")).await.map_err(io_error)?;
+                for line in rest {
+                    self.command(line).await.map_err(io_error)?;
+                }
                 self.command("ifconfig up").await.map_err(io_error)?;
                 self.command("thread start").await.map_err(io_error)?;
             }
-            let deadline = Instant::now() + Duration::from_secs(25);
-            while Instant::now() < deadline {
-                if self.attached().await? {
-                    return Ok(());
-                }
+            while !self.attached().await? {
                 async_io::Timer::after(Duration::from_millis(250)).await;
             }
-            Err(NetCtlError::NetworkNotFound)
-        }
-        .await;
+            Ok(())
+        };
+        // The cluster gives a connection 30 s.
+        let result = match select(join, async_io::Timer::after(Duration::from_secs(25))).await {
+            Either::First(result) => result,
+            Either::Second(_) => Err(NetCtlError::NetworkNotFound),
+        };
         let mut status = self.status.lock().unwrap();
         status.connected = result.is_ok();
         status.id = Some(id);
@@ -261,6 +295,10 @@ impl WirelessDiag for Controller {
 impl super::NetworkController for Controller {
     type Store = ThreadNetworks;
 
+    fn sleepy(&self) -> bool {
+        self.role == Role::SleepyEndDevice
+    }
+
     fn root<'a>(
         &'a self,
         matter: &'a rs_matter::Matter<'a>,
@@ -313,11 +351,16 @@ mod tests {
 
     #[cfg(unix)]
     pub(super) fn mock_cli(script: Vec<(String, String)>) -> (Controller, std::thread::JoinHandle<()>) {
+        mock_cli_as(Role::Router, script)
+    }
+
+    #[cfg(unix)]
+    fn mock_cli_as(role: Role, script: Vec<(String, String)>) -> (Controller, std::thread::JoinHandle<()>) {
         use std::io::{BufRead, Write};
         use std::os::unix::net::UnixListener;
         let path = std::env::temp_dir().join(format!("thread-cli-{:x}.sock", rand::random::<u64>()));
         let listener = UnixListener::bind(&path).unwrap();
-        let controller = Controller { socket: path.clone(), ..Controller::default() };
+        let controller = Controller { socket: path.clone(), ..Controller::new(role) };
         let server = std::thread::spawn(move || {
             for (request, response) in script {
                 let (mut socket, _) = listener.accept().unwrap();
@@ -338,6 +381,7 @@ mod tests {
         let hex: String = dataset.iter().map(|byte| format!("{byte:02x}")).collect();
         let script = vec![
             ("dataset active -x".into(), "Error 23: NotFound\r\n".into()),
+            ("mode".into(), "rdn\r\nDone\r\n".into()),
             ("thread stop".into(), "Done\r\n".into()),
             (format!("dataset set active {hex}"), "Done\r\n".into()),
             ("mode rdn".into(), "Done\r\n".into()),
@@ -359,10 +403,46 @@ mod tests {
         let hex: String = dataset.iter().map(|byte| format!("{byte:02x}")).collect();
         let (controller, server) = mock_cli(vec![
             ("dataset active -x".into(), format!("{hex}\r\nDone\r\n")),
+            ("mode".into(), "rdn\r\nDone\r\n".into()),
             ("state".into(), "child\r\nDone\r\n".into()),
             ("state".into(), "child\r\nDone\r\n".into()),
         ]);
         futures_lite::future::block_on(controller.connect(&WirelessCreds::Thread { dataset_tlv: &dataset })).unwrap();
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unit_without_a_c_wire_joins_again_as_a_sleepy_end_device() {
+        let dataset = dataset();
+        let hex: String = dataset.iter().map(|byte| format!("{byte:02x}")).collect();
+        let done = |line: &str| (line.to_string(), "Done\r\n".to_string());
+        let (controller, server) = mock_cli_as(
+            Role::SleepyEndDevice,
+            vec![
+                ("dataset active -x".into(), format!("{hex}\r\nDone\r\n")),
+                ("mode".into(), "rdn\r\nDone\r\n".into()),
+                done("thread stop"),
+                done(&format!("dataset set active {hex}")),
+                done("mode -"),
+                done("childtimeout 3600"),
+                done("childsupervision interval 0"),
+                done("childsupervision checktimeout 1800"),
+                done("ifconfig up"),
+                done("thread start"),
+                ("state".into(), "child\r\nDone\r\n".into()),
+                // Again, as it is: nothing to do.
+                ("dataset active -x".into(), format!("{hex}\r\nDone\r\n")),
+                ("mode".into(), "> -\r\nDone\r\n".into()),
+                ("state".into(), "child\r\nDone\r\n".into()),
+                ("state".into(), "child\r\nDone\r\n".into()),
+            ],
+        );
+        for _ in 0..2 {
+            futures_lite::future::block_on(controller.connect(&WirelessCreds::Thread { dataset_tlv: &dataset }))
+                .unwrap();
+        }
+        assert_eq!(controller.supported_thread_features(), ThreadCapabilitiesBitmap::IS_SLEEPY_END_DEVICE_CAPABLE);
         server.join().unwrap();
     }
 
@@ -373,6 +453,7 @@ mod tests {
         let hex: String = dataset.iter().map(|byte| format!("{byte:02x}")).collect();
         let (controller, server) = mock_cli(vec![
             ("dataset active -x".into(), "Error 23: NotFound\r\n".into()),
+            ("mode".into(), "rdn\r\nDone\r\n".into()),
             ("thread stop".into(), "Done\r\n".into()),
             (format!("dataset set active {hex}"), "Error 7: InvalidArgs\r\n".into()),
         ]);

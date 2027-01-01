@@ -18,8 +18,20 @@ void otCliOutputFormat(const char *fmt, ...) {
 void otCliInit(otInstance *, otCliOutputCallback, void *) {}
 otError otCliSetUserCommands(const otCliCommand *, uint8_t, void *) { return OT_ERROR_NONE; }
 void otCliAppendResult(otError) {}
-otError otThreadDiscover(otInstance *, uint32_t, uint16_t, bool, bool, otHandleActiveScanResult, void *) {
+static bool interface_up;
+bool otIp6IsEnabled(otInstance *) { return interface_up; }
+otError otIp6SetEnabled(otInstance *, bool up) {
+    interface_up = up;
     return OT_ERROR_NONE;
+}
+static otError scan_error;
+static otHandleActiveScanResult scan_result;
+static void *scan_context;
+otError otThreadDiscover(otInstance *, uint32_t, uint16_t, bool, bool, otHandleActiveScanResult result, void *context) {
+    assert(interface_up);
+    scan_result = result;
+    scan_context = context;
+    return scan_error;
 }
 otDeviceRole otThreadGetDeviceRole(otInstance *) { return OT_DEVICE_ROLE_ROUTER; }
 otLinkModeConfig otThreadGetLinkMode(otInstance *) { return {true, true, true}; }
@@ -108,4 +120,20 @@ int main() {
     assert(output.find("\"role\":5,\"channel\":20") != std::string::npos);
     assert(output.find("\"1122334455667788\",22528,22,22,1,3,2,9,1,1") != std::string::npos);
     fputs(output.c_str(), stdout);
+    /* A scan leaves the interface as it was. */
+    char unit;
+    for (bool up : {false, true}) {
+        for (otError error : {OT_ERROR_NONE, OT_ERROR_BUSY}) {
+            interface_up = up;
+            scan_error = error;
+            otError result = discover(&unit, 0, nullptr);
+            if (error == OT_ERROR_NONE) {
+                assert(result == OT_ERROR_PENDING && interface_up);
+                scan_result(nullptr, scan_context);
+            } else {
+                assert(result == error);
+            }
+            assert(interface_up == up);
+        }
+    }
 }

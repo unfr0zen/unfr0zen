@@ -87,10 +87,7 @@ case "${1:-}" in
             [ "$count" -lt 10 ] || exit 1
             sleep 1
         done
-        "$BIN/ot-ctl" -I thread0 mode rdn >/dev/null
-        "$BIN/ot-ctl" -I thread0 ifconfig up >/dev/null
-        ip -6 route replace default dev thread0 metric 2048
-        # Matter supplies the dataset through Network Commissioning.
+        # The rest is nestlocal's: Matter's dataset, the interface, its addresses and the route.
         trap - EXIT
         ;;
     stop) stop ;;
