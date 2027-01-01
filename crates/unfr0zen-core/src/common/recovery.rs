@@ -742,6 +742,9 @@ pub(crate) mod tests {
         pub(crate) worn: BTreeMap<u32, (Wear, usize)>,
         /// The blocks marked bad.
         pub(crate) marked: BTreeSet<u32>,
+        /// Those of them without a mark of their own, or erased with it: a new
+        /// bad block table leaves them out.
+        pub(crate) markless: BTreeSet<u32>,
         /// `nand markbad` fails.
         pub(crate) unmarkable: bool,
         /// The onyx recovery found no ECC layout that reads the UBI partition.
@@ -982,6 +985,19 @@ pub(crate) mod tests {
                     self.nand.retain(|block, _| !(at..at + size).contains(block) || worn == Some(*block));
                     let failure = if worn.is_some() { "\nnand0: MTD Erase failure: -5\n" } else { "" };
                     format!("\nNAND erase: device 0 offset {offset}, size {length}\n{failure}\nOK\n")
+                }
+                ["nand", "bad"] => {
+                    let list: String = self.marked.iter().map(|block| format!("  {block:08x}\n")).collect();
+                    format!("\nDevice 0 bad blocks:\n{list}")
+                }
+                ["nand", "scrub", "-y", offset, length] => {
+                    let blocks = hex(offset)..hex(offset) + hex(length);
+                    if blocks.end == crate::diamond3::nand::NAND_SIZE {
+                        self.marked.retain(|block| !self.markless.contains(block));
+                    }
+                    self.markless.extend(blocks.clone().step_by(0x2_0000));
+                    self.nand.retain(|block, _| !blocks.contains(block));
+                    format!("\nNAND scrub: device 0 offset {offset}, size {length}\n\nOK\n")
                 }
                 ["nand", "markbad", offset] if self.unmarkable => {
                     format!("block {:#010x} NOT marked as bad! ERROR -5\n", hex(offset))

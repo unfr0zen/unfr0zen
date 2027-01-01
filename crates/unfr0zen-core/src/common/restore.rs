@@ -19,6 +19,9 @@ use crate::{device, Result};
 
 /// The bad blocks the chip may have in its life, of its 4096.
 pub const MOST_BAD: usize = 80;
+/// The blocks that may fail in one restore. Wear takes them one at a time:
+/// more are the fault of the writes, which marks would outlast.
+const MOST_FAILED: usize = 4;
 /// The blocks UBI reserves besides the volumes': two for the volume table,
 /// one each for wear levelling and for atomic changes.
 const UBI_OVERHEAD: usize = 4;
@@ -44,6 +47,8 @@ pub struct Restore<'a> {
     /// The UBI blocks written elsewhere: (from, to).
     moves: Vec<(u32, u32)>,
     room: usize,
+    /// How many blocks failed in this restore.
+    failed: usize,
 }
 
 fn within(block: u32, (offset, size): (u32, u32)) -> bool {
@@ -82,7 +87,8 @@ impl<'a> Restore<'a> {
         }
         // UBI refuses to attach with fewer good blocks than its volumes reserve.
         let room = reserved.map_or(MOST_BAD, |reserved| kinds.len().saturating_sub(reserved + UBI_OVERHEAD));
-        let mut restore = Restore { image, copies, damaged, bad: Vec::new(), kinds, moves: Vec::new(), room };
+        let mut restore =
+            Restore { image, copies, damaged, bad: Vec::new(), kinds, moves: Vec::new(), room, failed: 0 };
         (restore.kinds, restore.moves) = restore.around(&bad)?;
         restore.bad = bad;
         Ok(restore)
@@ -181,8 +187,14 @@ impl<'a> Restore<'a> {
         let mut found = board.write_nand(offset, data, &self.bad)?;
         while !found.is_empty() {
             let before = self.moves.clone();
-            // Planned before anything is recorded: a fault that is not the
-            // blocks' own fails more of them than the image has room for.
+            self.failed += found.len();
+            if self.failed > MOST_FAILED {
+                return device(format!(
+                    "{} blocks failed in this restore, too many to be worn out; stopped without marking {found:#x?} bad",
+                    self.failed
+                ));
+            }
+            // Planned before anything is recorded.
             let (kinds, moves) = self.around(&found)?;
             for &block in &found {
                 log::warn!("NAND block {block:#x} fails to erase or to hold data; marking it bad");
@@ -337,8 +349,22 @@ mod tests {
         let (mut board, unit) = board_for(worn(&all), Device::Onyx);
         let mut restore = Restore::plan(&image, &COPIES, &[], vec![]).unwrap();
         let error = restore.write(&mut board, BOOT_SIZE, 100 * BLOCK).unwrap_err().to_string();
-        assert!(error.contains("room for 80"), "{error}");
+        assert!(error.starts_with("100 blocks failed in this restore"), "{error}");
         assert!(unit.borrow().marked.is_empty());
+    }
+
+    #[test]
+    fn a_restore_marks_few_blocks_over_all_its_chunks() {
+        let image = image(50);
+        let some: Vec<(u32, Wear)> = (0..5).map(|i| (ubi(8 * i + 3), Wear::Program)).collect();
+        let (mut board, unit) = board_for(worn(&some), Device::Onyx);
+        let mut restore = Restore::plan(&image, &COPIES, &[], vec![]).unwrap();
+        for i in 0..4 {
+            restore.write(&mut board, ubi(8 * i), 8 * BLOCK).unwrap();
+        }
+        let error = restore.write(&mut board, ubi(32), 8 * BLOCK).unwrap_err().to_string();
+        assert!(error.starts_with("5 blocks failed in this restore"), "{error}");
+        assert_eq!(unit.borrow().marked, some[..4].iter().map(|&(block, _)| block).collect());
     }
 
     #[test]

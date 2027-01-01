@@ -387,6 +387,29 @@ impl<S: Serial, F: Fastboot> Recovery<S, F> {
         Ok(())
     }
 
+    /// Erases `blocks` and their bad marks, and returns the blocks bad after
+    /// it. A mark is in the block and in the chip's bad block table, which
+    /// U-Boot makes anew from the blocks' own once it is erased: one that the
+    /// table alone held is put back.
+    pub fn unmark_bad(&mut self, blocks: &[u32]) -> Result<Vec<u32>> {
+        let before = self.bad_blocks()?;
+        for (offset, size) in blocks.iter().map(|&block| (block, BLOCK)).chain([(NAND_SIZE - BBT_AREA, BBT_AREA)]) {
+            let response = self.console.command(&format!("nand scrub -y {offset:#x} {size:#x}"), seconds(60))?;
+            if !response.contains("OK") {
+                return device(format!("nand scrub at {offset:#x} failed: {}", response.trim()));
+            }
+        }
+        let mut bad = self.bad_blocks()?;
+        for block in before {
+            if !blocks.contains(&block) && !bad.contains(&block) {
+                self.mark_bad(block)?;
+                bad.push(block);
+            }
+        }
+        bad.sort_unstable();
+        Ok(bad)
+    }
+
     /// The U-Boot copies the FCB in NAND names, or None without a valid FCB.
     pub fn fcb_firmware(&mut self) -> Result<Option<Vec<(u32, u32)>>> {
         let response = self.console.command_allow_failure("nandbcb dump 0", seconds(60))?;
@@ -564,6 +587,16 @@ mod tests {
             unit.borrow_mut().unmarkable = true;
             assert!(board.mark_bad(BOOT_SIZE + BLOCK).unwrap_err().to_string().contains("could not be marked bad"));
         }
+    }
+
+    #[test]
+    fn cleared_blocks_are_good_again_and_the_others_stay_bad() {
+        let block = |i: u32| BOOT_SIZE + i * BLOCK;
+        // Only the table holds the mark of block 3.
+        let marked = [block(1), block(2), block(3), block(4)].into();
+        let (mut board, unit) = board(Unit { marked, markless: [block(3)].into(), ..Unit::default() });
+        assert_eq!(board.unmark_bad(&[block(1), block(4)]).unwrap(), [block(2), block(3)]);
+        assert_eq!(unit.borrow().marked, [block(2), block(3)].into());
     }
 
     #[test]
