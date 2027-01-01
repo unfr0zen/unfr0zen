@@ -25,19 +25,21 @@
 //! This chip's bad blocks are skipped, those that fail under the restore
 //! marked bad first, and what the image holds there goes elsewhere or is done
 //! without: `unfr0zen_core::common::restore`. A verify then finds the moved
-//! blocks differ.
+//! blocks differ. On the Thermostat E an image that does not fit around the
+//! chip's bad blocks has those its list does not name, marked since the backup,
+//! cleared and used again.
 
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
-use unfr0zen_core::common::restore::{Restore, MOST_BAD};
+use unfr0zen_core::common::restore::{ReadImage, Restore, MOST_BAD};
 pub use unfr0zen_core::diamond3::nand::NAND_SIZE;
 use unfr0zen_core::diamond3::nand::{
     chunks_with_limit, fcb_matches, image_firmware, restore_chunks, BBT_AREA, BLOCK, BOOT_CONTROL, BOOT_SIZE,
 };
 use unfr0zen_core::shell::sha256_hex;
-use unfr0zen_core::Result;
+use unfr0zen_core::{Device, Result};
 
 use crate::common::recovery::{connect_recovery, find_unit, reach_recovery, report_silicon, start_firmware, Board};
 use crate::common::usb::Target;
@@ -300,6 +302,34 @@ fn table_blocks() -> impl Iterator<Item = u32> {
     (NAND_SIZE - BBT_AREA..NAND_SIZE).step_by(BLOCK as usize)
 }
 
+/// The blocks of `bad` marked since the backup whose list is `listed`.
+fn marked_since(bad: &[u32], listed: &[u32]) -> Vec<u32> {
+    bad.iter().copied().filter(|block| !listed.contains(block) && !table_blocks().any(|own| own == *block)).collect()
+}
+
+/// The restore around the chip's `bad` blocks. When the image does not fit
+/// around them, the one without those marked since the backup, and these, to
+/// clear first. The gen 3 has none to clear: its recovery never makes the
+/// chip's bad block table anew.
+fn plan<'a>(
+    read: &'a ReadImage<'a>,
+    copies: &'a [(u32, u32)],
+    list: Option<&'a [u32]>,
+    bad: &[u32],
+    device: Device,
+) -> Result<(Restore<'a>, Vec<u32>)> {
+    let listed = list.unwrap_or_default();
+    match Restore::plan(read, copies, listed, bad.to_vec()) {
+        Err(error) if device == Device::Onyx && list.is_some() => {
+            log::warn!("The image does not fit around the bad blocks {bad:#x?}: {error}");
+            let since = marked_since(bad, listed);
+            let kept = bad.iter().copied().filter(|block| !since.contains(block)).collect();
+            Ok((Restore::plan(read, copies, listed, kept)?, since))
+        }
+        plan => Ok((plan?, Vec::new())),
+    }
+}
+
 /// The blocks a verify leaves out: those the image's list names, and the
 /// chip's bad block table, which changes as blocks go bad.
 fn left_out(image: &Path) -> Result<Vec<u32>> {
@@ -393,9 +423,10 @@ fn restore(
     let end = ranges.last().map_or(start, |(offset, size)| offset + size);
     let chunks = chunks_with_limit(start, end, unit.board.buffer_capacity().min(0x400_0000) as u32);
     let (start, end) = (chunks[0].0, chunks.last().map_or(0, |c| c.0 + c.1));
-    let listed = read_bad_blocks(&bad_blocks_path(image))?.unwrap_or_default();
+    let list = read_bad_blocks(&bad_blocks_path(image))?;
+    let listed = list.as_deref().unwrap_or_default();
     let read = |offset: u32, size: usize| read_at(image, offset.into(), size);
-    let mut plan = Restore::plan(&read, copies, &listed, unit.bad.clone())?;
+    let (mut plan, since) = plan(&read, copies, list.as_deref(), &unit.bad, unit.board.device())?;
     let moved = match plan.moves() {
         [] => String::new(),
         moves => {
@@ -403,7 +434,7 @@ fn restore(
             format!(". {} UBI blocks fall on this chip's bad blocks and are written to free ones instead", moves.len())
         }
     };
-    let lost_before = plan.lost_copy();
+    let mut lost_before = plan.lost_copy();
     let lost = lost_before.map_or_else(String::new, |copy| {
         format!(". The U-Boot copy at {copy:#x} falls on a bad block; the unit is left with the other one")
     });
@@ -413,11 +444,24 @@ fn restore(
         _ if !warning.is_empty() => String::new(),
         count => format!(". {count} blocks had uncorrectable pages when this backup was taken; they are written as read, any damage included"),
     };
+    let cleared = match since.len() {
+        0 => String::new(),
+        count => format!(
+            ". The image does not fit around this chip's bad blocks, so the {count} marked since the backup are cleared \
+             and used again. Continue only if the backup is this thermostat's own"
+        ),
+    };
     if !confirm(&format!(
-        "{warning}Erase and write NAND {start:#x}-{end:#x} from {}{moved}{lost}{damage}",
+        "{warning}Erase and write NAND {start:#x}-{end:#x} from {}{moved}{lost}{damage}{cleared}",
         image.display()
     )) {
         return Err(failure("restore not confirmed; NAND untouched"));
+    }
+    if !since.is_empty() {
+        unit.bad = stage(progress, "Clear the blocks marked bad since the backup", || unit.board.unmark_bad(&since))?;
+        log::info!("Cleared {since:#x?}; bad blocks now: {:#x?}", unit.bad);
+        plan = Restore::plan(&read, copies, listed, unit.bad.clone())?;
+        lost_before = plan.lost_copy();
     }
     let known = unit.bad.len();
     let written = each_chunk(
@@ -471,6 +515,36 @@ mod tests {
         write_bad_blocks(&bad_blocks_path(&image), &[0x7d0_0000]).unwrap();
         assert_eq!(left_out(&image).unwrap(), [&[0x7d0_0000][..], &table].concat());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn blocks_marked_since_the_backup_are_those_its_list_does_not_name() {
+        let table: Vec<u32> = table_blocks().collect();
+        let bad = [&[0x454_0000, 0x7d0_0000][..], &table].concat();
+        assert_eq!(marked_since(&bad, &table), [0x454_0000, 0x7d0_0000]);
+        assert_eq!(marked_since(&bad, &[0x7d0_0000]), [0x454_0000], "the chip's table is not among them");
+        assert!(marked_since(&bad, &bad).is_empty());
+    }
+
+    #[test]
+    fn marks_made_since_the_backup_are_cleared_only_for_an_image_that_does_not_fit() {
+        let blank = |_: u32, size: usize| Ok(vec![0xff; size]);
+        let table: Vec<u32> = table_blocks().collect();
+        // Room for 80 bad blocks.
+        let marked =
+            |count: u32| [&(0..count).map(|i| 0x800_0000 + i * BLOCK).collect::<Vec<_>>()[..], &table].concat();
+        let cleared = |list: Option<&[u32]>, bad: &[u32], device| {
+            plan(&blank, &[], list, bad, device).map(|(plan, since)| (plan.bad().len(), since.len()))
+        };
+        assert_eq!(cleared(Some(&table), &marked(80), Device::Onyx).unwrap(), (84, 0), "it fits");
+        assert_eq!(cleared(Some(&table), &marked(81), Device::Onyx).unwrap(), (4, 81));
+        assert_eq!(cleared(Some(&marked(2)), &marked(81), Device::Onyx).unwrap(), (6, 79), "the backup's stay");
+        for (list, device) in
+            [(Some(&marked(81)[..]), Device::Onyx), (None, Device::Onyx), (Some(&table), Device::Diamond3)]
+        {
+            let error = cleared(list, &marked(81), device).unwrap_err().to_string();
+            assert!(error.contains("81 of this chip's blocks are bad; the image has room for 80"), "{error}");
+        }
     }
 
     #[test]
