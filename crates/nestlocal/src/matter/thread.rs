@@ -1,6 +1,6 @@
 //! Matter's Thread network controller, backed by the dedicated OpenThread CLI socket.
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{atomic::Ordering, Mutex};
 use std::time::Duration;
 
 use embassy_futures::select::{select, Either};
@@ -67,6 +67,8 @@ pub struct Controller {
     role: Role,
     /// Holds the dataset the daemon was last given by Matter.
     given: PathBuf,
+    /// Whether a commissioner may be waiting for the network.
+    awaited: fn() -> bool,
 }
 impl Controller {
     pub fn new(role: Role, storage: &Path) -> Self {
@@ -75,6 +77,7 @@ impl Controller {
             socket: "/run/openthread-thread0.sock".into(),
             role,
             given: storage.join("thread-dataset"),
+            awaited: || super::SLEEP_BLOCKED.load(Ordering::SeqCst),
         }
     }
     async fn command(&self, line: &str) -> std::io::Result<String> {
@@ -82,6 +85,12 @@ impl Controller {
     }
     async fn attached(&self) -> Result<bool, Error> {
         self.command("state").await.map(|state| attached(&state)).map_err(io_error)
+    }
+    /// Whether to leave Thread as it runs: on its network, or looking for it with nobody waiting. It looks at growing
+    /// intervals; started again, it has the receiver on for most of the time.
+    async fn runs(&self, awaited: bool) -> Result<bool, Error> {
+        let state = self.command("state").await.map_err(io_error)?;
+        Ok(attached(&state) || !awaited && response_value(&state) == Some("detached"))
     }
 }
 
@@ -217,6 +226,7 @@ impl NetCtl for Controller {
         let id = dataset_id(dataset_tlv)?;
         let given: String = dataset_tlv.iter().map(|byte| format!("{byte:02x}")).collect();
         let (mode, rest) = link(self.role);
+        let awaited = (self.awaited)();
         let join = async {
             let own = match self.command("dataset active -x").await {
                 Ok(answer) => response_value(&answer).map(str::to_string),
@@ -229,7 +239,7 @@ impl NetCtl for Controller {
             let later = own.as_ref().filter(|own| decode_hex(own).is_some_and(|own| later(&own, dataset_tlv)));
             let changed = later.filter(|own| std::fs::read_to_string(&self.given).ok().as_ref() != Some(own));
             let hex = changed.unwrap_or(&given);
-            if own.as_ref() != Some(hex) || response_value(&current_mode) != Some(mode) || !self.attached().await? {
+            if own.as_ref() != Some(hex) || response_value(&current_mode) != Some(mode) || !self.runs(awaited).await? {
                 // One that goes back stays written down: the daemon may start again with it.
                 if later.is_none() {
                     let _ = std::fs::write(&self.given, hex);
@@ -243,8 +253,10 @@ impl NetCtl for Controller {
                 self.command("ifconfig up").await.map_err(io_error)?;
                 self.command("thread start").await.map_err(io_error)?;
             }
+            // Each look wakes the radio.
+            let look = Duration::from_millis(if awaited { 250 } else { 2000 });
             while !self.attached().await? {
-                async_io::Timer::after(Duration::from_millis(250)).await;
+                async_io::Timer::after(look).await;
             }
             Ok(())
         };
@@ -401,7 +413,8 @@ mod tests {
         let path = std::env::temp_dir().join(format!("thread-cli-{:x}.sock", rand::random::<u64>()));
         let listener = UnixListener::bind(&path).unwrap();
         let given = path.with_extension("dataset");
-        let controller = Controller { socket: path.clone(), role, given: given.clone(), status: Mutex::default() };
+        let (given_to, status) = (given.clone(), Mutex::default());
+        let controller = Controller { socket: path.clone(), role, given: given_to, awaited: || false, status };
         let server = std::thread::spawn(move || {
             for (request, response) in script {
                 let (mut socket, _) = listener.accept().unwrap();
@@ -455,6 +468,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_unit_off_its_network_is_left_looking_for_it() {
+        let dataset = dataset();
+        let hex: String = dataset.iter().map(|byte| format!("{byte:02x}")).collect();
+        let set = format!("dataset set active {hex}");
+        let start = ["thread stop", &set, "mode rdn", "ifconfig up", "thread start"];
+        // Unless a commissioner waits for it.
+        for (awaited, started) in [(false, &[][..]), (true, &start)] {
+            let mut script = vec![("dataset active -x", hex.as_str()), ("mode", "rdn"), ("state", "detached")];
+            script.extend(started.iter().map(|line| (*line, "")));
+            script.push(("state", "child"));
+            let answers = script.iter().map(|(line, answer)| (line.to_string(), format!("{answer}\r\nDone\r\n")));
+            let (mut controller, server) = mock_cli(answers.collect());
+            controller.awaited = if awaited { || true } else { || false };
+            futures_lite::future::block_on(controller.connect(&WirelessCreds::Thread { dataset_tlv: &dataset }))
+                .unwrap();
+            server.join().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_unit_without_a_c_wire_joins_again_as_a_sleepy_end_device() {
         let dataset = dataset();
         let hex: String = dataset.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -503,7 +537,7 @@ mod tests {
         // The daemon's own, the one Matter gave it, the daemon's state if it is asked, and the one it starts with.
         for (own, by_matter, state, started) in [
             (&changed, &given, Some("child"), None),
-            (&changed, &given, Some("detached"), Some(&changed)),
+            (&changed, &given, Some("disabled"), Some(&changed)),
             (&changed, &changed, None, Some(&given)),
             (&other, &given, None, Some(&given)),
         ] {
