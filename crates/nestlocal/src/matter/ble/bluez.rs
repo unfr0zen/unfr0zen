@@ -315,7 +315,9 @@ async fn pair(application: &mut Application, btp: &Btp) -> Result<(), String> {
         }
         if lost
             || socket.is_some()
-                && (btp.timeout() || closed_since.is_some_and(|at: Instant| at.elapsed() >= Duration::from_secs(30)))
+                && (super::LEAVE.load(Ordering::SeqCst)
+                    || btp.timeout()
+                    || closed_since.is_some_and(|at: Instant| at.elapsed() >= Duration::from_secs(30)))
         {
             lost = false;
             socket = None;

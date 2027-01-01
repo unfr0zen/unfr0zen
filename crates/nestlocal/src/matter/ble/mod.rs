@@ -21,6 +21,16 @@ static USABLE: AtomicBool = AtomicBool::new(true);
 /// for it, and only for it.
 static WANTED: AtomicBool = AtomicBool::new(false);
 
+/// The commissioner still connected is the last pairing's, and has to go.
+static LEAVE: AtomicBool = AtomicBool::new(false);
+
+/// Lets go of the last pairing's commissioner before the next one.
+pub async fn let_go() {
+    LEAVE.store(true, Ordering::SeqCst);
+    super::resume::until(|| !sleep_blocked()).await;
+    LEAVE.store(false, Ordering::SeqCst);
+}
+
 /// Ends the advertising of a pairing the service stopped in.
 pub async fn stop() {
     #[cfg(target_os = "linux")]
@@ -169,7 +179,11 @@ async fn pair(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &str
         } else if peer.is_some() {
             closed_since.get_or_insert_with(Instant::now);
         }
-        if peer.is_some() && (btp.timeout() || closed_since.is_some_and(|at| at.elapsed() >= Duration::from_secs(30))) {
+        if peer.is_some()
+            && (LEAVE.load(Ordering::SeqCst)
+                || btp.timeout()
+                || closed_since.is_some_and(|at| at.elapsed() >= Duration::from_secs(30)))
+        {
             uart.command(10, &[], 12, &[1]).await?;
             advertising = false;
             peer = None;

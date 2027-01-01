@@ -1165,6 +1165,7 @@ fn run_network<C: NetworkController>(
             }
             if (reset || requested) && !window_open() {
                 from_menu.set(true);
+                ble::let_go().await;
                 if for_bluetooth() {
                     // mdns() stops announcing the unit first.
                     resume::sleep(2 * resume::POLL).await;
