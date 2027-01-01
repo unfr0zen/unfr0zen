@@ -1135,7 +1135,7 @@ fn a_sensor_gone_since_an_earlier_run_loses_its_retained_state_and_entities() {
 }
 
 #[test]
-fn the_calibration_is_offered_where_nlclient_takes_it_and_the_backplate_stays_its_own() {
+fn the_calibration_is_offered_where_nlclient_takes_it_and_the_backplate_temperature_has_it() {
     use crate::nlclient::calibration::FIELD;
     let b = test_bridge();
     let (mut dev, sh) = everything();
@@ -1151,7 +1151,7 @@ fn the_calibration_is_offered_where_nlclient_takes_it_and_the_backplate_stays_it
     assert!(!announced(&b) && !state(&b).contains_key("backplate_temperature_offset"));
     assert!(b.apply("test", "backplate_temperature_offset", "1").is_err());
 
-    b.calibration.update(Some("812 0 0"));
+    b.calibration.offer();
     assert!(announced(&b));
     assert_eq!(state(&b)["backplate_temperature_offset"], json!(0));
     b.apply("test", "backplate_temperature_offset", "-1.5").unwrap();
@@ -1159,12 +1159,7 @@ fn the_calibration_is_offered_where_nlclient_takes_it_and_the_backplate_stays_it
     assert_eq!(state(&b)["backplate_temperature_offset"], json!(-1.5));
     assert!(b.apply("test", "backplate_temperature_offset", "5.1").is_err());
 
-    // nlclient's bucket has the corrected reading, its state file the backplate's.
-    b.calibration.update(Some("812 -15 2550"));
-    assert_eq!(state(&b)["backplate_temperature"], json!(25.5));
-    b.calibration.update(Some("812 0 0"));
-    assert_eq!(state(&b)["backplate_temperature"], json!(25.5), "the bucket's still has the offset");
-    let own = crate::fields! {"backplate_temperature" => 25.4};
-    b.store.merge("device.S", &own, 0, 0, true);
-    assert_eq!(state(&b)["backplate_temperature"], b.shown(&own, &sh)["backplate_temperature"]);
+    // nlclient's bucket has the corrected reading.
+    b.store.merge("device.S", &crate::fields! {"backplate_temperature" => 22.5}, 0, 0, true);
+    assert_eq!(state(&b)["backplate_temperature"], json!(22.5));
 }

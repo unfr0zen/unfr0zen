@@ -57,7 +57,7 @@ int main(void) {
     /* No request, or none it takes: the reading as it came. */
     custom_backplate_temperature(&sensor, C(2618));
     assert(sensor == C(2618));
-    state_is("77 0 0\n");
+    state_is("77 0\n");
     const char *refused[] = {"", "-", "x", "51\n", "-51\n", "99999999999\n"};
     for (unsigned int i = 0; i < sizeof(refused) / sizeof(*refused); i++) {
         ask(refused[i]);
@@ -71,15 +71,15 @@ int main(void) {
         custom_backplate_temperature(&sensor, C(2618));
         assert(near(sensor, C(2468)));
     }
-    state_is("77 -15 2618\n");
+    state_is("77 -15\n");
     ask("50\n");
     custom_backplate_temperature(&sensor, C(-525));
     assert(near(sensor, C(-25)));
-    state_is("77 50 -525\n");
+    state_is("77 50\n");
 
-    /* The file is written for a change alone. */
+    /* The file is written for another offset alone. */
     writes = 0;
-    custom_backplate_temperature(&sensor, C(-525));
+    custom_backplate_temperature(&sensor, C(-500));
     assert(!writes);
 
     /* The backplate gets thresholds for its own readings, by the offset the
@@ -96,7 +96,7 @@ int main(void) {
     custom_wake_thresholds(&sensor, 300, C(2000), C(2100), step);
     assert(step[1] == C(2000) && step[2] == C(2100));
     custom_backplate_temperature(&sensor, C(2618));
-    state_is("78 0 0\n");
+    state_is("78 0\n");
 
     puts("calibration: ok");
     return 0;

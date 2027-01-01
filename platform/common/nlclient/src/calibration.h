@@ -9,9 +9,8 @@
  * compares with its own: custom_wake_thresholds takes the offset off them.
  *
  *   calibration        nestlocal   the offset, tenths of a °C, 0 for none
- *   calibration.state  nlclient    pid offset reading: the offset this
- *                                  nlclient's last reading took, and with one
- *                                  the reading without it, hundredths of a °C */
+ *   calibration.state  nlclient    pid offset: the offset this nlclient's last
+ *                                  reading took */
 #define CALIBRATION_REQUEST    RUN "calibration"
 #define CALIBRATION_STATE      RUN "calibration.state"
 #define CALIBRATION_STATE_NEXT RUN "calibration.state.new"
@@ -21,7 +20,7 @@
 #define CALIBRATION_ONE        65536
 /* A threshold past this is none, and has no reading to compare with. */
 #define CALIBRATION_THRESHOLD  (200 * CALIBRATION_ONE)
-enum { CALIBRATION_PID, CALIBRATION_OFFSET, CALIBRATION_READING, CALIBRATION_COUNT };
+enum { CALIBRATION_PID, CALIBRATION_OFFSET, CALIBRATION_COUNT };
 
 /* `count` numbers, each with its sign and one space apart, as the file
  * starts: whether it has them. */
@@ -67,12 +66,6 @@ static void calibration_write(const int *values) {
 /* An offset in nlclient's fixed point. */
 static int calibration_fixed(int tenths) { return tenths * CALIBRATION_ONE / 10; }
 
-/* A reading in hundredths of a °C, to the nearest. */
-static int calibration_hundredths(int fixed) {
-    int part = fixed % CALIBRATION_ONE * 100;
-    return fixed / CALIBRATION_ONE * 100 + (part + (part < 0 ? -1 : 1) * CALIBRATION_ONE / 2) / CALIBRATION_ONE;
-}
-
 /* This nlclient's state, or none of its own yet. */
 static int calibration_state(int *state) {
     return calibration_read(CALIBRATION_STATE, state, CALIBRATION_COUNT) && state[CALIBRATION_PID] == native_getpid();
@@ -86,9 +79,8 @@ void custom_backplate_temperature(void *sensor, int reading) {
         offset > CALIBRATION_WIDEST)
         offset = 0;
     native_backplate_temperature(sensor, reading + calibration_fixed(offset));
-    int now[CALIBRATION_COUNT] = {native_getpid(), offset, offset ? calibration_hundredths(reading) : 0};
-    if (!calibration_state(state) || state[CALIBRATION_OFFSET] != offset ||
-        state[CALIBRATION_READING] != now[CALIBRATION_READING])
+    int now[CALIBRATION_COUNT] = {native_getpid(), offset};
+    if (!calibration_state(state) || state[CALIBRATION_OFFSET] != offset)
         calibration_write(now);
 }
 

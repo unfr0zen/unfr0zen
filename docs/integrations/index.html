@@ -303,7 +303,7 @@ data:
                 <li><b>MQTT and Zigbee2MQTT:</b> set <b>Backplate temperature offset</b> on the thermostat's device. In Zigbee2MQTT, update the converter and Reconfigure the thermostat first.</li>
                 <li><b>Matter:</b> Home Assistant names it <b>Temperature offset</b>; other controllers may call it calibration.</li>
                 <li><b>When it applies:</b> from the sensor's next reading, usually within half a minute. It is stored on the thermostat and works without Home Assistant.</li>
-                <li><b>What it leaves alone:</b> an external thermometer, paired Nest Temperature Sensors, and <b>Backplate temperature</b>, which stays the sensor's own reading.</li>
+                <li><b>What it leaves alone:</b> an external thermometer and paired Nest Temperature Sensors. <b>Backplate temperature</b> has the offset whichever sensor is in use, so you can compare it with another thermometer first.</li>
             </ul>
 
             <h3 id="paired-sensors">Paired Nest Temperature Sensors</h3>
