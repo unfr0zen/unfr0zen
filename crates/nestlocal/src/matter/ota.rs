@@ -58,6 +58,22 @@ pub fn busy() -> bool {
     BUSY.load(Ordering::SeqCst)
 }
 
+/// An update under way, until dropped.
+struct Busy;
+
+impl Busy {
+    fn new() -> Self {
+        BUSY.store(true, Ordering::SeqCst);
+        Busy
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::SeqCst);
+    }
+}
+
 /// The cluster's state, shared by its handler and the update loop.
 pub struct Ota {
     pub providers: Providers,
@@ -176,9 +192,9 @@ async fn ask<C: Crypto + Copy, E: AttrChangeNotifier + EventEmitter>(
                 continue;
             }
             let provider = due.provider;
-            BUSY.store(true, Ordering::SeqCst);
+            let busy = Busy::new();
             let result = update_from(matter, crypto, ota, notifier, &updates, &provider, applied).await;
-            BUSY.store(false, Ordering::SeqCst);
+            drop(busy);
             match result {
                 Ok(true) => {
                     // Restarting into it.
@@ -285,7 +301,10 @@ async fn query<C: Crypto + Copy>(matter: &Matter<'_>, crypto: C, provider: &Prov
             }
             Ok(None) => return Ok(None),
             Err(delay) => {
-                async_io::Timer::after(bounded(delay)).await;
+                // The unit may sleep meanwhile.
+                BUSY.store(false, Ordering::SeqCst);
+                sleep(bounded(delay)).await;
+                BUSY.store(true, Ordering::SeqCst);
             }
         }
     }
