@@ -13,9 +13,12 @@ Credentials are validated before staging and saved by Matter on successful
 commissioning; fail-safe rollback reloads committed credentials. An empty
 network store clears the radio's dataset once commissioning is idle.
 
-Commissioning uses the unit's existing Wi-Fi connection or the DA14580 BLE
-transport on supported firmware. There is no dataset field in the GUI; the
-commissioner supplies Thread credentials over IP or BLE. Thread discovery includes
+Commissioning uses BLE, on the Thermostat E and on a gen3 with supported DA14580
+firmware, or the unit's existing Wi-Fi connection. There is no dataset field in the
+GUI; the commissioner supplies the Thread credentials. Commissioners (CHIP's and
+matter.js's) leave Network Commissioning out for a unit they reach over IP, and look
+for one over IP as well as BLE: with BLE and no Thread network, a unit whose settings
+menu opened a pairing window does not announce it on Wi-Fi. Thread discovery includes
 the protocol version through the daemon's `nest-discover` command. Matter's UDP
 socket accepts both Wi-Fi and Thread traffic, with mDNS on Wi-Fi and SRP on
 Thread, and answers what came over Thread there, past Linux's route over Wi-Fi
@@ -253,9 +256,9 @@ providing an SRP server and DNS-SD advertising proxy is required.
 
 The daemon is dedicated to this Matter service: nestlocal removes obsolete
 Matter SRP records when the commissioning window or fabrics change. Existing Matter fabric data is reused;
-provisioning a Thread dataset does not replace a Matter controller. A unit whose
-settings menu opened a pairing window advertises its pairing service for
-on-network commissioning and, on supported DA14580 firmware, BLE commissioning.
+provisioning a Thread dataset does not replace a Matter controller. Forgetting the
+controllers from the settings menu also removes the dataset, before the new pairing
+window opens.
 
 Validate controller writes and reported values while capturing UDP port 5540
 on `thread0`. The address registered through SRP must also be present in

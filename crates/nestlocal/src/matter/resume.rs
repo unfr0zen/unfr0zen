@@ -46,7 +46,7 @@ const GRACE: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(10 * 60);
 /// How often the sessions are looked at for one the controller opened.
-const POLL: Duration = Duration::from_secs(1);
+pub(super) const POLL: Duration = Duration::from_secs(1);
 /// How long the released reports may take, those to absent controllers included.
 pub const REPORTS: Duration = Duration::from_secs(5 * 60);
 

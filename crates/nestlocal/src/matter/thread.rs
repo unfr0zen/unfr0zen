@@ -96,15 +96,6 @@ fn link(role: Role) -> (&'static str, &'static [&'static str]) {
     }
 }
 
-/// Remove the radio's active credentials when Matter has no configured network. While the interface is up,
-/// the radio's receiver is on.
-pub async fn clear_dataset() -> Result<(), Error> {
-    for line in ["thread stop", "ifconfig down", "dataset clear", "dataset commit active"] {
-        super::srp::command(line).await.map_err(io_error)?;
-    }
-    Ok(())
-}
-
 fn io_error(_: std::io::Error) -> Error {
     ErrorCode::StdIoError.into()
 }
@@ -299,6 +290,18 @@ impl super::NetworkController for Controller {
         self.role == Role::SleepyEndDevice
     }
 
+    /// The credentials of a change the network had under way go too. While the interface is up, the radio's receiver
+    /// is on.
+    async fn clear_dataset(&self) -> Result<(), Error> {
+        // A controller giving the unit this network again has it join only if it does not read as connected.
+        *self.status.lock().unwrap() = Status::default();
+        for line in ["thread stop", "ifconfig down", "dataset clear", "dataset commit pending", "dataset commit active"]
+        {
+            self.command(line).await.map_err(io_error)?;
+        }
+        Ok(())
+    }
+
     fn root<'a>(
         &'a self,
         matter: &'a rs_matter::Matter<'a>,
@@ -443,6 +446,30 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(controller.supported_thread_features(), ThreadCapabilitiesBitmap::IS_SLEEPY_END_DEVICE_CAPABLE);
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_network_the_unit_was_made_to_leave_is_not_connected() {
+        let dataset = dataset();
+        let hex: String = dataset.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut script = vec![
+            ("dataset active -x".into(), format!("{hex}\r\nDone\r\n")),
+            ("mode".into(), "rdn\r\nDone\r\n".into()),
+            ("state".into(), "router\r\nDone\r\n".into()),
+            ("state".into(), "router\r\nDone\r\n".into()),
+        ];
+        for line in ["thread stop", "ifconfig down", "dataset clear", "dataset commit pending", "dataset commit active"]
+        {
+            script.push((line.into(), "Done\r\n".into()));
+        }
+        let (controller, server) = mock_cli(script);
+        futures_lite::future::block_on(controller.connect(&WirelessCreds::Thread { dataset_tlv: &dataset })).unwrap();
+        assert!(controller.connected().unwrap());
+        futures_lite::future::block_on(super::super::NetworkController::clear_dataset(&controller)).unwrap();
+        assert!(!controller.connected().unwrap());
+        assert!(controller.last_network_id(|id| Ok(id.is_none())).unwrap());
         server.join().unwrap();
     }
 

@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use async_channel::Sender;
 use async_io::Async;
-use embassy_futures::select::{select3, Either3};
+use embassy_futures::select::{select4, Either4};
+use futures_lite::StreamExt;
 use rs_matter::transport::network::{
     btp::{AdvData, Btp},
     BtAddr,
@@ -214,6 +215,8 @@ pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial:
     let adapter_proxy =
         zbus::Proxy::new(&bus, "org.bluez", adapter.as_str(), "org.bluez.Adapter1").await.map_err(|e| e.to_string())?;
     adapter_proxy.set_property("Powered", true).await.map_err(|e| e.to_string())?;
+    // A BlueZ that starts again does not know what this registers below.
+    let mut owners = adapter_proxy.receive_owner_changed().await.map_err(|e| e.to_string())?;
     let (sender, events) = async_channel::bounded(8);
     let acquired = Arc::new(AtomicBool::new(false));
     let server = bus.object_server();
@@ -241,7 +244,6 @@ pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial:
         )
         .await
         .map_err(|e| e.to_string())?;
-    super::READY.store(true, Ordering::SeqCst);
     crate::logf!("matter BLE: BlueZ peripheral ready");
     let mut socket: Option<Async<UnixDatagram>> = None;
     let mut connected: Option<BtAddr> = None;
@@ -251,19 +253,24 @@ pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial:
     let mut closed_since: Option<Instant> = None;
     let mut mtu = MIN_MTU;
     let mut advertising = false;
+    // The subscriber has gone.
+    let mut lost = false;
     loop {
         let open = super::wanted();
         if open {
             closed_since = None;
-        } else if connected.is_some() {
+        } else if socket.is_some() {
             closed_since.get_or_insert_with(Instant::now);
         }
-        if connected.is_some()
-            && (btp.timeout() || closed_since.is_some_and(|at: Instant| at.elapsed() >= Duration::from_secs(30)))
+        if lost
+            || socket.is_some()
+                && (btp.timeout() || closed_since.is_some_and(|at: Instant| at.elapsed() >= Duration::from_secs(30)))
         {
+            lost = false;
             socket = None;
             connected = None;
             writer = None;
+            mtu = MIN_MTU;
             acquired.store(false, Ordering::SeqCst);
             super::CONNECTED.store(false, Ordering::SeqCst);
             btp.reset();
@@ -287,13 +294,14 @@ pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial:
         if let Some(socket) = &socket {
             let mut packet = [0; 1024];
             let length = btp.process_outgoing(Some(mtu), &mut packet).map_err(|e| format!("BTP output: {e:?}"))?;
-            if length > 0 {
-                socket.send(&packet[..length]).await.map_err(|e| e.to_string())?;
+            if length > 0 && socket.send(&packet[..length]).await.is_err() {
+                lost = true;
+                continue;
             }
         }
-        match select3(events.recv(), confirmation(socket.as_ref()), tokio::time::sleep(Duration::from_millis(20))).await
-        {
-            Either3::First(Ok(Event::Write { peer, mtu: received_mtu, value })) => {
+        let tick = tokio::time::sleep(Duration::from_millis(20));
+        match select4(events.recv(), confirmation(socket.as_ref()), owners.next(), tick).await {
+            Either4::First(Ok(Event::Write { peer, mtu: received_mtu, value })) => {
                 if connected.is_none_or(|connected| connected == peer) {
                     if socket.is_some() {
                         // The subscriber BlueZ named no device for.
@@ -301,10 +309,12 @@ pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial:
                     }
                     mtu = received_mtu.unwrap_or(mtu);
                     writer = Some(peer);
-                    btp.process_incoming(Some(mtu), peer, &value).map_err(|e| format!("BTP input: {e:?}"))?;
+                    if let Err(e) = btp.process_incoming(Some(mtu), peer, &value) {
+                        crate::logf!("matter BLE: rejected BTP write: {e:?}");
+                    }
                 }
             }
-            Either3::First(Ok(Event::Notify { peer, mtu: received_mtu, socket: notifier })) => {
+            Either4::First(Ok(Event::Notify { peer, mtu: received_mtu, socket: notifier })) => {
                 // Without a device named, the subscriber is the peer that wrote,
                 // or the next to write.
                 let peer = peer.or(writer);
@@ -316,16 +326,8 @@ pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial:
                 socket = Some(notifier);
                 super::CONNECTED.store(true, Ordering::SeqCst);
             }
-            Either3::Second(Ok(0)) => {
-                socket = None;
-                connected = None;
-                writer = None;
-                mtu = MIN_MTU;
-                acquired.store(false, Ordering::SeqCst);
-                super::CONNECTED.store(false, Ordering::SeqCst);
-                btp.reset();
-            }
-            Either3::Second(Err(error)) => return Err(error.to_string()),
+            Either4::Second(Ok(0) | Err(_)) => lost = true,
+            Either4::Third(_) => return Err("BlueZ stopped".into()),
             _ => {}
         }
     }

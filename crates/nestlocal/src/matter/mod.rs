@@ -750,6 +750,11 @@ trait NetworkController {
         false
     }
 
+    /// Removes the radio's credentials, when Matter has no configured Thread network.
+    async fn clear_dataset(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
     fn root<'a>(
         &'a self,
         matter: &'a Matter<'a>,
@@ -903,9 +908,23 @@ fn run_network<C: NetworkController>(
     // Where Wi-Fi goes off, only for a pairing and while the unit is not on Thread: a controller that found it on
     // Wi-Fi would lose it, and a border router does not announce what the unit announces itself.
     let pairing = std::cell::Cell::new(false);
+    let has_network = || {
+        networks.lock(|networks| {
+            let mut any = false;
+            networks.borrow().networks(&mut |_| {
+                any = true;
+                Ok(())
+            })?;
+            Ok::<_, Error>(any)
+        })
+    };
+    // One the settings menu started, or is about to: over Bluetooth alone without a Thread network, which a
+    // controller that finds the unit on Wi-Fi does not give it.
+    let from_menu = std::cell::Cell::new(false);
+    let for_bluetooth = || settings.thread && from_menu.get() && ble::usable() && matches!(has_network(), Ok(false));
     let on_wifi = || {
         let stays = || settings.wifi || pairing.get() || off_thread() || crate::system::wifi::ssh();
-        !settings.thread || stays() && addresses().is_some()
+        !settings.thread || stays() && !for_bluetooth() && addresses().is_some()
     };
     let window_open = || !matches!(matter.comm_window_state(), CommWindowState::Closed);
     let mut mdns = pin!(async {
@@ -1061,7 +1080,7 @@ fn run_network<C: NetworkController>(
     let mut replacement = pairing::Replacement::load(&settings.storage)?;
     let mut commissionable = pin!(async {
         let mut thread_cleared = false;
-        let mut ble_ready = false;
+        let mut capabilities = DiscoveryCapabilities::IP;
         // The settings menu opens a window, for attempt::TIMEOUT, paired or
         // not; an open window keeps the unit awake. The attempt's outcome
         // stays on the menu's status line until the next one.
@@ -1075,17 +1094,6 @@ fn run_network<C: NetworkController>(
         let fabrics = || -> Vec<u8> { matter.with_state(|s| s.fabrics.iter().map(|f| f.fab_idx().get()).collect()) };
         let mut known = fabrics();
         loop {
-            if ble_ready != ble::ready() {
-                ble_ready = ble::ready();
-                let capabilities = if ble_ready {
-                    DiscoveryCapabilities::IP | DiscoveryCapabilities::BLE
-                } else {
-                    DiscoveryCapabilities::IP
-                };
-                if let Err(e) = crate::nlclient::settings_ui::matter_codes(&comm, info.pid, capabilities) {
-                    logf!("matter UI: {e}");
-                }
-            }
             match replacement.finish(&matter, &kv) {
                 Ok(removed) => {
                     if !removed.is_empty() {
@@ -1098,25 +1106,6 @@ fn run_network<C: NetworkController>(
                     }
                 }
                 Err(e) => logf!("matter: pairing replacement cleanup will retry: {e:?}"),
-            }
-            if settings.thread {
-                let configured = networks.lock(|networks| {
-                    let mut any = false;
-                    networks.borrow().networks(&mut |_| {
-                        any = true;
-                        Ok(())
-                    })?;
-                    Ok::<_, Error>(any)
-                })?;
-                if configured {
-                    thread_cleared = false;
-                }
-                if !configured && !thread_cleared && !matter.is_icd_busy() {
-                    match thread::clear_dataset().await {
-                        Ok(()) => thread_cleared = true,
-                        Err(_) => logf!("matter: cannot clear unconfigured Thread network; retrying"),
-                    }
-                }
             }
             let reset = crate::nlclient::settings_ui::take_request("matter-reset");
             if reset {
@@ -1131,6 +1120,38 @@ fn run_network<C: NetworkController>(
                 im.notify_all_changed();
                 let _ = refresh_mdns.try_send(());
             }
+            let configured = has_network()?;
+            let now = if !ble::usable() {
+                DiscoveryCapabilities::IP
+            } else if settings.thread && !configured {
+                DiscoveryCapabilities::BLE
+            } else {
+                DiscoveryCapabilities::IP | DiscoveryCapabilities::BLE
+            };
+            if capabilities != now {
+                capabilities = now;
+                if let Err(e) = crate::nlclient::settings_ui::matter_codes(&comm, info.pid, capabilities) {
+                    logf!("matter UI: {e}");
+                }
+            }
+            if settings.thread {
+                if configured {
+                    thread_cleared = false;
+                }
+                // Before a window opens, which would be announced there: one after a reset waits for a daemon that is
+                // starting again.
+                let since = std::time::Instant::now();
+                while !configured && !thread_cleared && (reset || !matter.is_icd_busy()) {
+                    thread_cleared = controller.clear_dataset().await.is_ok();
+                    if !thread_cleared {
+                        logf!("matter: cannot clear unconfigured Thread network; retrying");
+                        if !reset || since.elapsed() > THREAD_PATIENCE {
+                            break;
+                        }
+                        resume::sleep(resume::POLL).await;
+                    }
+                }
+            }
             let requested = crate::nlclient::settings_ui::take_request("matter");
             let cancel = crate::nlclient::settings_ui::take_request("matter-cancel");
             if requested && !reset {
@@ -1141,6 +1162,11 @@ fn run_network<C: NetworkController>(
                 }
             }
             if (reset || requested) && !window_open() {
+                from_menu.set(true);
+                if for_bluetooth() {
+                    // mdns() stops announcing the unit first.
+                    resume::sleep(2 * resume::POLL).await;
+                }
                 matter.open_basic_comm_window(attempt::TIMEOUT.as_secs() as u16, &crypto, &im)?;
                 attempt =
                     Some(attempt::Attempt::new(std::time::Instant::now(), &pairing::committed_fabrics(&matter, &kv)?));
@@ -1179,6 +1205,7 @@ fn run_network<C: NetworkController>(
                 }
             }
             ble::want(attempt.is_some());
+            from_menu.set(attempt.is_some());
             // A controller opens a window too, for another one.
             let open = attempt.is_some() || window_open();
             let adding = matter.with_state(|s| s.failsafe.is_armed());
