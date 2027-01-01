@@ -1,8 +1,8 @@
 # unfr0zen for iPhone · 0.1
 
-Control a Nest Learning Thermostat from your iPhone over home Wi-Fi. This guide follows the setup tested on a third-generation Nest. Once paired, the phone talks directly to the thermostat. You can turn off the Mac and leave cellular access disabled. Local control requires no port forwarding, SSH or MQTT broker.
+Control a Nest Learning Thermostat from your iPhone over home Wi-Fi. This guide follows the setup tested on a third-generation Nest. Once paired, the phone talks directly to the thermostat. You can turn off the Mac and leave WireGuard unconfigured. Local control requires no port forwarding, SSH or MQTT broker.
 
-[Prepare the Nest](#prepare-the-nest) · [Install with Xcode](#install-with-xcode) · [Pair your iPhone](#pair-your-iphone) · [Controls](#controls) · [Troubleshooting](#troubleshooting)
+[Prepare the Nest](#prepare-the-nest) · [Install with Xcode](#install-with-xcode) · [Pair your iPhone](#pair-your-iphone) · [Controls](#controls) · [Remote access](#remote-access) · [Troubleshooting](#troubleshooting)
 
 ## Prepare the Nest
 
@@ -18,6 +18,8 @@ If **Settings → unfr0zen → Pair iPhone** is already available on the Nest, s
 ## Install with Xcode
 
 You need a Mac with Xcode 16 or later that supports the iOS version on your phone, an Apple Account, a USB data cable and an iPhone running iOS 17 or later. Use a physical iPhone for camera pairing.
+
+Install Go 1.26.12 or later on the Mac (for example, `brew install go`). Xcode runs [WireGuard/build.sh](WireGuard/build.sh) to compile the embedded client for the selected device or simulator. The first build downloads the dependencies pinned in [go.mod](WireGuard/go.mod) and [go.sum](WireGuard/go.sum). No VPN extension, additional entitlement or thermostat update is required for an already paired phone.
 
 1. From the repository root, run `open apps/ios/Unfr0zen.xcodeproj`. Alternatively, in Finder open **apps → ios → Unfr0zen.xcodeproj**.
 2. In **Xcode → Settings → Apple Accounts**, sign in. For your own phone you can use your personal Apple Account.
@@ -39,7 +41,7 @@ Join the same home Wi-Fi as the Nest. Open the app before generating the code so
 
 1. **On the Nest**, press the ring to open the menu. Turn to **Settings**, press to select it, then choose **unfr0zen → Pair iPhone**. The thermostat generates a single-use QR code on its own display. Keep the code private.
 2. **On the iPhone**, tap **Scan QR Code** on the Welcome screen. Allow camera access and aim at the entire code, including its white border. Hold steady until the scanner closes. Allow **Local Network** access when prompted. Use the code under **Pair iPhone**, separate from the Matter setup code.
-3. **Check both displays.** The Nest clears the code and shows **iPhone paired**. The app opens **My Home**. Tap the gear and check that **Paired with** shows **Thermostat** and **Connection** shows **Local**.
+3. **Check both displays.** The Nest clears the code and shows **iPhone paired**. The app opens **My Home**. Tap the gear and check that **Paired with** shows **Thermostat** and **Connection** shows **Direct**.
 4. **Check synchronization.** Open the room in the app. In Heat or Cool mode with Eco off, change the target by one step. Wait for the spinner to clear and check the Nest. Restore the original target on the Nest and watch the app refresh within a few seconds.
 
 <p align="center">
@@ -64,6 +66,23 @@ The large number is the target. **Now** is the measured temperature. The dial re
 - **Hot Water** appears only for a live OpenTherm boiler with an adjustable domestic hot water target. Changes use whole degrees and reported limits, with the same 40–65 °C defaults as nestlocal.
 - The app reads state every five seconds while active. Last readings remain visible offline. Writes wait up to seven seconds for reported state. After a timeout check the refreshed value before trying again.
 
+## Remote access
+
+**Remove any old TCP 8443 port forwarding rule on your router.** Updating the app cannot remove router rules. The app no longer looks up or connects to your home’s public IP address. Existing thermostat pairings stay in Keychain.
+
+On Wi-Fi and cellular, the app first tries the private address from the thermostat QR code. **Direct** means iOS can reach that address, including through an already connected external VPN. If that works, there is nothing else to set up.
+
+### Optional embedded WireGuard
+
+1. Use a dedicated WireGuard peer with access to the thermostat’s private address. On [MikroTik Back To Home](https://manual.mikrotik.com/docs/network-management/cloud/back-to-home/), create a new share with home network access and export its WireGuard configuration. Use the actual WireGuard file or configuration QR, separate from a Back To Home invite or Nest pairing QR. Keep private keys and QR codes out of screenshots and messages.
+2. Open **Settings → Remote access → WireGuard** in unfr0zen. Choose **Import configuration file** or **Scan WireGuard QR code**. A valid import enables automatic fallback and replaces any previous profile. The app stores the profile with the pairing in this iPhone’s Keychain.
+3. Tap **Test WireGuard** to read the thermostat over the tunnel, even at home. This leaves the normal connection selection unchanged. Test again away from home with Wi-Fi off. **Connection** shows **WireGuard** when fallback is in use. If the test fails, check peer permissions, the endpoint, the private address and the router firewall.
+4. Choose **Remove configuration** to return to direct connections only. Revoke the peer on the router as well. **Forget thermostat** removes both credentials from the phone.
+
+Use a standard single-peer configuration with an IPv4 interface address, private key, peer public key, UDP endpoint and `AllowedIPs` covering the paired address. An optional preshared key and MTU are supported. The client ignores DNS, ListenPort and PersistentKeepalive settings. It scopes the tunnel to the paired host and only requests its HTTPS state API on TCP 8443. Restrict peer access on the router too. Use only a network configuration permitted by your device administrator.
+
+Only a connectivity failure during a read triggers fallback. The app keeps the working route for polls and writes, tries direct again on foregrounding or a network change, and never retries a write on the other route. Both paths check the original certificate pin and bearer credential. The embedded client uses iOS networking without selecting, replacing or disabling a system VPN. Network policies can still prevent the connection.
+
 ## Troubleshooting
 
 | What you see                   | What to check                                                                                                                                                                                                       |
@@ -86,7 +105,7 @@ The app follows the iPhone’s light or dark appearance. See the [controls](desi
 
 For a live phone test without a thermostat, run `apps/ios/simulator.sh` from the repository root on macOS with Rust and OpenSSL. Leave that terminal running. If automatic network selection picks the wrong adapter, pass the Mac’s private Wi-Fi IPv4 as the first argument. The simulator feature is excluded from normal firmware builds.
 
-1. Open [the virtual display](http://127.0.0.1:8075) on the Mac. The display is loopback-only. The phone API listens on the selected private address on TCP 8443. Allow incoming connections on the Mac if prompted. Keep both devices on the same trusted Wi-Fi without client isolation. Leave cellular access off and do not forward ports for this test.
+1. Open [the virtual display](http://127.0.0.1:8075) on the Mac. The display is loopback-only. The phone API listens on the selected private address on TCP 8443. Allow incoming connections on the Mac if prompted. Keep both devices on the same trusted Wi-Fi without client isolation. Leave WireGuard unconfigured and do not forward ports for this test.
 2. On the iPhone, use **Scan QR Code** in the app and allow camera and local network access. The display refreshes an unused code after 295 seconds. A successful scan replaces the QR with a temperature dial. Only one phone can pair at a time.
 3. Change the target on either side. The display refreshes every second and the phone every five seconds while active. Set **Away · Eco** to use 16 °C for heat or 26 °C for cool. **Home** resumes the regular target. The room moves toward the active target or 18 °C ambient in 0.5 °C steps every eight seconds. Hot water moves by 1 °C per step. These accelerated readings are synthetic.
 4. Click **Disconnect**, wait for the offline indicator on the phone and change the target on the Mac. **Reconnect** brings the HTTPS listener back with the same identity. The phone should catch up without another scan.
@@ -95,15 +114,6 @@ For a live phone test without a thermostat, run `apps/ios/simulator.sh` from the
 The simulator runs the Rust mobile API and thermostat commands with simulated sensor inputs and device acknowledgements. It requires no firmware dump, broker or cloud service. It does not emulate the Nest boot process, native firmware UI, sleep hardware or a physical boiler.
 
 Run `cargo test --locked -p nestlocal --features simulator` to include the simulator checks.
-
-## Cellular access requires port forwarding
-
-Local access works without forwarding. For 4G/5G, open **Settings → Remote access → Port forwarding instructions** on home Wi-Fi.
-
-1. Reserve the address shown. Forward **external TCP 8443** to **TCP 8443** at that address. Direct installations use the Nest address. Older bridge pairings use the computer's address. Do this only after pairing. This exposes the HTTPS listener to the internet. Keep SSH, MQTT and the thermostat's internal services private.
-2. Enable cellular access. The app first authenticates the local endpoint with the QR certificate pin. On successful local reads it checks the home's outgoing IPv4 via [ipify](https://www.ipify.org/) on activation, on network changes and every 15 minutes while open. The lookup sends no thermostat credentials. A VPN or proxy can change the result. Check the displayed IP against your router's public IPv4. Carrier-grade NAT may require a public IPv4 from your provider. Double NAT requires forwarding at both routers.
-3. Disable Wi-Fi and check the connection under Settings. The app uses the cached IPv4 from Keychain and the same certificate pin for cellular reads and writes. Other Wi-Fi networks try the paired LAN address only. The app never retries a write against another address.
-4. If the public IP changes while away, open the app on home Wi-Fi to refresh it. An unsuccessful lookup keeps the previous address. Disabling cellular access clears the app cache. **Remove the router rule separately** to stop incoming connections.
 
 ## Optional terminal provisioning
 
@@ -151,6 +161,4 @@ All routes use HTTPS on port 8443 and an Authorization bearer header. POST `/api
 
 Run `python -m unittest discover -s bridge` in the activated environment. The tests use an in-memory MQTT double and a temporary credential directory.
 
-On macOS, run the route and connection-format checks from `apps/ios` with `swiftc Thermostat/Connection.swift Thermostat/Routing.swift Tests/RoutingTests.swift -o /tmp/unfr0zen-routing && /tmp/unfr0zen-routing`. Run `cargo test --locked -p nestlocal` from the repository root for the device-side checks.
-
-To test rapid temperature changes with delayed responses, run `swiftc Thermostat/Connection.swift Thermostat/Routing.swift Thermostat/Model.swift Tests/TemperatureTests.swift -o /tmp/unfr0zen-temperature && /tmp/unfr0zen-temperature` from `apps/ios`.
+On macOS with Go and Xcode installed, run `sh apps/ios/Tests/run.sh` from the repository root. This tests a disposable pair of WireGuard peers with pinned HTTPS, profile parsing, routing, reconnection and temperature writes. Run `cargo test --locked -p nestlocal` for the device-side checks.

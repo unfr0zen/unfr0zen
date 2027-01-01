@@ -69,7 +69,7 @@ func degrees(_ value: Double?) -> String {
     switch reachability {
     case .connecting: return "Connecting…"
     case .offline: return "Offline"
-    case .online: return route?.remote == true ? "Cellular" : "Local"
+    case .online: return route == .wireGuard ? "WireGuard" : "Direct"
     }
   }
   private var regularTarget: Double? = 20
@@ -111,24 +111,11 @@ func degrees(_ value: Double?) -> String {
   private let monitor = NWPathMonitor()
   private(set) var link = Link.unavailable
   private(set) var generation = 0
-  private var nextLookup = Date.distantPast
-  private(set) var lookupFailed = false
-  var route: Route? {
-    guard let connection else { return nil }
-    return Route.select(
-      link, local: connection.host, enabled: connection.cellular == true,
-      cached: connection.publicIP)
-  }
+  private(set) var route: Route?
   var status: String {
     if link == .unavailable { return "No network connection. Check your Wi-Fi and try again." }
-    if link == .cellular {
-      if connection?.cellular != true {
-        return "Cellular access is off. Enable it at home in Settings."
-      }
-      if route == nil { return "Connect to home Wi-Fi to learn your public IP." }
-      return "Cellular connection failed. Check port forwarding or refresh the IP on home Wi-Fi."
-    }
-    return "Couldn’t reach the paired device on Wi-Fi."
+    if connection?.wireGuard != nil { return "Check your home network and WireGuard connection." }
+    return "Connect to home Wi-Fi or a VPN that reaches your thermostat."
   }
 
   typealias StateRequest = @MainActor (Connection, Route, [String: String]?) async throws -> Reading
@@ -167,20 +154,18 @@ func degrees(_ value: Double?) -> String {
       desired.removeAll()
       message = "Connection changed. Check the temperature after reconnecting."
     }
-    nextLookup = .distantPast
-    lookupFailed = false
+    route = nil
+    WireGuard.close()
     if connection != nil { reachability = .connecting }
   }
 
-  func enableCellular(_ enabled: Bool) {
-    guard var device = connection else { return }
-    device.cellular = enabled
-    if !enabled { device.publicIP = nil }
-    do {
-      try device.save()
-      connection = device
-      restart()
-    } catch { message = error.localizedDescription }
+  func configureWireGuard(_ profile: String?) throws {
+    guard var device = connection, !busy else { throw Problem.offline }
+    if let profile { try WireGuard.validate(profile, host: device.host) }
+    device.wireGuard = profile
+    try device.save()
+    connection = device
+    restart()
   }
 
   func refresh() async {
@@ -192,51 +177,41 @@ func degrees(_ value: Double?) -> String {
     func valid() -> Bool {
       !Task.isCancelled && self.connection?.token == connection.token && generation == current
     }
-    // The path monitor can still be starting, or the thermostat waking up.
-    // Retry a fast initial failure once. A slow timeout already gave it time.
+    // Reuse a working tunnel for subsequent polls and commands. Every new
+    // network, foreground session or failed read starts again on the LAN.
+    var selected = route ?? .direct
     let retryAt = ContinuousClock.now + .milliseconds(1500)
     func read() async throws -> Reading {
-      guard let route else { throw Problem.offline }
-      return try await request(connection, route, nil)
+      guard valid(), before == revision else { throw CancellationError() }
+      guard link != .unavailable else { throw Problem.offline }
+      return try await request(connection, selected, nil)
     }
     do {
       let state: Reading
       do {
         state = try await read()
       } catch {
-        guard valid(), before == revision, connecting, ContinuousClock.now < retryAt,
-          (error as? Problem) != .access
-        else { throw error }
-        try await Task.sleep(until: retryAt, clock: .continuous)
         guard valid(), before == revision else { return }
+        if selected == .direct, connection.wireGuard != nil, Route.unreachable(error) {
+          selected = .wireGuard
+        } else if connecting, ContinuousClock.now < retryAt,
+          Route.unreachable(error) || (error as? Problem) == .offline
+        {
+          try await Task.sleep(until: retryAt, clock: .continuous)
+        } else {
+          throw error
+        }
         state = try await read()
       }
       guard valid(), before == revision else { return }
       confirmed = state
+      route = selected
       reachability = .online
     } catch {
-      if valid(), before == revision { reachability = .offline }
-      return
-    }
-    guard let route, !route.remote, connection.cellular == true, Date() >= nextLookup else {
-      return
-    }
-    do {
-      let address = try await Route.discover()
-      guard valid() else { return }
-      if address != connection.publicIP {
-        var updated = connection
-        updated.publicIP = address
-        try updated.save()
-        self.connection = updated
-      }
-      nextLookup = Date().addingTimeInterval(900)
-      lookupFailed = false
-    } catch {
-      if valid() {
-        lookupFailed = true
-        nextLookup = Date().addingTimeInterval(60)
-      }
+      guard valid(), before == revision else { return }
+      route = nil
+      reachability = .offline
+      if selected == .wireGuard { WireGuard.close() }
     }
   }
 

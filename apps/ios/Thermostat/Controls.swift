@@ -177,7 +177,6 @@ struct SettingsView: View {
   let forget: () -> Void
   @Environment(\.dismiss) var dismiss
   @State private var confirm = false
-  @State private var forwarding = false
   var body: some View {
     NavigationStack {
       List {
@@ -200,33 +199,19 @@ struct SettingsView: View {
             info("Paired with", "network", device.direct == true ? "Thermostat" : "Bridge")
             info(
               "Connection",
-              home.route?.remote == true ? "antenna.radiowaves.left.and.right" : "wifi",
+              home.route == .wireGuard ? "lock.shield" : "network",
               home.connectionLabel)
-            Toggle(
-              "Cellular access",
-              isOn: Binding(
-                get: { device.cellular == true },
-                set: { enabled in
-                  if enabled { forwarding = true } else { home.enableCellular(false) }
-                })
-            ).disabled(home.busy)
-            if device.cellular == true {
-              info("Public IPv4", "globe", device.publicIP ?? "Pending")
-              if home.lookupFailed {
-                Text(
-                  device.publicIP == nil
-                    ? "IP lookup failed. Retrying on home Wi-Fi."
-                    : "IP lookup failed. Keeping the last saved address."
-                ).font(.footnote)
-              }
-              if home.offline { Text(home.status).font(.footnote) }
+            NavigationLink {
+              WireGuardSettings(home: home)
+            } label: {
+              info("WireGuard", "shield", device.wireGuard == nil ? "Off" : "Configured")
             }
-            Button("Port forwarding instructions") { forwarding = true }
           } header: {
             Text("Remote access")
           } footer: {
             Text(
-              "Cellular access requires port forwarding. Forward TCP 8443 to \(device.host):8443.")
+              "The app tries the private address on Wi-Fi or an existing VPN first. WireGuard is optional. Remove any router port forwarding to your thermostat."
+            )
           }
         }
         if home.connection == nil && !home.demo {
@@ -255,43 +240,6 @@ struct SettingsView: View {
     }.tint(linkBlue).presentationDetents([.fraction(0.8), .large]).presentationDragIndicator(
       .visible
     )
-    // List sections can be recycled while presenting. Keep a single presenter
-    // on the settings stack for both the switch and the instructions button.
-    .sheet(isPresented: $forwarding) {
-      if let device = home.connection {
-        NavigationStack {
-          List {
-            Section("Router setup") {
-              Text(
-                "Reserve \(device.host) for your \(device.direct == true ? "thermostat":"bridge") in the router’s DHCP settings."
-              )
-              Text(
-                "Forward external TCP port 8443 to \(device.host) on TCP port 8443. This makes the paired HTTPS API reachable from the internet. Never forward the internal Nest service, MQTT or SSH."
-              )
-              Text(
-                "You need a reachable public IPv4 address. If your ISP uses carrier-grade NAT, ask about a public IPv4 address."
-              )
-            }
-            Section("How it works") {
-              Text(
-                "On home Wi-Fi, the app checks your public IPv4 with api.ipify.org and saves it in Keychain. Disable VPN during setup. Open the app at home after your IP changes."
-              )
-              Text(
-                "Turn Wi-Fi off to test cellular access. Enabling this feature does not configure your router. Remove the forwarding rule when you turn it off."
-              )
-            }
-            if device.cellular != true {
-              Button("Enable cellular access") {
-                forwarding = false
-                home.enableCellular(true)
-              }
-            }
-          }.navigationTitle("Port forwarding").navigationBarTitleDisplayMode(.inline).toolbar {
-            Button("Close") { forwarding = false }
-          }
-        }
-      }
-    }
   }
   func info(_ label: String, _ icon: String, _ value: String?) -> some View {
     LabeledContent {

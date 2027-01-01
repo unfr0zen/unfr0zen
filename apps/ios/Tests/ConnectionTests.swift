@@ -17,7 +17,7 @@ import Foundation
     while attempts == 0 { await Task.yield() }
     precondition(home.connecting && !home.offline)
     await first.value
-    precondition(attempts == 2 && home.canControl && home.connectionLabel == "Local")
+    precondition(attempts == 2 && home.canControl && home.connectionLabel == "Direct")
 
     home.restart()
     precondition(home.connecting && !home.offline && home.reading != nil)

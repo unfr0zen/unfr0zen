@@ -104,7 +104,10 @@ struct Root: View {
         try? await Task.sleep(for: .seconds(5))
       }
     }
-    .onChange(of: phase) { _, phase in if phase == .active { home.restart() } }
+    .onChange(of: phase) { _, phase in
+      if phase == .active { home.restart() }
+      if phase == .background { WireGuard.close() }
+    }
     .onChange(of: home.reading?.openthermHotWaterTarget) { _, target in
       if water == true && target == nil { water = nil }
     }

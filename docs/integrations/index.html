@@ -86,7 +86,7 @@
 
             <h3>Install the app from Xcode</h3>
             <ol>
-                <li>On a Mac, open <code>apps/ios/Unfr0zen.xcodeproj</code> from the same checkout. Sign in under <b>Xcode → Settings → Apple Accounts</b>.</li>
+                <li>On a Mac, install Go 1.26.12 or later (<code>brew install go</code>) to build the embedded client. Open <code>apps/ios/Unfr0zen.xcodeproj</code> from the same checkout. Sign in under <b>Xcode → Settings → Apple Accounts</b>.</li>
                 <li>Connect an unlocked iPhone running iOS 17 or later by USB. Trust the Mac when prompted. If required, enable <a href="https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device">Developer Mode</a> under <b>Settings → Privacy &amp; Security</b> on the iPhone and confirm after restarting.</li>
                 <li>In Xcode, select the <b>Unfr0zen</b> project and target. Under <b>Signing &amp; Capabilities</b>, enable <b>Automatically manage signing</b>, choose your team and enter a unique bundle identifier.</li>
                 <li>Choose the <b>Unfr0zen</b> scheme and your iPhone as the destination. Choose <b>Product → Run</b> (⌘R). Xcode <a href="https://developer.apple.com/documentation/xcode/running-your-app-on-simulated-or-physical-devices">builds, signs and installs the app</a>. Once Welcome appears, stop the run, unplug the phone and reopen the app.</li>
@@ -96,7 +96,7 @@
             <ol>
                 <li>Join the same Wi-Fi on both devices. On the Nest turn and press the ring to select <b>Settings → unfr0zen → Pair iPhone</b>. Keep the code private. The Matter code is separate.</li>
                 <li>In the iPhone app, tap <b>Scan QR Code</b>. Allow Camera and Local Network access when asked. Hold the full code in view until the scanner closes.</li>
-                <li>Look for <b>iPhone paired</b> on the Nest and <b>My Home</b> on the phone. Tap the gear and check that <b>Connection</b> shows <b>Local</b>.</li>
+                <li>Look for <b>iPhone paired</b> on the Nest and <b>My Home</b> on the phone. Tap the gear and check that <b>Connection</b> shows <b>Direct</b>.</li>
             </ol>
             <div class="figures phone-guide">
                 <figure>
@@ -120,8 +120,10 @@
                 </figure>
             </div>
             <p>Away enables Eco and Home clears it. Room and hot water targets update immediately. A spinner indicates a pending change. An amber glow marks active space heating reported by the thermostat.</p>
-            <p><b>Cellular access requires port forwarding.</b> Only after pairing, forward TCP 8443 to port 8443 at the address shown in Settings → Remote access. This exposes the HTTPS API to the internet. Never forward SSH, MQTT or port 443. Carrier-grade NAT may prevent inbound access. Local Wi-Fi control needs no forwarding.</p>
-            <p>Enable cellular access on home Wi-Fi. The app checks the public IPv4 through <code>api.ipify.org</code> after authenticating the local connection and caches it in Keychain. Open the app at home after an address change. Disabling cellular access clears the cached address. Remove the forwarding rule separately.</p>
+            <h3>Remote access</h3>
+            <p><b>Remove any old TCP 8443 forwarding rule on your router.</b> The app no longer uses your public IP. It tries the paired private address first on both Wi-Fi and cellular. If your existing VPN reaches home, the connection shows <b>Direct</b> and needs no additional setup.</p>
+            <p>For optional fallback, open <b>Settings → Remote access → WireGuard</b> in the app. Import a dedicated single-peer WireGuard configuration file or scan its configuration QR code. The peer needs an IPv4 address and access to the paired thermostat. For MikroTik Back To Home, export a WireGuard configuration from a new share with home network access. Keep the file and QR private.</p>
+            <p>Tap <b>Test WireGuard</b> for a read-only check. If a direct read cannot reach the thermostat, the app can now use WireGuard for its own connection without switching system VPN profiles. Both paths verify the paired certificate. Select <b>Remove configuration</b> to delete the saved profile and revoke the peer separately on the router.</p>
 
             <h2 id="mqtt"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/></svg>MQTT</h2>
             <div class="table-scroll">

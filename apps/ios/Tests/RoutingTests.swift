@@ -1,42 +1,78 @@
 import Foundation
 
-@main struct RoutingTests {
-  static func main() throws {
-    let local = "192.168.1.42"
+@main @MainActor struct RoutingTests {
+  static func main() async throws {
+    let host = "192.168.1.42"
     let pin = String(repeating: "a", count: 64)
-    let qr = "unfr0zen://pair?host=\(local)&pin=\(pin)&token=\(pin)"
-    var direct = try Connection(qr: qr + "&device=nest")
-    precondition(direct.direct == true)
+    let qr = "unfr0zen://pair?host=\(host)&pin=\(pin)&token=\(pin)"
+    var device = try Connection(qr: qr + "&device=nest")
     let bridge = try Connection(qr: qr)
-    precondition(bridge.direct == false)
-    let old = try JSONDecoder().decode(
-      Connection.self,
-      from: Data(
-        """
-        {"host":"\(local)","fingerprint":"\(pin)","token":"\(pin)"}
-        """.utf8))
-    precondition(old.cellular != true && old.publicIP == nil)
-    func route(_ link: Link) -> Route? {
-      Route.select(
-        link, local: direct.host, enabled: direct.cellular == true, cached: direct.publicIP)
+    precondition(device.direct == true && bridge.direct == false)
+    let legacy = Data(
+      """
+      {"host":"\(host)","fingerprint":"\(pin)","token":"\(pin)","cellular":true,"publicIP":"1.1.1.1"}
+      """.utf8)
+    let old = try JSONDecoder().decode(Connection.self, from: legacy)
+    let saved = String(decoding: try JSONEncoder().encode(old), as: UTF8.self)
+    precondition(
+      old.host == host && old.wireGuard == nil && !saved.contains("publicIP")
+        && !saved.contains("cellular"))
+    let key = Data(repeating: 1, count: 32).base64EncodedString()
+    let profile = """
+      [Interface]
+      Address = 10.1.1.2/32
+      PrivateKey = \(key)
+      [Peer]
+      PublicKey = \(Data(repeating: 2, count: 32).base64EncodedString())
+      AllowedIPs = 192.168.1.0/24
+      Endpoint = example.org:51820
+      """
+    try WireGuard.validate(profile, host: host)
+    for bad in [qr, profile + "\n[Peer]", profile + "\0"] {
+      do {
+        try WireGuard.validate(bad, host: host)
+        fatalError("accepted invalid configuration")
+      } catch Problem.profile {}
     }
-    precondition(route(.wifi) == Route(host: local, remote: false))
-    precondition(route(.cellular) == nil)
-    direct.cellular = true
-    precondition(route(.cellular) == nil)
-    for ip in [local, "127.0.0.1", "100.64.0.1", "172.16.0.1", "169.254.1.1", "::1", "bad"] {
-      direct.publicIP = ip
-      precondition(route(.cellular) == nil)
+
+    for link in [Link.cellular, .wifi, .other] {
+      let direct = Home(connection: old, link: link) { connection, route, _ in
+        precondition(route == .direct && connection.host == host)
+        return .sample
+      }
+      await direct.refresh()
+      precondition(direct.canControl && direct.connectionLabel == "Direct")
     }
-    for ip in ["1.1.1.1", "8.8.8.8"] {
-      direct.publicIP = ip
-      direct = try JSONDecoder().decode(Connection.self, from: JSONEncoder().encode(direct))
-      precondition(route(.wifi)?.host == local)
-      precondition(route(.cellular) == Route(host: ip, remote: true))
-      precondition(route(.unavailable) == nil)
+    device.wireGuard = profile
+    var calls: [Route] = []
+    var local = false
+    let home = Home(connection: device, link: .cellular) { _, route, body in
+      calls.append(route)
+      if route == .direct && !local { throw URLError(.timedOut) }
+      if body != nil { throw URLError(.networkConnectionLost) }
+      return .sample
     }
-    direct.cellular = false
-    precondition(route(.cellular) == nil)
+    await home.refresh()
+    await home.refresh()
+    precondition(calls == [.direct, .wireGuard, .wireGuard] && home.connectionLabel == "WireGuard")
+    home.change("preset", "eco")
+    while home.busy { await Task.yield() }
+    precondition(calls.count == 4 && calls.last == .wireGuard)
+    local = true
+    home.restart()
+    await home.refresh()
+    precondition(calls.last == .direct && home.canControl)
+    for failure: Error in [
+      Problem.access, Problem.certificate, URLError(.serverCertificateUntrusted),
+      URLError(.cancelled),
+    ] {
+      let blocked = Home(connection: device, link: .wifi) { _, route, _ in
+        precondition(route == .direct)
+        throw failure
+      }
+      await blocked.refresh()
+      precondition(blocked.offline)
+    }
     print("Routing checks passed")
   }
 }

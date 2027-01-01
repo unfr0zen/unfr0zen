@@ -13,3 +13,6 @@ INFOPLIST_KEY_NSCameraUsageDescription = Scan a pairing QR code to connect to yo
 INFOPLIST_KEY_NSLocalNetworkUsageDescription = Read and adjust your thermostat on your home network.
 ALWAYS_SEARCH_USER_PATHS = NO
 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
+SWIFT_OBJC_BRIDGING_HEADER = WireGuard/Tunnel.h
+OTHER_LDFLAGS = $(inherited) -lNestTunnel -framework Security -framework CoreFoundation -lresolv
+ENABLE_USER_SCRIPT_SANDBOXING = NO
