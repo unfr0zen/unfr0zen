@@ -355,6 +355,7 @@ pub fn start(settings: Settings, bridge: Arc<Bridge>) {
         loop {
             let started = std::time::Instant::now();
             let result = run(&settings, nest.clone(), &changes, alarm.as_ref());
+            block_on_transport(ble::stop(), crate::device::current().bluez());
             // Not operational again until the next run says so.
             SLEEP_BLOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
             EXCHANGE_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -685,14 +686,15 @@ fn label_node<S: rs_matter::persist::KvBlobStoreAccess>(matter: &Matter, kv: S, 
     }
 }
 
-/// BlueZ's zbus connection needs a Tokio reactor on Matter's own thread.
-fn block_on_transport<F: std::future::Future>(future: F, bluez: bool) -> Result<F::Output, Error> {
+/// BlueZ's zbus connection needs a Tokio reactor on Matter's own thread, the
+/// same for every run of the service, which the connection outlives.
+fn block_on_transport<F: std::future::Future>(future: F, bluez: bool) -> F::Output {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
     if bluez {
-        let runtime =
-            tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| ErrorCode::StdIoError)?;
-        Ok(runtime.block_on(future))
+        let build = || tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a Tokio runtime");
+        RUNTIME.get_or_init(build).block_on(future)
     } else {
-        Ok(futures_lite::future::block_on(future))
+        futures_lite::future::block_on(future)
     }
 }
 
@@ -1285,7 +1287,7 @@ fn run_network<C: NetworkController>(
         select4(&mut respond, &mut im_job, &mut report, &mut updates).coalesce(),
         &mut commissionable,
     );
-    block_on_transport(all.coalesce(), crate::device::current().bluez())??;
+    block_on_transport(all.coalesce(), crate::device::current().bluez())?;
     Ok(reshaped.get())
 }
 
@@ -2309,9 +2311,15 @@ mod tests {
                 tokio::task::spawn_blocking(|| 42).await.unwrap()
             },
             true,
-        )
-        .unwrap();
+        );
         assert_eq!(answer, 42);
+    }
+
+    #[test]
+    fn a_bluez_connection_goes_on_in_the_next_run_of_the_service() {
+        let (sender, receiver) = async_channel::bounded(1);
+        block_on_transport(async { drop(tokio::spawn(async move { sender.send(42).await })) }, true);
+        assert_eq!(block_on_transport(receiver.recv(), true), Ok(42));
     }
 
     /// The unit with these buckets, as the cluster handlers see it.

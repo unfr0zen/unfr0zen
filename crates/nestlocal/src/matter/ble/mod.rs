@@ -21,6 +21,12 @@ static USABLE: AtomicBool = AtomicBool::new(true);
 /// for it, and only for it.
 static WANTED: AtomicBool = AtomicBool::new(false);
 
+/// Ends the advertising of a pairing the service stopped in.
+pub async fn stop() {
+    #[cfg(target_os = "linux")]
+    embassy_futures::select::select(bluez::stop(), async_io::Timer::after(Duration::from_secs(5))).await;
+}
+
 pub fn want(wanted: bool) {
     WANTED.store(wanted, Ordering::SeqCst);
 }

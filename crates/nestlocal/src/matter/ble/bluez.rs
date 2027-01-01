@@ -1,14 +1,14 @@
 //! Matter's GATT service on the Thermostat E's Broadcom controller. BlueZ
 //! owns the HCI UART and gives C2 indications a sequenced-packet socket.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixDatagram;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_channel::Sender;
+use async_channel::{Receiver, Sender};
 use async_io::Async;
 use embassy_futures::select::{select4, Either4};
 use futures_lite::StreamExt;
@@ -17,7 +17,7 @@ use rs_matter::transport::network::{
     BtAddr,
 };
 use rs_matter::{BasicCommData, Matter};
-use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
+use zbus::{ObjectPath, OwnedVariant, Variant};
 
 const APP: &str = "/org/unfr0zen/matter";
 const SERVICE_PATH: &str = "/org/unfr0zen/matter/service";
@@ -64,34 +64,39 @@ fn options(values: &HashMap<&str, Variant<'_>>) -> zbus::fdo::Result<(Option<BtA
     Ok((peer, mtu))
 }
 
-struct Service;
-#[zbus::interface(name = "org.bluez.GattService1")]
-impl Service {
-    #[zbus(property, name = "UUID")]
-    fn uuid(&self) -> &str {
-        SERVICE_UUID
-    }
-    #[zbus(property)]
-    fn primary(&self) -> bool {
-        true
+type Properties = BTreeMap<&'static str, Variant<'static>>;
+
+/// The service and its characteristics, in the order BlueZ numbers their
+/// attributes in: the same each time, as commissioners remember the numbers.
+fn objects() -> BTreeMap<ObjectPath<'static>, BTreeMap<&'static str, Properties>> {
+    let path = |path| ObjectPath::try_from(path).unwrap();
+    let characteristic = |uuid: &'static str, flag: &'static str| {
+        let service = Variant::from(path(SERVICE_PATH));
+        BTreeMap::from([("UUID", uuid.into()), ("Service", service), ("Flags", vec![flag].into())])
+    };
+    let service = BTreeMap::from([("UUID", SERVICE_UUID.into()), ("Primary", true.into())]);
+    let c1 = characteristic(C1_UUID, "write");
+    let mut c2 = characteristic(C2_UUID, "indicate");
+    // Its presence has BlueZ call AcquireNotify.
+    c2.insert("NotifyAcquired", false.into());
+    BTreeMap::from([
+        (path(SERVICE_PATH), BTreeMap::from([("org.bluez.GattService1", service)])),
+        (path(C1_PATH), BTreeMap::from([("org.bluez.GattCharacteristic1", c1)])),
+        (path(C2_PATH), BTreeMap::from([("org.bluez.GattCharacteristic1", c2)])),
+    ])
+}
+
+struct Objects;
+#[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
+impl Objects {
+    fn get_managed_objects(&self) -> BTreeMap<ObjectPath<'static>, BTreeMap<&'static str, Properties>> {
+        objects()
     }
 }
 
 struct C1(Sender<Event>);
 #[zbus::interface(name = "org.bluez.GattCharacteristic1")]
 impl C1 {
-    #[zbus(property, name = "UUID")]
-    fn uuid(&self) -> &str {
-        C1_UUID
-    }
-    #[zbus(property)]
-    fn service(&self) -> OwnedObjectPath {
-        SERVICE_PATH.try_into().unwrap()
-    }
-    #[zbus(property)]
-    fn flags(&self) -> Vec<&str> {
-        vec!["write"]
-    }
     async fn write_value(&self, value: Vec<u8>, args: HashMap<&str, Variant<'_>>) -> zbus::fdo::Result<()> {
         let (peer, mtu) = options(&args)?;
         let peer = peer.ok_or_else(|| zbus::fdo::Error::InvalidArgs("the write names no device".into()))?;
@@ -108,22 +113,6 @@ struct C2 {
 }
 #[zbus::interface(name = "org.bluez.GattCharacteristic1")]
 impl C2 {
-    #[zbus(property, name = "UUID")]
-    fn uuid(&self) -> &str {
-        C2_UUID
-    }
-    #[zbus(property)]
-    fn service(&self) -> OwnedObjectPath {
-        SERVICE_PATH.try_into().unwrap()
-    }
-    #[zbus(property)]
-    fn flags(&self) -> Vec<&str> {
-        vec!["indicate"]
-    }
-    #[zbus(property)]
-    fn notify_acquired(&self) -> bool {
-        self.acquired.load(Ordering::SeqCst)
-    }
     fn confirm(&self) {}
     async fn acquire_notify(&self, args: HashMap<&str, Variant<'_>>) -> zbus::fdo::Result<(zbus::OwnedFd, u16)> {
         let (peer, mtu) = options(&args)?;
@@ -194,7 +183,17 @@ async fn confirmation(socket: Option<&Async<UnixDatagram>>) -> std::io::Result<u
     }
 }
 
-pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &str) -> Result<(), String> {
+/// What BlueZ serves for Matter. It stays from one run of the service to the
+/// next: registered again, its attributes get other numbers.
+struct Application {
+    advertising_manager: zbus::Proxy<'static>,
+    owners: zbus::proxy::OwnerChangedStream<'static>,
+    events: Receiver<Event>,
+    acquired: Arc<AtomicBool>,
+    advertising: bool,
+}
+
+async fn register(matter: &Matter<'_>, comm: &BasicCommData, serial: &str) -> Result<Application, String> {
     let bus = zbus::Connection::system().await.map_err(|e| e.to_string())?;
     let om = zbus::fdo::ObjectManagerProxy::new(&bus, "org.bluez", "/").await.map_err(|e| e.to_string())?;
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -213,15 +212,14 @@ pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial:
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
     let adapter_proxy =
-        zbus::Proxy::new(&bus, "org.bluez", adapter.as_str(), "org.bluez.Adapter1").await.map_err(|e| e.to_string())?;
+        zbus::Proxy::new(&bus, "org.bluez", adapter.clone(), "org.bluez.Adapter1").await.map_err(|e| e.to_string())?;
     adapter_proxy.set_property("Powered", true).await.map_err(|e| e.to_string())?;
     // A BlueZ that starts again does not know what this registers below.
-    let mut owners = adapter_proxy.receive_owner_changed().await.map_err(|e| e.to_string())?;
+    let owners = adapter_proxy.receive_owner_changed().await.map_err(|e| e.to_string())?;
     let (sender, events) = async_channel::bounded(8);
     let acquired = Arc::new(AtomicBool::new(false));
     let server = bus.object_server();
-    server.at(APP, zbus::fdo::ObjectManager).await.map_err(|e| e.to_string())?;
-    server.at(SERVICE_PATH, Service).await.map_err(|e| e.to_string())?;
+    server.at(APP, Objects).await.map_err(|e| e.to_string())?;
     server.at(C1_PATH, C1(sender.clone())).await.map_err(|e| e.to_string())?;
     server.at(C2_PATH, C2 { events: sender, acquired: acquired.clone() }).await.map_err(|e| e.to_string())?;
     let info = rs_matter::dm::clusters::basic_info::BasicInfoConfig {
@@ -234,7 +232,7 @@ pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial:
     let manager = zbus::Proxy::new(&bus, "org.bluez", adapter.as_str(), "org.bluez.GattManager1")
         .await
         .map_err(|e| e.to_string())?;
-    let advertising_manager = zbus::Proxy::new(&bus, "org.bluez", adapter.as_str(), "org.bluez.LEAdvertisingManager1")
+    let advertising_manager = zbus::Proxy::new(&bus, "org.bluez", adapter.clone(), "org.bluez.LEAdvertisingManager1")
         .await
         .map_err(|e| e.to_string())?;
     manager
@@ -245,6 +243,50 @@ pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial:
         .await
         .map_err(|e| e.to_string())?;
     crate::logf!("matter BLE: BlueZ peripheral ready");
+    Ok(Application { advertising_manager, owners, events, acquired, advertising: false })
+}
+
+impl Application {
+    async fn advertise(&mut self, on: bool) -> Result<(), String> {
+        let path = ObjectPath::try_from(AD_PATH).unwrap();
+        let manager = &self.advertising_manager;
+        if on {
+            let body = (path, HashMap::<String, OwnedVariant>::new());
+            manager.call::<_, _, ()>("RegisterAdvertisement", &body).await.map_err(|e| e.to_string())?;
+        } else {
+            // It fails where BlueZ has dropped the advertisement itself.
+            let _ = manager.call::<_, _, ()>("UnregisterAdvertisement", &(path,)).await;
+        }
+        self.advertising = on;
+        Ok(())
+    }
+}
+
+static APPLICATION: tokio::sync::Mutex<Option<Application>> = tokio::sync::Mutex::const_new(None);
+
+pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &str) -> Result<(), String> {
+    let mut application = APPLICATION.lock().await;
+    if application.is_none() {
+        *application = Some(register(matter, comm, serial).await?);
+    }
+    pair(application.as_mut().unwrap(), btp).await?;
+    *application = None;
+    Err("BlueZ stopped".into())
+}
+
+/// Ends the advertising of a pairing the service stopped in, whether it knew
+/// that BlueZ had begun it or not.
+pub async fn stop() {
+    if let Some(application) = APPLICATION.lock().await.as_mut() {
+        let _ = application.advertise(false).await;
+    }
+}
+
+/// Serves pairings until BlueZ stops.
+async fn pair(application: &mut Application, btp: &Btp) -> Result<(), String> {
+    // What is left of a pairing the service's last run stopped in.
+    while application.events.try_recv().is_ok() {}
+    application.acquired.store(false, Ordering::SeqCst);
     let mut socket: Option<Async<UnixDatagram>> = None;
     let mut connected: Option<BtAddr> = None;
     // The peer whose handshake request BTP holds: commissioners write it
@@ -252,7 +294,6 @@ pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial:
     let mut writer: Option<BtAddr> = None;
     let mut closed_since: Option<Instant> = None;
     let mut mtu = MIN_MTU;
-    let mut advertising = false;
     // The subscriber has gone.
     let mut lost = false;
     loop {
@@ -271,25 +312,13 @@ pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial:
             connected = None;
             writer = None;
             mtu = MIN_MTU;
-            acquired.store(false, Ordering::SeqCst);
+            application.acquired.store(false, Ordering::SeqCst);
             super::CONNECTED.store(false, Ordering::SeqCst);
             btp.reset();
         }
         let advertise = open && connected.is_none();
-        if advertise != advertising {
-            let path = ObjectPath::try_from(AD_PATH).unwrap();
-            if advertise {
-                advertising_manager
-                    .call::<_, _, ()>("RegisterAdvertisement", &(path, HashMap::<String, OwnedVariant>::new()))
-                    .await
-                    .map_err(|e| e.to_string())?;
-            } else {
-                advertising_manager
-                    .call::<_, _, ()>("UnregisterAdvertisement", &(path,))
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-            advertising = advertise;
+        if advertise != application.advertising {
+            application.advertise(advertise).await?;
         }
         if let Some(socket) = &socket {
             let mut packet = [0; 1024];
@@ -300,7 +329,8 @@ pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial:
             }
         }
         let tick = tokio::time::sleep(Duration::from_millis(20));
-        match select4(events.recv(), confirmation(socket.as_ref()), owners.next(), tick).await {
+        let (event, stopped) = (application.events.recv(), application.owners.next());
+        match select4(event, confirmation(socket.as_ref()), stopped, tick).await {
             Either4::First(Ok(Event::Write { peer, mtu: received_mtu, value })) => {
                 if connected.is_none_or(|connected| connected == peer) {
                     if socket.is_some() {
@@ -327,7 +357,7 @@ pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial:
                 super::CONNECTED.store(true, Ordering::SeqCst);
             }
             Either4::Second(Ok(0) | Err(_)) => lost = true,
-            Either4::Third(_) => return Err("BlueZ stopped".into()),
+            Either4::Third(_) => return Ok(()),
             _ => {}
         }
     }
@@ -336,6 +366,12 @@ pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bluez_gets_the_attributes_in_the_same_order_each_time() {
+        let paths: Vec<_> = objects().into_keys().collect();
+        assert_eq!(paths, [SERVICE_PATH, C1_PATH, C2_PATH].map(|path| ObjectPath::try_from(path).unwrap()));
+    }
 
     #[test]
     fn peer_options_accept_an_address_and_reject_invalid_mtu() {
