@@ -74,7 +74,7 @@ TEXT(PHONE_WARNING, "La scansione del nuovo codice scollegherà il telefono attu
 TEXT(PHONE_REPLACE, "Sostituisci iPhone")
 TEXT(PHONE_UNAVAILABLE, "Abbinamento non disponibile")
 TEXT(PHONE_FAILED, "Abbinamento non riuscito. Riprova.")
-TEXT(PHONE_SCAN, "Scansiona con l’app iPhone su questo Wi-Fi. Valido 5 minuti.")
+TEXT(PHONE_SCAN, "Scansiona con unfr0zen su iPhone.")
 TEXT(PHONE_SUCCESS, "iPhone abbinato")
 TEXT(PHONE_EXPIRED, "Codice scaduto. Riapri Abbina iPhone.")
 TEXT(PHONE_CHANGED, "Wi-Fi cambiato. Riapri Abbina iPhone.")

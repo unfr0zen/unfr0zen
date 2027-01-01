@@ -74,7 +74,7 @@ TEXT(PHONE_WARNING, "Escanear el nuevo código desconectará el teléfono actual
 TEXT(PHONE_REPLACE, "Sustituir iPhone")
 TEXT(PHONE_UNAVAILABLE, "Enlace no disponible")
 TEXT(PHONE_FAILED, "No se pudo enlazar. Inténtalo de nuevo.")
-TEXT(PHONE_SCAN, "Escanea en la app del iPhone con esta red Wi-Fi. Válido 5 minutos.")
+TEXT(PHONE_SCAN, "Escanea con unfr0zen en tu iPhone.")
 TEXT(PHONE_SUCCESS, "iPhone enlazado")
 TEXT(PHONE_EXPIRED, "Código caducado. Abre Enlazar iPhone de nuevo.")
 TEXT(PHONE_CHANGED, "La red cambió. Abre Enlazar iPhone de nuevo.")

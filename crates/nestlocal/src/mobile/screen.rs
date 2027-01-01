@@ -17,6 +17,9 @@ use std::{
 };
 use tokio::{net::TcpListener, task::JoinHandle};
 
+// Version 10 has 57 modules. With the four-module border on each side,
+// gen 3 fits four pixels per module and older displays fit two.
+const PHONE_QR_SLOT: usize = 260;
 const WINDOW: Duration = Duration::from_secs(300);
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -39,7 +42,7 @@ pub(super) fn encode<T>(
         &mut [0; 4096],
         &mut output,
         QrCodeEcc::Medium,
-        Version::MIN,
+        Version::new(10),
         Version::MAX,
         None,
         true,
@@ -79,7 +82,8 @@ pub(super) struct Window {
 
 impl Api {
     fn open_window(&self, ip: Ipv4Addr, pin: &str, replace: bool, token: &str) -> Result<Vec<u8>, Error> {
-        let png = encode(ip, pin, token, |qr| ui::qr_png(195, qr.size() as u32, |x, y| qr.get_module(x, y)))??;
+        let png =
+            encode(ip, pin, token, |qr| ui::qr_png(PHONE_QR_SLOT, qr.size() as u32, |x, y| qr.get_module(x, y)))??;
         let mut window = self.window.lock().unwrap();
         if !replace && self.dir.join("phone.sha256").exists() {
             return Err("already paired".into());
@@ -155,7 +159,7 @@ async fn open(api: &Arc<Api>, listener: &mut Option<JoinHandle<()>>, ip: Ipv4Add
     api.listener(listener).await?;
     let png = api.open_window(ip, &pin, replace, &secret()?)?;
     ui::publish("phone.png", &png)?;
-    ui::publish("phone.status", b"Scan in the iPhone app on this Wi-Fi. Valid for 5 minutes.")?;
+    ui::publish("phone.status", b"Scan with unfr0zen on your iPhone.")?;
     Ok(())
 }
 
@@ -271,7 +275,7 @@ mod tests {
     fn screen_code_pins_the_persistent_identity_and_replaces_only_after_redemption() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("mobile");
-        let ip = Ipv4Addr::new(192, 168, 100, 200);
+        let ip = Ipv4Addr::new(10, 0, 0, 1);
         let pin = identity(&dir, ip).unwrap();
         let api = Api::new(test_bridge(), Liveness::new(WINDOW), &dir);
         api.tls().unwrap();
@@ -282,7 +286,7 @@ mod tests {
         assert!(!dir.join("pair.sha256").exists());
         let reader = png::Decoder::new(io::Cursor::new(image)).read_info().unwrap();
         assert_eq!(reader.info().width, reader.info().height);
-        assert!((120..=195).contains(&reader.info().width));
+        assert_eq!(reader.info().width, 260);
         assert_eq!(api.redeem(&secret().unwrap()), Err(Status::UNAUTHORIZED));
         let result = api.redeem(&token).unwrap();
         assert_eq!(api.redeem(&token), Err(Status::UNAUTHORIZED));
@@ -307,12 +311,12 @@ mod tests {
     #[test]
     fn phone_qr_fits_native_slot_at_maximum_private_address_length() {
         let png = encode(Ipv4Addr::new(192, 168, 100, 200), &"a".repeat(64), &"b".repeat(64), |qr| {
-            ui::qr_png(195, qr.size() as u32, |x, y| qr.get_module(x, y))
+            ui::qr_png(PHONE_QR_SLOT, qr.size() as u32, |x, y| qr.get_module(x, y))
         })
         .unwrap()
         .unwrap();
         let reader = png::Decoder::new(io::Cursor::new(&png)).read_info().unwrap();
-        assert_eq!(reader.info().width, 195);
+        assert_eq!(reader.info().width, 260);
         if let Some(path) = std::env::var_os("NEST_TEST_PHONE_PNG") {
             fs::write(path, png).unwrap();
         }

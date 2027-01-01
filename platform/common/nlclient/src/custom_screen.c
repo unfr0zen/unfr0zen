@@ -263,7 +263,7 @@ DECLARE_LAYOUT(SECTIONS);
 #define NOT_ENABLED          "Not enabled or service unavailable"
 
 /* The largest images shown: Doom's title is wider than the others. */
-#define PHONE_IMAGE_MAX      195 /* 65 modules at three pixels each. */
+#define PHONE_IMAGE_MAX      260 /* 65 modules at four pixels each. */
 #define IMAGE_MAX            192
 #define DOOM_IMAGE_MAX_WIDTH 256
 /* The spinner's frames, activity-0.png to activity-7.png. */
@@ -454,6 +454,7 @@ struct custom_state {
     void *image;
 #endif
     text_config config;
+    text_config phone_prompt;
     nl_string text[3];
     nl_string *choices;
     int choice_capacity;
@@ -1407,11 +1408,20 @@ static void show(void *raw, int opening) {
         localized_copy(s, &s->choices[1], "BACK");
         clear_choices(s, 2);
     } else if (s->flow.page == CUSTOM_PHONE) {
-        native_string_copy(&s->text[0], s->activity_started ? heading : custom_tr(s->locale, "Pair iPhone"));
-        localized_copy(s, &s->text[1],
-                       s->flow.action_failed ? "Pairing unavailable"
-                       : !s->status[0]       ? "Opening pairing..."
-                                             : s->status);
+        if (s->activity_started) {
+            /* The QR occupies the upper part of the display. Keep the prompt
+             * and the one action together below it without a scrolling title. */
+            native_string_copy(&s->text[0], "");
+            localized_copy(s, &s->text[1], "Scan with unfr0zen on your iPhone.");
+            native_config_invalidate(&s->phone_prompt);
+            s->config.text_count = 1;
+        } else {
+            localized_copy(s, &s->text[0], "Pair iPhone");
+            localized_copy(s, &s->text[1],
+                           s->flow.action_failed ? "Pairing unavailable"
+                           : !s->status[0]       ? "Opening pairing..."
+                                                 : s->status);
+        }
         localized_copy(s, &s->choices[0], s->activity_started ? "CANCEL" : "BACK");
         clear_choices(s, 1);
     } else if (s->flow.page == CUSTOM_SCHEDULE_HOME) {
@@ -1778,14 +1788,24 @@ static int draw(void *raw, void *context) {
     /* The stock legal renderer initializes this same nlLayer text style. */
     void (*set_style)(void *, int, int) = PTR(PTR(base, 0), COMMON_SET_STYLE_SLOT);
     set_style(base, style, OPAQUE);
-    int y = native_config_y(&s->config, context, WORD(base, COMMON_TEXT_BOX), 0, FIXED_ONE);
+    int anchor = native_config_y(&s->config, context, WORD(base, COMMON_TEXT_BOX), 0, FIXED_ONE);
     /* The home and Doom images start at the viewport edge. Pairing headings and
      * text-only pages retain the circular display's safe inset. */
     int pictured = s->flow.page == CUSTOM_HOME || s->flow.page == CUSTOM_DOOM;
     int inset = SCALED(s, pictured ? PICTURED_INSET : TEXT_INSET);
-    y = (s->at_top ? 0 : (int)FLOAT(raw, LAYER_SCROLL_Y)) - y - inset;
+    int y = (s->at_top ? 0 : (int)FLOAT(raw, LAYER_SCROLL_Y)) - anchor - inset;
     void *image = PAGE_IMAGE(raw);
-    if (image && (pictured || s->flow.page == CUSTOM_MATTER_PAIRING || s->flow.page == CUSTOM_PHONE)) {
+    if (image && s->flow.page == CUSTOM_PHONE && s->activity_started) {
+        draw_image_fn *draw_image = PTR(PTR(context, 0), CONTEXT_DRAW_IMAGE_SLOT);
+        int bottom = SCALED(s, 65);
+        draw_image(context, -native_image_width(image) / 2, bottom - native_image_height(image), image, style);
+        /* Separate the prompt from the button to omit the stock paragraph gap.
+         * Coordinates are relative to the centre of the round display. */
+        int prompt = native_config_y(&s->phone_prompt, context, WORD(base, COMMON_TEXT_BOX), 0, FIXED_ONE);
+        native_config_draw(base, context, &s->phone_prompt, 0, bottom + SCALED(s, 33) - prompt, OPAQUE, 0, style,
+                           FIXED_ONE);
+        y = -anchor;
+    } else if (image && (pictured || s->flow.page == CUSTOM_MATTER_PAIRING)) {
         draw_image_fn *draw_image = PTR(PTR(context, 0), CONTEXT_DRAW_IMAGE_SLOT);
 #ifdef CUSTOM_TRACE
         if (!s->image_traced) {
@@ -1798,12 +1818,11 @@ static int draw(void *raw, void *context) {
          * This remains correct when returning with a different selection. */
         int text_y = native_config_y(&s->config, context, WORD(base, COMMON_TEXT_BOX), 1, FIXED_ONE);
         int width = native_image_width(image), height = native_image_height(image);
-        int top =
-            y + text_y -
-            SCALED(s, IMAGE_LIFT + ((custom_matter(s->flow.page) || s->flow.page == CUSTOM_PHONE) ? MATTER_IMAGE_LIFT
-                                    : s->flow.page == CUSTOM_DOOM                                 ? DOOM_IMAGE_LIFT
-                                                                                                  : 0)) -
-            (s->display >= GEN3_WIDTH ? 0 : GEN2_TEXT_RISE);
+        int top = y + text_y -
+                  SCALED(s, IMAGE_LIFT + (custom_matter(s->flow.page)   ? MATTER_IMAGE_LIFT
+                                          : s->flow.page == CUSTOM_DOOM ? DOOM_IMAGE_LIFT
+                                                                        : 0)) -
+                  (s->display >= GEN3_WIDTH ? 0 : GEN2_TEXT_RISE);
         /* The home and Doom images are the gen 3's size, scaled down here;
          * nestlocal draws the Matter code at the display's own. */
         if (pictured && s->display != GEN3_WIDTH) {
@@ -2106,6 +2125,10 @@ static void *build_screen(void *globals, void *handler, const char *name) {
     s->flags[0] = 0;
     s->config.choices = s->choices;
     s->config.cache_id = -1;
+    s->phone_prompt.text_count = 1;
+    s->phone_prompt.text = &s->text[1];
+    s->phone_prompt.flags = &s->flags[1];
+    s->phone_prompt.cache_id = -1;
     for (int i = 0; i < 3; i++)
         native_string_ctor(&s->text[i]);
     choices_capacity(s, CHOICE_ROWS);

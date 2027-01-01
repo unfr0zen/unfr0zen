@@ -74,7 +74,7 @@ TEXT(PHONE_WARNING, "Scanner le nouveau code déconnectera le téléphone actuel
 TEXT(PHONE_REPLACE, "Remplacer l’iPhone")
 TEXT(PHONE_UNAVAILABLE, "Jumelage indisponible")
 TEXT(PHONE_FAILED, "Jumelage impossible. Réessayez.")
-TEXT(PHONE_SCAN, "Scannez dans l’app iPhone sur ce Wi-Fi. Valable 5 minutes.")
+TEXT(PHONE_SCAN, "Scannez via unfr0zen sur iPhone.")
 TEXT(PHONE_SUCCESS, "iPhone jumelé")
 TEXT(PHONE_EXPIRED, "Code expiré. Rouvrez Jumeler un iPhone.")
 TEXT(PHONE_CHANGED, "Wi-Fi modifié. Rouvrez Jumeler un iPhone.")

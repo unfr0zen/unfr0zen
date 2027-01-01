@@ -54,7 +54,7 @@ that set up the unit (`/etc/unfr0zen/version`), and DONE. When nestlocal publish
 above DONE. The native screen sends `P` (pair), `R` (confirmed replacement)
 or `C` (cancel) in `phone.request`. The service publishes `phone.png` before
 the scan prompt in `phone.status` and removes it when pairing closes. The QR
-has a four-module margin and an integral scale, up to 195 px on gen 3 or
+has a four-module margin and an integral scale, 260 px on gen 3 or
 130 px on the smaller displays. The Matter files are separate.
 
 A separate
