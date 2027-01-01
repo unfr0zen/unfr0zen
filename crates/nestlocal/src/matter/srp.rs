@@ -128,18 +128,24 @@ pub(super) async fn command_to(_: &std::path::Path, _: &str) -> std::io::Result<
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+/// The services to have the border router remove, one of a kind at a time: Apple's refuses an update that removes two,
+/// with all else in it. One whose removal is under way goes first, even if it is wanted again.
 fn obsolete_services<'a>(listing: &'a str, wanted: &[Service]) -> Vec<(&'a str, &'a str)> {
-    listing
+    let mut obsolete: Vec<_> = listing
         .lines()
         .filter_map(|line| {
             let line = line.trim_start_matches("> ").strip_prefix("instance:\"")?;
             let (name, line) = line.split_once("\", name:\"")?;
-            let (kind, _) = line.split_once('"')?;
+            let (kind, state) = line.split_once("\", state:")?;
             let kind = kind.split(',').next()?;
-            (matches!(kind, OPERATIONAL | "_matterc._udp") && !wanted.iter().any(|s| s.name == name && s.kind == kind))
-                .then_some((name, kind))
+            let waiting = !state.starts_with("ToRemove") && !state.starts_with("Removing");
+            let kept = waiting && wanted.iter().any(|s| s.name == name && s.kind == kind);
+            (matches!(kind, OPERATIONAL | "_matterc._udp") && !kept).then_some((kind, waiting, name))
         })
-        .collect()
+        .collect();
+    obsolete.sort_unstable();
+    obsolete.dedup_by_key(|(kind, ..)| *kind);
+    obsolete.into_iter().map(|(kind, _, name)| (name, kind)).collect()
 }
 
 /// Whether the border router took all that `wanted` has for controllers.
@@ -210,6 +216,8 @@ pub async fn run(matter: &Matter<'_>, serial: &str) -> Result<(), Error> {
             let mut changed = false;
             let listing = command("srp client service").await?;
             for (name, kind) in obsolete_services(&listing, &wanted) {
+                // One that is wanted again is added anew below.
+                registered.retain(|service| service.name != name);
                 command(&format!("srp client service remove {name} {kind}")).await?;
             }
             for service in &wanted {
@@ -348,6 +356,24 @@ mod tests {
         let wanted = vec![Service { name: "B".into(), kind: "_matter._tcp".into(), add: String::new() }];
         assert_eq!(obsolete_services(listing, &wanted), vec![("A", "_matterc._udp")]);
         assert!(obsolete_services("Done\r\n", &wanted).is_empty());
+    }
+
+    #[test]
+    fn services_are_removed_one_of_a_kind_at_a_time() {
+        let listing = |third: &str| {
+            format!(
+                "> instance:\"A\", name:\"_matter._tcp,_IFABRIC\", state:Registered, port:5540\r\n\
+                 instance:\"B\", name:\"_matterc._udp,_L3840\", state:ToAdd, port:5540\r\n\
+                 instance:\"C\", name:\"_matter._tcp,_IFABRIC\", state:{third}, port:5540\r\nDone\r\n"
+            )
+        };
+        assert_eq!(obsolete_services(&listing("Registered"), &[]), [("A", "_matter._tcp"), ("B", "_matterc._udp")]);
+        let again = Service { name: "C".into(), kind: "_matter._tcp".into(), add: String::new() };
+        for state in ["ToRemove", "Removing"] {
+            let going = [("C", "_matter._tcp"), ("B", "_matterc._udp")];
+            assert_eq!(obsolete_services(&listing(state), &[]), going);
+            assert_eq!(obsolete_services(&listing(state), std::slice::from_ref(&again)), going, "A waits for C");
+        }
     }
 
     #[test]
