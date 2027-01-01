@@ -88,25 +88,42 @@ fn confirm(b: &Bridge) {
             b.store.confirm(key, obj.revision);
         }
     }
+    update_stages(b);
+}
+
+// The virtual plant responds to the confirmed setpoint, including Eco limits.
+fn update_stages(b: &Bridge) {
+    let Ok(state) = snapshot(b) else { return };
+    let (Some(now), Some(target)) = (state["current_temperature"].as_f64(), state["target"].as_f64()) else { return };
+    let heat = state["mode"] == "heat" && now < target;
+    let cool = state["mode"] == "cool" && now > target;
+    if heat != (state["action"] == "heating") || cool != (state["action"] == "cooling") {
+        b.store.merge(SHARED, &crate::fields! {"hvac_heater_state"=>heat,"hvac_ac_state"=>cool}, 0, 0, true);
+    }
 }
 
 fn approach(now: f64, target: f64, step: f64) -> f64 {
     now + (target - now).clamp(-step, step)
 }
 
+fn advance_room(b: &Bridge, state: &Value) {
+    let now = state["current_temperature"].as_f64().unwrap_or(19.);
+    let target = state["target"].as_f64().unwrap_or(now);
+    let ambient = 18.;
+    let goal = match state["mode"].as_str() {
+        Some("heat") => target.max(ambient),
+        Some("cool") => target.min(ambient),
+        _ => ambient,
+    };
+    b.store.merge(SHARED, &crate::fields! {"current_temperature"=>approach(now,goal,0.5)}, 0, 0, true);
+    update_stages(b);
+}
+
 async fn room(b: Arc<Bridge>) {
     loop {
         sleep(Duration::from_secs(8)).await;
         let Ok(state) = snapshot(&b) else { continue };
-        let now = state["current_temperature"].as_f64().unwrap_or(19.);
-        let target = state["target"].as_f64().unwrap_or(now);
-        let ambient = 18.;
-        let goal = match state["mode"].as_str() {
-            Some("heat") => target.max(ambient),
-            Some("cool") => target.min(ambient),
-            _ => ambient,
-        };
-        b.store.merge(SHARED, &crate::fields! {"current_temperature"=>approach(now,goal,0.5)}, 0, 0, true);
+        advance_room(&b, &state);
         if let (Some(t), Some(set)) = (state["hot_water_temperature"].as_f64(), state[super::WATER].as_f64()) {
             b.opentherm.simulate_water(approach(t, set, 1.));
         }
@@ -179,6 +196,7 @@ impl Console {
                 "room" => {
                     let t = value.as_f64().filter(|t| (0.0..=45.0).contains(t)).ok_or("invalid room reading")?;
                     b.store.merge(SHARED, &crate::fields! {"current_temperature"=>t}, 0, 0, true);
+                    update_stages(b);
                 }
                 _ => {
                     let _write = self.api.writing.try_lock()?;
@@ -267,6 +285,7 @@ async fn start(ip: Ipv4Addr, dir: &Path) -> Result<(), Error> {
             for object in objects {
                 b.store.confirm(&object.key, object.revision);
             }
+            update_stages(&b);
         }
     });
     println!("Virtual Nest 3 at http://{CONSOLE} · phone API on {ip}:8443");
@@ -303,6 +322,12 @@ mod tests {
         confirm(&bridge);
         let display = console.control(Value::Null).await.unwrap();
         assert_eq!(display["reading"]["target"], 23.5);
+        assert_eq!(display["reading"]["action"], "heating");
+        let below = console.control(json!({"room":23.0})).await.unwrap();
+        assert_eq!(below["reading"]["action"], "heating");
+        advance_room(&bridge, &below["reading"]);
+        let at_target = console.control(Value::Null).await.unwrap();
+        assert_eq!(at_target["reading"]["action"], "idle");
         assert!(display["qr"].as_array().unwrap().len() > 40);
         console.control(json!({"preset":"eco"})).await.unwrap();
         assert_eq!(snapshot(&bridge).unwrap()["target"].as_f64(), Some(16.0));

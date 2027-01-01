@@ -20,7 +20,7 @@ class TestServer(AioHTTPTestCase):
         return api(self.device, Path(folder.name), "single-use")
 
     def update(self, target):
-        state = {"mode": "heat", "target": target, "preset": "none", WATER: 60, "secret": "omit"}
+        state = {"mode": "heat", "action": "heating", "target": target, "preset": "none", WATER: 60, "secret": "omit"}
         self.device.receive("nestlocal/ABC/state", json.dumps(state).encode())
 
     async def pair(self):
@@ -35,6 +35,7 @@ class TestServer(AioHTTPTestCase):
         self.assertEqual(replay.status, 401)
         state = await (await self.client.get("/api/v1/state", headers=auth)).json()
         self.assertNotIn("secret", state)
+        self.assertEqual(state["action"], "heating")
         self.assertIsNone(state[WATER])
 
     async def test_invalid_changes_are_not_sent(self):

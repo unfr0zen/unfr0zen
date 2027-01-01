@@ -79,6 +79,7 @@ fn snapshot(bridge: &Bridge) -> Result<Value, Status> {
         matches!(
             key.as_str(),
             "mode"
+                | "action"
                 | "preset"
                 | "target"
                 | "current_temperature"
@@ -280,6 +281,9 @@ mod tests {
         );
         let data = snapshot(&bridge).unwrap();
         assert_eq!(data["target"].as_f64(), Some(21.5));
+        assert_eq!(data["action"], "idle");
+        bridge.store.merge("shared.S", &crate::fields! {"hvac_heater_state"=>true}, 0, 0, true);
+        assert_eq!(snapshot(&bridge).unwrap()["action"], "heating");
         assert_eq!(data["local_ip"], "192.168.1.2");
         assert!(!data.as_object().unwrap().contains_key("schedule"));
     }

@@ -18,7 +18,7 @@ import segno
 from aiohttp import web
 
 FIELDS = """
-mode target preset current_temperature current_humidity temperature_scale
+mode action target preset current_temperature current_humidity temperature_scale
 battery_level current_version local_ip rssi opentherm_hot_water_target
 """.split()
 WATER = "opentherm_hot_water_target"
