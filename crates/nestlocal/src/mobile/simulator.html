@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Nest 3 simulator · unfr0zen</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #f7f4ed;
+        color: #262c29;
+        font:
+          16px -apple-system,
+          BlinkMacSystemFont,
+          Arial,
+          sans-serif;
+      }
+      header,
+      main {
+        max-width: 1160px;
+        margin: auto;
+        padding: 0 36px;
+      }
+      header,
+      .row,
+      .brand,
+      .group,
+      button {
+        display: flex;
+        align-items: center;
+      }
+      header,
+      .row {
+        justify-content: space-between;
+      }
+      header {
+        height: 82px;
+        border-bottom: 1px solid #dcdad0;
+      }
+      .brand {
+        font-size: 21px;
+        font-weight: 720;
+        letter-spacing: -0.7px;
+        gap: 12px;
+      }
+      .logo {
+        border: 6px solid #bd5025;
+        border-radius: 50%;
+        width: 30px;
+        height: 30px;
+        border-bottom-color: transparent;
+        transform: rotate(25deg);
+      }
+      small,
+      .muted {
+        color: #696e68;
+        font-size: 14px;
+        line-height: 1.55;
+      }
+      .brand small {
+        border-left: 1px solid #c9c7bc;
+        padding-left: 14px;
+        font-weight: 500;
+        letter-spacing: 0;
+      }
+      main {
+        display: grid;
+        grid-template-columns: 1.3fr 1fr;
+        align-items: center;
+        gap: 6%;
+        padding-block: 46px;
+      }
+      section {
+        text-align: center;
+      }
+      .ring {
+        width: min(100%, 520px);
+        aspect-ratio: 1;
+        border-radius: 50%;
+        padding: 2.7%;
+        margin: 0 auto 34px;
+        background: conic-gradient(
+          #888784,
+          #fafafa 13%,
+          #a7a5a2 19%,
+          #535454 25%,
+          #e9e9e6 41%,
+          #93918b 52%,
+          #fff 64%,
+          #62615e 76%,
+          #e3e1dc 88%,
+          #888784
+        );
+        box-shadow:
+          0 25px 32px -17px #30240f70,
+          0 6px 12px #39312338,
+          inset 0 0 4px #494945;
+      }
+      .glass,
+      .face {
+        height: 100%;
+        border-radius: 50%;
+        display: grid;
+        place-items: center;
+      }
+      .glass {
+        padding: 3%;
+        background: linear-gradient(150deg, #40413f, #111 35%, #060707);
+        box-shadow:
+          0 0 5px #000,
+          inset 0 1px 3px #ffffff80;
+      }
+      .face {
+        background: radial-gradient(circle at 50% 40%, #282a2b, #0d1010 80%);
+        color: white;
+        position: relative;
+        width: 100%;
+        container-type: inline-size;
+      }
+      canvas {
+        width: 67%;
+        image-rendering: pixelated;
+        background: #fff;
+      }
+      .dial {
+        position: absolute;
+        inset: 0;
+        display: grid;
+        align-content: center;
+        justify-items: center;
+        gap: 1cqw;
+      }
+      .dial:before {
+        content: "";
+        position: absolute;
+        inset: 3%;
+        border-radius: 50%;
+        background: repeating-conic-gradient(#fff9 0deg 0.45deg, transparent 0.45deg 3deg);
+        mask:
+          radial-gradient(closest-side, transparent 89%, black 90%),
+          conic-gradient(black 0 135deg, transparent 135deg 225deg, black 225deg);
+        mask-composite: intersect;
+      }
+      #big {
+        font-size: 26cqw;
+        letter-spacing: -1.6cqw;
+        font-weight: 550;
+        line-height: 1.1;
+      }
+      #label {
+        font-size: 4cqw;
+        font-weight: 600;
+        letter-spacing: 1px;
+        color: #ffad78;
+      }
+      #now {
+        font-size: 5cqw;
+        color: #e3e3df;
+      }
+      #needle {
+        position: absolute;
+        inset: 2% 49% 50%;
+        background: linear-gradient(#ff883f 17%, transparent 17%);
+        transform-origin: center bottom;
+      }
+      h1 {
+        font-size: clamp(34px, 4vw, 48px);
+        letter-spacing: -1.7px;
+        line-height: 1.05;
+        margin: 6px 0 12px;
+      }
+      h2 {
+        font-size: 23px;
+        margin: 0 0 7px;
+        letter-spacing: -0.65px;
+      }
+      p {
+        margin: 0 auto;
+        max-width: 410px;
+      }
+      button {
+        color: inherit;
+        background: transparent;
+        cursor: pointer;
+        font: inherit;
+        font-weight: 550;
+        justify-content: center;
+        min-height: 42px;
+        border: 0;
+        border-radius: 24px;
+        padding: 0 16px;
+      }
+      button:hover {
+        background: #e2dacf;
+      }
+      button:disabled {
+        opacity: 0.35;
+        cursor: default;
+      }
+      button[aria-pressed="true"] {
+        background: #b94f25;
+        color: #fff;
+      }
+      .group {
+        gap: 4px;
+      }
+      .group.choice {
+        padding: 4px;
+        border-radius: 28px;
+        background: #eae6dc;
+        margin: 22px 0 7px;
+      }
+      .choice button {
+        flex: 1;
+      }
+      .row {
+        padding: 16px 0;
+        gap: 8px;
+        border-bottom: 1px solid #dedbd1;
+        font-weight: 550;
+      }
+      .step button {
+        background: #ebe5db;
+        width: 40px;
+        min-height: 40px;
+        font-size: 24px;
+        font-weight: 400;
+      }
+      .step button:hover {
+        background: #e0d3bd;
+      }
+      output {
+        min-width: 76px;
+        text-align: center;
+        font-size: 21px;
+        font-variant-numeric: tabular-nums;
+      }
+      .eyebrow {
+        font-size: 12px;
+        font-weight: 690;
+        text-transform: uppercase;
+        letter-spacing: 1.7px;
+        color: #a64822;
+      }
+      .online {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        font-size: 14px;
+      }
+      .online:before {
+        content: "";
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: #398064;
+        box-shadow: 0 0 0 4px #dce8df;
+      }
+      .offline:before {
+        background: #bf5624;
+        box-shadow: 0 0 0 4px #f4dfcf;
+      }
+      .network {
+        padding-top: 22px;
+      }
+      .network .row {
+        border: 0;
+        padding: 0 0 10px;
+      }
+      .plain {
+        color: #a64420;
+        text-decoration: underline;
+        text-underline-offset: 3px;
+        font-size: 14px;
+        padding: 0 4px;
+      }
+      #toggle {
+        border: 1px solid #c4c0b5;
+        font-size: 14px;
+      }
+      .bottom {
+        display: flex;
+        justify-content: center;
+        margin-top: 12px;
+      }
+      #error {
+        color: #a13d1c;
+        padding-top: 8px;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      @media (max-width: 820px) {
+        header,
+        main {
+          padding-inline: 20px;
+        }
+        main {
+          grid-template-columns: 1fr;
+          gap: 38px;
+          max-width: 550px;
+          padding-block: 28px;
+        }
+        .brand small {
+          display: none;
+        }
+        .ring {
+          max-width: 410px;
+        }
+        .group button {
+          padding-inline: 12px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="brand"><span class="logo"></span>unfr0zen <small>Nest 3 simulator</small></div>
+      <div class="online" id="status">Starting…</div>
+    </header>
+    <main>
+      <section>
+        <div class="ring">
+          <div class="glass">
+            <div class="face">
+              <canvas id="qr" role="img" hidden aria-label="One-time pairing QR code"></canvas>
+              <div class="dial" id="dial">
+                <i id="needle"></i>
+                <div id="label">DOWNSTAIRS</div>
+                <div id="big">—</div>
+                <div id="now"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <h2 id="heading">Connecting…</h2>
+        <p class="muted" id="hint"></p>
+        <div class="bottom"><button type="button" class="plain" id="view" hidden>Show temperature</button></div>
+      </section>
+      <article>
+        <div class="eyebrow">Virtual thermostat</div>
+        <h1>Downstairs</h1>
+        <div class="muted" id="summary">Waiting for readings</div>
+        <div class="group choice">
+          <button type="button" data-preset="none">Home</button
+          ><button type="button" data-preset="eco">Away · Eco</button>
+        </div>
+        <div class="row">
+          Mode
+          <div class="group">
+            <button type="button" data-mode="heat">Heat</button><button type="button" data-mode="cool">Cool</button
+            ><button type="button" data-mode="off">Off</button>
+          </div>
+        </div>
+        <div id="controls"></div>
+        <div class="network">
+          <div class="row">
+            <div>
+              Phone connection
+              <div class="muted" id="endpoint"></div>
+            </div>
+            <button type="button" id="toggle">Disconnect</button>
+          </div>
+          <div class="muted" id="networkHint"></div>
+          <button type="button" class="plain" id="forget" hidden>Forget phone</button>
+        </div>
+        <p role="alert" id="error"></p>
+      </article>
+    </main>
+    <script>
+      const $ = (id) => document.getElementById(id);
+      let data,
+        showCode = true,
+        lastCode = "",
+        queue = Promise.resolve();
+      const fields = [
+        ["target", "Target", 4.5, 35, 0.5],
+        ["room", "Room sensor", 0, 45, 0.5],
+        ["opentherm_hot_water_target", "Hot water", 40, 65, 1],
+      ];
+      const read = (key, r) => (key === "room" ? r.current_temperature : r[key]);
+      for (const [key, title, lo, hi, step] of fields) {
+        const row = document.createElement("div");
+        row.className = "row";
+        row.innerHTML =
+          title +
+          '<div class="group step"><button type="button" aria-label="Decrease ' +
+          title +
+          '">−</button><output id="' +
+          key +
+          '"></output><button type="button" aria-label="Increase ' +
+          title +
+          '">+</button></div>';
+        $("controls").append(row);
+        row.querySelectorAll("button").forEach(
+          (btn, i) =>
+            (btn.onclick = () =>
+              send(() => {
+                const value = Math.min(hi, Math.max(lo, read(key, data.reading) + (i ? step : -step)));
+                return { [key]: key === "room" ? value : String(value) };
+              })),
+        );
+      }
+      function paint(rows) {
+        if (lastCode === rows.join("")) return;
+        lastCode = rows.join("");
+        const canvas = $("qr"),
+          ctx = canvas.getContext("2d"),
+          scale = 8;
+        canvas.width = canvas.height = (rows.length + 8) * scale;
+        ctx.fillStyle = "white";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "black";
+        rows.forEach((row, y) =>
+          [...row].forEach((bit, x) => {
+            if (bit === "1") ctx.fillRect((x + 4) * scale, (y + 4) * scale, scale, scale);
+          }),
+        );
+      }
+      function render() {
+        const { reading: r, paired, online, qr } = data,
+          eco = r.preset === "eco",
+          off = r.mode === "off";
+        const scan = !paired && showCode && online;
+        $("qr").hidden = !scan;
+        $("dial").hidden = scan;
+        if (scan) paint(qr);
+        $("status").classList.toggle("offline", !online);
+        $("status").textContent = online ? (paired ? "Phone paired" : "Ready to pair") : "API offline";
+        $("heading").textContent = !online
+          ? "Phone API disconnected"
+          : scan
+            ? "Pair your iPhone"
+            : paired
+              ? "Phone paired"
+              : "Thermostat display";
+        $("hint").textContent = !online
+          ? "The thermostat still works locally. Reconnect to sync the latest readings."
+          : scan
+            ? "Open Nest Test on the same Wi-Fi and tap Scan QR Code. The code refreshes automatically."
+            : paired
+              ? "Changes on the thermostat reach the phone within about five seconds."
+              : "Show the QR code to connect a phone.";
+        $("view").hidden = paired || !online;
+        $("view").textContent = scan ? "Show temperature" : "Show pairing code";
+        $("label").textContent = off ? "SYSTEM OFF" : eco ? "ECO" : r.mode === "heat" ? "HEAT TO" : "COOL TO";
+        $("big").textContent = off ? "Off" : r.target + "°";
+        $("now").textContent = "Now " + r.current_temperature + "°";
+        $("needle").hidden = off;
+        $("needle").style.transform = "rotate(" + (-135 + ((r.target - 4.5) / 30.5) * 270) + "deg)";
+        $("summary").textContent =
+          r.current_temperature +
+          "°C inside   ·   " +
+          r.current_humidity +
+          "% humidity   ·   " +
+          r.hot_water_temperature +
+          "°C water";
+        for (const key of ["mode", "preset"])
+          document
+            .querySelectorAll("[data-" + key + "]")
+            .forEach((btn) => btn.setAttribute("aria-pressed", btn.dataset[key] === r[key]));
+        for (const [key, title, lo, hi] of fields) {
+          const value = read(key, r),
+            el = $(key),
+            locked = key === "target" && (eco || off);
+          el.textContent = key === "target" && off ? "—" : value + "°";
+          el.previousElementSibling.disabled = locked || value <= lo;
+          el.nextElementSibling.disabled = locked || value >= hi;
+        }
+        $("endpoint").textContent = r.local_ip + ":8443";
+        $("networkHint").textContent = online
+          ? "Disconnect to test offline behavior. Your Mac stays online."
+          : "Reconnect to resume phone updates without pairing again.";
+        $("toggle").textContent = online ? "Disconnect" : "Reconnect";
+        $("forget").hidden = !paired;
+      }
+      function send(command = () => null) {
+        queue = queue
+          .then(async () => {
+            const res = await fetch("/control", {
+              method: "POST",
+              headers: { "X-Simulator": "1" },
+              body: JSON.stringify(command()),
+              signal: AbortSignal.timeout(3000),
+            });
+            const result = await res.json();
+            if (!res.ok) throw Error(result.error);
+            data = result;
+            render();
+            $("error").textContent = "";
+          })
+          .catch((e) => {
+            $("error").textContent = e.message;
+            $("qr").hidden = true;
+            $("status").textContent = "Check simulator";
+          });
+      }
+      for (const key of ["mode", "preset"])
+        document
+          .querySelectorAll("[data-" + key + "]")
+          .forEach((btn) => (btn.onclick = () => send(() => ({ [key]: btn.dataset[key] }))));
+      $("toggle").onclick = () => send(() => ({ online: !data.online }));
+      $("view").onclick = () => {
+        showCode = !showCode;
+        render();
+      };
+      $("forget").onclick = () => {
+        if (confirm("Revoke the current phone and create a new pairing code?")) {
+          showCode = true;
+          send(() => ({ forget: true }));
+        }
+      };
+      send();
+      setInterval(() => send(), 1000);
+    </script>
+  </body>
+</html>

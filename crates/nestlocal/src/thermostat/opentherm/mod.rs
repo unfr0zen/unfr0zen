@@ -435,6 +435,17 @@ pub struct Watch {
 }
 
 impl Watch {
+    #[cfg(feature = "simulator")]
+    pub(crate) fn simulate_water(&self, temperature: f64) {
+        let mut boiler = self.shown.lock().unwrap();
+        boiler.online = true;
+        boiler.reported = true;
+        boiler.values = crate::fields! {
+            "opentherm_capable" => true, "tankless" => true, "hot_water_capable" => true,
+            "hot_water_temperature" => temperature, "hot_water_min_setpoint" => 40, "hot_water_max_setpoint" => 65
+        };
+    }
+
     pub fn settings(&self, path: PathBuf) {
         let _ = self.settings.set(path);
         self.live.get_or_init(|| Mutex::new(live::Live::new()));

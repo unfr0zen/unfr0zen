@@ -3465,6 +3465,7 @@ dependencies = [
  "md-5",
  "nest-sensors",
  "png",
+ "qrcodegen-no-heap",
  "rand",
  "ring",
  "rs-matter",

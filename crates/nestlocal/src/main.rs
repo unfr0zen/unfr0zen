@@ -7,6 +7,7 @@
 mod cloud;
 mod flags;
 mod matter;
+mod mobile;
 mod mqtt;
 mod nlclient;
 mod sensor;
@@ -102,6 +103,15 @@ fn exit_on_panic() {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "simulator")]
+    if args.first().is_some_and(|arg| arg == "--simulate") {
+        install_crypto();
+        if let Err(e) = mobile::simulator::run(&args[1..]) {
+            eprintln!("simulator: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.first().is_some_and(|arg| arg == "--validate-theme") {
         std::process::exit(if args.len() == 2 {
             nlclient::theme_install::validate_child(std::path::Path::new(&args[1]))
@@ -347,7 +357,8 @@ async fn run(config: flags::Config) {
     if wwn_boiler {
         logf!("nestlocal: nlclient runs with {}: it heats while it reports can_heat false", heatlink::KEY);
     }
-    let integrated = !config.mqtt.is_empty() || config.matter || config.zigbee;
+    let mobile = mobile::configured();
+    let integrated = mobile || !config.mqtt.is_empty() || config.matter || config.zigbee;
     // Schedule control runs on every unit; the rest serves an integration.
     let bridge = Some({
         // <serial> in either name stands for the unit's serial, lowercase in entity IDs.
@@ -421,6 +432,19 @@ async fn run(config: flags::Config) {
             tokio::spawn(remote::keep(bridge.clone(), remote, config.settings.clone().into()));
         }
         bridge.wake_for_boost();
+    }
+    if mobile {
+        if let Err(e) = matter::wake_patterns::write(mobile::WAKE) {
+            logf!("mobile: cannot register wake pattern: {e}");
+        }
+        if let Some(bridge) = integration.clone() {
+            let live = live.clone();
+            tokio::spawn(async move {
+                if let Err(e) = mobile::serve(bridge, live).await {
+                    logf!("mobile: {e}");
+                }
+            });
+        }
     }
     let mut broker_port = None;
     if let (false, Some(bridge)) = (config.mqtt.is_empty(), &bridge) {

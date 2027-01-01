@@ -39,6 +39,7 @@
             <h1>Protocols</h1>
             <ul class="toc" aria-label="On this page">
                 <li><a href="#conventions">Conventions</a></li>
+                <li><a href="#mobile">iPhone</a></li>
                 <li><a href="#mqtt">MQTT</a></li>
                 <li><a href="#mqtt-commands">MQTT commands</a></li>
                 <li><a href="#mqtt-state">MQTT state</a></li>
@@ -60,6 +61,11 @@
                 <li><b>Nothing is offered before the unit has reported</b> its settings to nestlocal, a few seconds after it starts.</li>
                 <li>The <b>serial</b> is the unit's serial number, which is also its hostname.</li>
             </ul>
+
+            <h2 id="mobile">iPhone</h2>
+            <p>The optional <a href="/integrations/#mobile">iPhone service</a> listens on HTTPS port 8443 only when provisioned. The QR pins a per-device certificate. During the first five minutes after service startup, <code>POST /api/v1/pair</code> accepts a single-use bearer secret from a private IPv4 address and returns a phone token. Other requests require that token as a bearer credential.</p>
+            <p><code>GET /api/v1/state</code> returns the device name, mode, preset, target, room temperature, humidity, display unit, battery voltage, firmware, local IP and Wi-Fi signal using the <a href="#mqtt-state">MQTT field names</a>. Compatible OpenTherm boilers also report the hot water target, temperature and limits. Direct control needs no broker.</p>
+            <p><code>PUT /api/v1/state</code> takes one string command, for example <code>{"target":"21.5"}</code>. It accepts <code>target</code> in heat or cool with Eco off, <code>mode</code> (heat, cool or off), <code>preset</code> (eco or none), and <code>opentherm_hot_water_target</code> in whole °C when available. It returns confirmed state, HTTP 409 for a busy or unconfirmed write, or 503 if the thermostat is unavailable.</p>
 
             <h2 id="mqtt"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/></svg>MQTT</h2>
             <p>nestlocal is an MQTT 3.1.1 client of your broker: <code>tcp://</code> or <code>mqtt://</code> in the clear, <code>ssl://</code>, <code>tls://</code> or <code>mqtts://</code> over TLS. WebSockets are not supported.</p>
