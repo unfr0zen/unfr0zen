@@ -782,7 +782,7 @@ fn run_network<C: NetworkController>(
         matter.transport().set_icd_fast_poll_interval(THREAD_ROUND_TRIP);
     }
     prepare_storage(&settings.storage).map_err(|_| ErrorCode::StdIoError)?;
-    let kv = matter.kv(DirKvBlobStore::new(settings.storage.clone()));
+    let kv = matter.kv(resume::Kept::new(DirKvBlobStore::new(settings.storage.clone())));
     matter.startup(&kv)?;
     if let Some(label) = nest.bridge.matter_label_due() {
         if label_node(&matter, &kv, &label) {
@@ -853,8 +853,7 @@ fn run_network<C: NetworkController>(
 
     let waiting = resume::Waiting::default();
     let subscribed = |fabric, node| rs_matter::dm::ImStats::has_subscription_for(&im, fabric, node);
-    let resumed = resume::resumed(&kv, subscribed);
-    let held = resume::hold(&matter, &waiting, &resumed);
+    let held = resume::hold(&matter, &waiting, resume::resumed(&kv, subscribed));
     let responder = DefaultResponder::new(&im);
     let mut respond = pin!(responder.run::<4, 4>());
     let mut im_job = pin!(im.run());
@@ -947,7 +946,6 @@ fn run_network<C: NetworkController>(
     let mut updates = pin!(async {
         let resume = async {
             resume::release(&matter, &crypto, held, &waiting, subscribed, RESUME_LIMIT).await;
-            resume::keep(&kv, &resumed, subscribed).await;
             std::future::pending().await
         };
         let updates =

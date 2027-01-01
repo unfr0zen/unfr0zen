@@ -13,6 +13,7 @@
 //! once any controller with a subscription is there.
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Reverse;
 use std::future::Future;
 use std::num::NonZeroU8;
 use std::time::Duration;
@@ -21,7 +22,9 @@ use embassy_futures::select::{select, Either};
 use embassy_time::{Instant, Timer};
 use rs_matter::crypto::Crypto;
 use rs_matter::error::Error;
-use rs_matter::persist::{KvBlobStoreAccess, PERSISTENT_SUBSCRIPTIONS_END, PERSISTENT_SUBSCRIPTIONS_START};
+use rs_matter::persist::{
+    KvBlobStore, KvBlobStoreAccess, KV_BUF_SIZE, PERSISTENT_SUBSCRIPTIONS_END, PERSISTENT_SUBSCRIPTIONS_START,
+};
 use rs_matter::sc::case::CaseInitiator;
 use rs_matter::tlv::TLVElement;
 use rs_matter::transport::exchange::Exchange;
@@ -39,8 +42,6 @@ const RETRY: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(10 * 60);
 /// How often the sessions are looked at for one the controller opened.
 const POLL: Duration = Duration::from_secs(1);
-/// How long the released reports may take, failed ones included.
-const REPORTS: Duration = Duration::from_secs(2 * 60);
 
 /// A controller with a subscription, by its fabric and node ID.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -50,58 +51,116 @@ pub struct Subscriber {
 }
 
 /// A subscription rs-matter stored.
+#[derive(Clone)]
 pub struct Stored {
     subscriber: Subscriber,
+    id: u32,
+    /// Its controller had it replace those before it.
+    alone: bool,
     record: Vec<u8>,
 }
 
-/// The subscriptions in storage, in rs-matter's order, and the first free key.
-fn stored(kv: &impl KvBlobStoreAccess) -> (Vec<Stored>, u16) {
-    let mut found = Vec::new();
-    for key in PERSISTENT_SUBSCRIPTIONS_START..PERSISTENT_SUBSCRIPTIONS_END {
-        let Some(record) = kv.access(|store, buf| store.load(key, buf).ok().flatten().map(<[u8]>::to_vec)) else {
-            return (found, key);
-        };
-        if let Some(subscriber) = subscriber(&record) {
-            found.push(Stored { subscriber, record });
+/// The subscriptions in storage, in rs-matter's order.
+fn stored(load: impl FnMut(u16) -> Option<Vec<u8>>) -> Vec<Stored> {
+    let keys = PERSISTENT_SUBSCRIPTIONS_START..PERSISTENT_SUBSCRIPTIONS_END;
+    keys.map_while(load).filter_map(subscription).collect()
+}
+
+/// The controllers whose subscriptions rs-matter resumed as it started. It
+/// leaves out one whose max interval it would no longer grant, which is removed
+/// here. `subscribed` tells whether a node has a subscription.
+pub fn resumed(kv: &impl KvBlobStoreAccess, subscribed: impl Fn(NonZeroU8, u64) -> bool) -> Vec<Subscriber> {
+    kv.access(|store, buf| {
+        let all = stored(|key| store.load(key, buf).ok().flatten().map(<[u8]>::to_vec));
+        let has = |stored: &Stored| subscribed(stored.subscriber.fabric, stored.subscriber.node);
+        let (resumed, refused): (Vec<_>, Vec<_>) = all.into_iter().partition(has);
+        for (slot, key) in (PERSISTENT_SUBSCRIPTIONS_START..PERSISTENT_SUBSCRIPTIONS_END).enumerate() {
+            let result = match resumed.get(slot) {
+                _ if refused.is_empty() => break,
+                Some(stored) => store.store(key, &stored.record, buf),
+                None => store.remove(key, buf),
+            };
+            if let Err(e) = result {
+                logf!("matter: cannot remove a subscription that is not resumed: {e:?}");
+            }
         }
+        resumed.iter().map(|stored| stored.subscriber).collect()
+    })
+}
+
+/// The store, in which a subscription stays while it is reported. It is out of
+/// rs-matter's table meanwhile, which is stored whole when a controller
+/// subscribes, and once more, with none new, after rs-matter gave one up.
+pub struct Kept<S> {
+    store: S,
+    /// The table as it was stored last, and as far as it is now.
+    before: Vec<Stored>,
+    now: Vec<Stored>,
+}
+
+impl<S: KvBlobStore> Kept<S> {
+    pub fn new(mut store: S) -> Self {
+        let mut buf = vec![0; KV_BUF_SIZE];
+        let now = stored(|key| store.load(key, &mut buf).ok().flatten().map(<[u8]>::to_vec));
+        Kept { store, before: Vec::new(), now }
     }
-    (found, PERSISTENT_SUBSCRIPTIONS_END)
-}
 
-/// The stored subscriptions rs-matter resumes: it leaves out one whose max
-/// interval it would no longer grant. `subscribed` tells whether a node has a
-/// subscription.
-pub fn resumed(kv: &impl KvBlobStoreAccess, subscribed: impl Fn(NonZeroU8, u64) -> bool) -> Vec<Stored> {
-    let mut found = stored(kv).0;
-    found.retain(|Stored { subscriber, .. }| subscribed(subscriber.fabric, subscriber.node));
-    found
-}
-
-/// Stores again those of `resumed` that rs-matter removed though it still has
-/// them: it stores its whole table when a controller subscribes, and the one
-/// whose report waits is out of the table meanwhile. A controller with as many
-/// as before has replaced its own.
-pub async fn keep(kv: &impl KvBlobStoreAccess, resumed: &[Stored], subscribed: impl Fn(NonZeroU8, u64) -> bool) {
-    let live = |stored: &Stored| subscribed(stored.subscriber.fabric, stored.subscriber.node);
-    select(until(|| resumed.iter().all(live)), sleep(REPORTS)).await;
-    let (now, free) = stored(kv);
-    let count = |all: &[Stored], of: &Stored| all.iter().filter(|one| one.subscriber == of.subscriber).count();
-    let lost = resumed.iter().filter(|old| {
-        live(old) && count(&now, old) < count(resumed, old) && !now.iter().any(|new| new.record == old.record)
-    });
-    for (key, lost) in (free..PERSISTENT_SUBSCRIPTIONS_END).zip(lost) {
-        if let Err(e) = kv.access(|store, buf| store.store(key, &lost.record, buf)) {
-            logf!("matter: cannot store controller {:016X}'s subscription: {e:?}", lost.subscriber.node);
+    /// Whether the key is one of the table's, which is stored from its first.
+    fn is_subscription(&mut self, key: u16) -> bool {
+        if key == PERSISTENT_SUBSCRIPTIONS_START {
+            self.before = std::mem::take(&mut self.now);
         }
+        (PERSISTENT_SUBSCRIPTIONS_START..PERSISTENT_SUBSCRIPTIONS_END).contains(&key)
+    }
+
+    /// One that is gone with a new one there, which did not replace it. Out of
+    /// a full table one more is: the oldest of the fabric with the most.
+    fn reported(&self) -> Option<Stored> {
+        let has = |all: &[Stored], one: &Stored| all.iter().any(|other| other.record == one.record);
+        let new = self.now.iter().find(|new| !has(&self.before, new))?;
+        let replaced = |old: &Stored| new.alone && new.subscriber == old.subscriber;
+        let of_its_fabric =
+            |old: &Stored| self.before.iter().filter(|one| one.subscriber.fabric == old.subscriber.fabric).count();
+        let gone = self.before.iter().filter(|old| !has(&self.now, old) && !replaced(old));
+        gone.min_by_key(|old| (of_its_fabric(old), Reverse(old.id))).cloned()
     }
 }
 
-/// The controller of a stored subscription: its record's first two fields.
-fn subscriber(record: &[u8]) -> Option<Subscriber> {
-    let fields = TLVElement::new(record).structure().ok()?;
+impl<S: KvBlobStore> KvBlobStore for Kept<S> {
+    fn load<'a>(&mut self, key: u16, buf: &'a mut [u8]) -> Result<Option<&'a [u8]>, Error> {
+        self.store.load(key, buf)
+    }
+
+    fn store(&mut self, key: u16, data: &[u8], buf: &mut [u8]) -> Result<(), Error> {
+        if self.is_subscription(key) {
+            self.now.extend(subscription(data.to_vec()));
+        }
+        self.store.store(key, data, buf)
+    }
+
+    /// The keys past the table's end are removed, and it has one fewer
+    /// meanwhile.
+    fn remove(&mut self, key: u16, buf: &mut [u8]) -> Result<(), Error> {
+        if self.is_subscription(key) {
+            if let Some(reported) = self.reported() {
+                self.store.store(key, &reported.record, buf)?;
+                self.now.push(reported);
+                return Ok(());
+            }
+        }
+        self.store.remove(key, buf)
+    }
+}
+
+/// A stored subscription, by its record's fields: the fabric, the node, two
+/// intervals, the request and the ID.
+fn subscription(record: Vec<u8>) -> Option<Stored> {
+    let fields = TLVElement::new(&record).structure().ok()?;
     let fabric = NonZeroU8::new(fields.ctx(0).ok()?.u8().ok()?)?;
-    Some(Subscriber { fabric, node: fields.ctx(1).ok()?.u64().ok()? })
+    let subscriber = Subscriber { fabric, node: fields.ctx(1).ok()?.u64().ok()? };
+    let keep_subscriptions = TLVElement::new(fields.ctx(4).ok()?.octets().ok()?).structure().ok()?.ctx(0).ok()?;
+    let (id, alone) = (fields.ctx(5).ok()?.u32().ok()?, !keep_subscriptions.bool().ok()?);
+    Some(Stored { subscriber, id, alone, record })
 }
 
 /// A session setup entered for a controller, which its reports wait for.
@@ -132,12 +191,12 @@ impl Waiting {
     }
 }
 
-/// Holds back the reports of the `resumed` subscriptions.
-pub fn hold<'a>(matter: &'a Matter<'_>, waiting: &Waiting, resumed: &[Stored]) -> Vec<Held<'a>> {
+/// Holds back the reports to the controllers.
+pub fn hold<'a>(matter: &'a Matter<'_>, waiting: &Waiting, controllers: Vec<Subscriber>) -> Vec<Held<'a>> {
     let mut subscribers = Vec::new();
-    for Stored { subscriber, .. } in resumed {
-        if !subscribers.contains(subscriber) {
-            subscribers.push(*subscriber);
+    for subscriber in controllers {
+        if !subscribers.contains(&subscriber) {
+            subscribers.push(subscriber);
         }
     }
     waiting.held.replace(subscribers.clone());
@@ -303,9 +362,14 @@ mod tests {
 
     const UNIT: u64 = 1;
     const CONTROLLER: u64 = 2;
+    const ANOTHER: u64 = 3;
     const FABRIC: NonZeroU8 = NonZeroU8::MIN;
     /// A node needs a cluster for its subscription to be accepted.
     const NODE: Node<'static> = Node { endpoints: &[Endpoint::new(0, &[], clusters!(DescHandler::CLUSTER))] };
+
+    fn subscriber(node: u64) -> Subscriber {
+        Subscriber { fabric: FABRIC, node }
+    }
 
     /// One end of a network of two nodes.
     struct Wire {
@@ -352,6 +416,7 @@ mod tests {
         matter.with_state(|state| {
             let mut everyone = AclEntry::new(None, Privilege::ADMIN, AuthMode::Case);
             everyone.add_subject(CONTROLLER).unwrap();
+            everyone.add_subject(ANOTHER).unwrap();
             state.fabrics.add_with_post_init(|_| Ok(())).unwrap();
             state.fabrics.fabric_mut(FABRIC).unwrap().acl_add(everyone).unwrap();
         });
@@ -360,12 +425,19 @@ mod tests {
 
     /// Gives both nodes the session a controller's call leaves them.
     fn connect(unit: &Matter<'_>, controller: &Matter<'_>) {
-        for (matter, local, remote) in [(unit, UNIT, CONTROLLER), (controller, CONTROLLER, UNIT)] {
-            let mut session = ReservedSession::reserve_now(matter.transport(), test_only_crypto()).unwrap();
-            let mode = SessionMode::Case { fab_idx: FABRIC, cat_ids: Default::default() };
-            session.update(local, remote, 1, 1, address(), mode, None, None, None, None).unwrap();
-            session.complete();
-        }
+        connect_as(unit, controller, CONTROLLER);
+    }
+
+    fn connect_as(unit: &Matter<'_>, controller: &Matter<'_>, node: u64) {
+        add_session(unit, UNIT, node, 1, address());
+        add_session(controller, node, UNIT, 1, address());
+    }
+
+    fn add_session(matter: &Matter<'_>, local: u64, remote: u64, id: u16, from: Address) {
+        let mut session = ReservedSession::reserve_now(matter.transport(), test_only_crypto()).unwrap();
+        let mode = SessionMode::Case { fab_idx: FABRIC, cat_ids: Default::default() };
+        session.update(local, remote, id, id, from, mode, None, None, None, None).unwrap();
+        session.complete();
     }
 
     /// Subscribes to the unit as a controller does.
@@ -417,7 +489,7 @@ mod tests {
         let crypto = test_only_crypto();
         let buffers: MatterBuffers = MatterBuffers::new();
         let state: InteractionModelState = InteractionModelState::new();
-        let kv = unit.kv(DirKvBlobStore::new(storage.to_path_buf()));
+        let kv = unit.kv(Kept::new(DirKvBlobStore::new(storage.to_path_buf())));
         let im = InteractionModel::new(unit, &crypto, &buffers, (NODE, EmptyHandler), &kv, &state);
         // A name nobody answers for is given up on after RESOLVE_TIMEOUT_MS.
         let _responder = unit.transport().mdns_responder();
@@ -427,8 +499,7 @@ mod tests {
         futures_lite::future::block_on(async {
             im.startup().await.unwrap();
             let subscribed = |fabric, node| im.has_subscription_for(fabric, node);
-            let resumed = resumed(&kv, subscribed);
-            let held = hold(unit, &waiting, &resumed);
+            let held = hold(unit, &waiting, resumed(&kv, subscribed));
             let nodes = select4(
                 unit.run(&crypto, to_controller, unit_wire, NoNetwork),
                 controller.run(&crypto, to_unit, controller_wire, NoNetwork),
@@ -455,51 +526,75 @@ mod tests {
             sleep(Duration::from_millis(200)).await;
         });
         let kv = unit.kv(DirKvBlobStore::new(storage.to_path_buf()));
-        let subscribers = |stored: Vec<Stored>| stored.iter().map(|stored| stored.subscriber).collect::<Vec<_>>();
-        assert_eq!(subscribers(resumed(&kv, |_, _| true)), [Subscriber { fabric: FABRIC, node: CONTROLLER }]);
-        assert_eq!(subscribers(resumed(&kv, |_, _| false)), [], "rs-matter does not resume it");
+        assert_eq!(resumed(&kv, |_, _| true), [subscriber(CONTROLLER)]);
     }
 
     #[test]
-    fn a_subscription_dropped_from_storage_while_it_waited_is_stored_again() {
+    fn a_subscription_that_is_not_resumed_is_removed() {
         let storage = tempfile::tempdir().unwrap();
         stored_subscription(storage.path());
-        let unit = node();
-        let kv = unit.kv(DirKvBlobStore::new(storage.path().to_path_buf()));
-        let before = resumed(&kv, |_, _| true);
-        let remove = || kv.access(|store, buf| store.remove(PERSISTENT_SUBSCRIPTIONS_START, buf)).unwrap();
-        let after_keep = |live: bool| {
-            // The first look at it is enough here: `until` finds it live, or the test does not wait.
-            futures_lite::future::block_on(select(keep(&kv, &before, |_, _| live), sleep(POLL)));
-            stored(&kv).0.into_iter().map(|stored| stored.record).collect::<Vec<_>>()
-        };
-        assert_eq!(after_keep(true), [before[0].record.clone()], "still there: not stored twice");
-        remove();
-        assert_eq!(after_keep(true), [before[0].record.clone()]);
-        remove();
-        assert!(after_keep(false).is_empty(), "rs-matter gave up on it");
+        let (unit, another) = (node(), node());
+        run(storage.path(), &unit, &another, async {
+            connect_as(&unit, &another, ANOTHER);
+            subscribe(&another).await;
+            sleep(Duration::from_millis(200)).await;
+        });
+        let kv = unit.kv(Kept::new(DirKvBlobStore::new(storage.path().to_path_buf())));
+        assert_eq!(resumed(&kv, |_, _| true), [ANOTHER, CONTROLLER].map(subscriber));
+        assert_eq!(resumed(&kv, |_, node| node == CONTROLLER), [subscriber(CONTROLLER)]);
+        assert_eq!(resumed(&kv, |_, _| true), [subscriber(CONTROLLER)]);
     }
 
     #[test]
-    fn each_subscription_of_a_controller_is_kept_unless_it_replaced_it() {
-        let record = |id: u8| {
-            // The fabric, the node and the ID, as rs-matter writes them.
-            let record = vec![0x15, 0x24, 0, 1, 0x24, 1, CONTROLLER as u8, 0x24, 5, id, 0x18];
-            Stored { subscriber: subscriber(&record).unwrap(), record }
+    fn only_a_subscription_under_way_stays_stored() {
+        // The fabric and the node, the same, the request, which keeps other subscriptions where its ID is even, and
+        // the ID.
+        let record = |node: u8, id: u8| {
+            let request = [0x30, 4, 4, 0x15, if id.is_multiple_of(2) { 0x29 } else { 0x28 }, 0, 0x18];
+            [&[0x15, 0x24, 0, node, 0x24, 1, node], &request[..], &[0x24, 5, id, 0x18]].concat()
         };
-        let kept = |resumed: &[u8], now: &[u8]| {
-            let storage = tempfile::tempdir().unwrap();
-            let unit = node();
-            let kv = unit.kv(DirKvBlobStore::new(storage.path().to_path_buf()));
-            for (key, id) in (PERSISTENT_SUBSCRIPTIONS_START..).zip(now) {
-                kv.access(|store, buf| store.store(key, &record(*id).record, buf)).unwrap();
-            }
-            let resumed: Vec<_> = resumed.iter().map(|id| record(*id)).collect();
-            futures_lite::future::block_on(keep(&kv, &resumed, |_, _| true));
-            stored(&kv).0.iter().map(|stored| stored.record[9]).collect::<Vec<_>>()
+        // What is in storage once rs-matter has stored each of the tables, by node and ID.
+        let kept = |tables: &[&[(u8, u8)]]| {
+            let [in_one_run, with_restarts] = [false, true].map(|restarts| {
+                let (storage, unit) = (tempfile::tempdir().unwrap(), node());
+                let start = || unit.kv(Kept::new(DirKvBlobStore::new(storage.path().to_path_buf())));
+                let mut kv = start();
+                for table in tables {
+                    if restarts {
+                        kv = start();
+                    }
+                    kv.access(|store, buf| {
+                        for (slot, key) in (PERSISTENT_SUBSCRIPTIONS_START..).take(9).enumerate() {
+                            match table.get(slot) {
+                                Some((node, id)) => store.store(key, &record(*node, *id), buf).unwrap(),
+                                None => store.remove(key, buf).unwrap(),
+                            }
+                        }
+                    });
+                }
+                let load = |key| kv.access(|store, buf| store.load(key, buf).unwrap().map(<[u8]>::to_vec));
+                let ids = |stored: &Stored| (stored.subscriber.node as u8, stored.id as u8);
+                stored(load).iter().map(ids).collect::<Vec<_>>()
+            });
+            assert_eq!(in_one_run, with_restarts);
+            in_one_run
         };
-        assert_eq!(kept(&[1, 2], &[2]), [2, 1]);
-        assert_eq!(kept(&[1], &[3]), [3], "subscribed anew");
+        assert_eq!(kept(&[&[(2, 1)], &[(3, 3)]]), [(3, 3), (2, 1)], "another controller subscribed");
+        assert_eq!(kept(&[&[(2, 1)], &[(2, 2)]]), [(2, 2), (2, 1)], "its own subscribed to more");
+        assert_eq!(kept(&[&[(2, 1)], &[(2, 3)]]), [(2, 3)], "its own subscribed anew");
+        assert_eq!(kept(&[&[(2, 1)], &[(2, 3)], &[(3, 5)]]), [(3, 5), (2, 3)], "and then another did");
+        assert_eq!(kept(&[&[(2, 1), (3, 3)], &[(3, 3)]]), [(3, 3)], "rs-matter gave up on it");
+        assert_eq!(kept(&[&[(2, 1)], &[(3, 3)], &[(3, 3)]]), [(3, 3)], "and did after another subscribed");
+        let replaced = kept(&[&[(2, 1), (2, 2), (3, 3), (3, 4)], &[(3, 4), (2, 5)]]);
+        assert_eq!(replaced, [(3, 4), (2, 5), (3, 3)], "another controller replaced its two with one");
+        // Nine fill the table: another controller's new one puts out the oldest of the fabric with the most.
+        let full: Vec<_> = (1..=9).map(|n| (2, 2 * n)).collect();
+        let reported = (2, 4);
+        let others: Vec<_> = full[2..].iter().copied().chain([(3, 19)]).collect();
+        assert_eq!(kept(&[&full, &others]).last(), Some(&reported));
+        let full: Vec<_> = [(4, 1)].into_iter().chain((1..=8).map(|n| (2, 2 * n))).collect();
+        let others: Vec<_> = full[2..].iter().copied().chain([(3, 19)]).collect();
+        assert_eq!(kept(&[&full, &others]).last(), Some(&(4, 1)));
     }
 
     /// The unit's own calls find no controller here: nothing resolves its name.
@@ -520,9 +615,7 @@ mod tests {
     fn an_absent_controller_holds_the_others_reports_only_briefly() {
         let (unit, controller) = (node(), node());
         let waiting = Waiting::default();
-        let resumed =
-            [99, CONTROLLER].map(|node| Stored { subscriber: Subscriber { fabric: FABRIC, node }, record: vec![] });
-        let held = hold(&unit, &waiting, &resumed);
+        let held = hold(&unit, &waiting, [99, CONTROLLER].map(subscriber).to_vec());
         let absent = |node| waiting.absent(&unit, FABRIC, node);
         assert!(absent(99) && absent(CONTROLLER) && !absent(UNIT));
         let (limit, grace) = (Duration::from_secs(3600), Duration::from_secs(2));
@@ -551,8 +644,7 @@ mod tests {
         let (unit, controller) = (node(), node());
         connect(&unit, &controller);
         let waiting = Waiting::default();
-        let absent = Stored { subscriber: Subscriber { fabric: FABRIC, node: 99 }, record: vec![] };
-        let held = hold(&unit, &waiting, &[absent]);
+        let held = hold(&unit, &waiting, vec![subscriber(99)]);
         let subscribed = Cell::new(false);
         futures_lite::future::block_on(async {
             let crypto = test_only_crypto();
