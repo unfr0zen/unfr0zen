@@ -11,14 +11,14 @@ use rs_matter::{
     error::{Error, ErrorCode},
     transport::network::{
         mdns::{DottedName, MdnsRemoteService},
-        MatterRemoteService,
+        MatterLocalService, MatterRemoteService,
     },
     Matter,
 };
 
 use super::resume::until;
 use super::timer::since_boot;
-use super::THREAD_PATIENCE;
+use super::{THREAD_PATIENCE, THREAD_ROUND_TRIP};
 use crate::logf;
 
 /// Whether the last look found the unit on Thread and its services registered, and for how many
@@ -36,8 +36,12 @@ pub fn missing() -> Duration {
     Duration::from_secs(MISSING.load(Ordering::SeqCst).into())
 }
 
-/// The service a paired unit has for each of its controllers' fabrics.
+/// The service a paired unit has for each of its controllers' fabrics, and the one it has while a window is open.
 const OPERATIONAL: &str = "_matter._tcp";
+const COMMISSIONABLE: &str = "_matterc._udp";
+
+/// How often the radio is to ask for messages while a window is open, in milliseconds: every 4 s otherwise (rcp.c).
+const WINDOW_POLL: u32 = 500;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Service {
@@ -49,7 +53,13 @@ struct Service {
 fn services(matter: &Matter<'_>) -> Result<Vec<Service>, Error> {
     let mut descriptors = Vec::new();
     matter.mdns_services(|service| {
-        descriptors.push(service);
+        descriptors.push(match service {
+            // By a name of its own beside the unit's on Wi-Fi: a controller tries both, and leaves the one it cannot reach.
+            MatterLocalService::Commissionable { id, discriminator, enhanced } => {
+                MatterLocalService::Commissionable { id: !id, discriminator, enhanced }
+            }
+            operational => operational,
+        });
         Ok(())
     })?;
     let mut result = Vec::new();
@@ -63,7 +73,10 @@ fn services(matter: &Matter<'_>) -> Result<Vec<Service>, Error> {
         }
         let mut txt = String::new();
         for (key, value) in service.txt_kvs {
-            let entry = format!("{key}={value}");
+            let entry = match key {
+                "SII" if service.service_protocol == COMMISSIONABLE => format!("{key}={THREAD_ROUND_TRIP}"),
+                _ => format!("{key}={value}"),
+            };
             if entry.len() > 255 {
                 return Err(ErrorCode::NoSpace.into());
             }
@@ -140,7 +153,7 @@ fn obsolete_services<'a>(listing: &'a str, wanted: &[Service]) -> Vec<(&'a str, 
             let kind = kind.split(',').next()?;
             let waiting = !state.starts_with("ToRemove") && !state.starts_with("Removing");
             let kept = waiting && wanted.iter().any(|s| s.name == name && s.kind == kind);
-            (matches!(kind, OPERATIONAL | "_matterc._udp") && !kept).then_some((kind, waiting, name))
+            (matches!(kind, OPERATIONAL | COMMISSIONABLE) && !kept).then_some((kind, waiting, name))
         })
         .collect();
     obsolete.sort_unstable();
@@ -199,11 +212,15 @@ pub async fn run(matter: &Matter<'_>, serial: &str) -> Result<(), Error> {
     }
     let hostname = format!("unfr0zen-thread-{serial}");
     let mut registered = Vec::<Service>::new();
-    let mut lost = None;
+    let (mut polled, mut lost) = (None, None);
     loop {
         let wanted = services(matter)?;
         let paired = wanted.iter().any(|service| service.kind == OPERATIONAL);
         let update = async {
+            let period = if wanted.iter().any(|service| service.kind == COMMISSIONABLE) { WINDOW_POLL } else { 0 };
+            if polled.replace(period) != Some(period) {
+                command(&format!("pollperiod {period}")).await.inspect_err(|_| polled = None)?;
+            }
             sync_addresses().await?;
             let host = command("srp client host").await?;
             // The name last: once it is there, so is the rest.
@@ -212,6 +229,7 @@ pub async fn run(matter: &Matter<'_>, serial: &str) -> Result<(), Error> {
                 command("srp client autostart enable").await?;
                 command(&format!("srp client host name {hostname}")).await?;
                 registered.clear();
+                polled = None;
             }
             let mut changed = false;
             let listing = command("srp client service").await?;
@@ -390,7 +408,7 @@ mod tests {
 
     #[test]
     fn commissioning_service_tracks_window_and_encodes_txt_for_cli() {
-        let info = BasicInfoConfig { device_name: "Nest Thermostat", ..BasicInfoConfig::new() };
+        let info = BasicInfoConfig { device_name: "Nest Thermostat", sii: Some(6000), ..BasicInfoConfig::new() };
         let comm = BasicCommData {
             password: Spake2pVerifierPassword::new_from_ref(Spake2pVerifierPasswordRef::new(
                 &20202021u32.to_le_bytes(),
@@ -408,6 +426,15 @@ mod tests {
         let hex = command.split_whitespace().last().unwrap();
         let txt: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
         assert!(txt.windows(19).any(|bytes| bytes == b"\x12DN=Nest Thermostat"));
+        assert!(txt.windows(9).any(|bytes| bytes == b"\x08SII=1000"), "the radio asks for messages more often");
+        let mut on_wifi = None;
+        let keep = |service| {
+            on_wifi = Some(service);
+            Ok(())
+        };
+        matter.mdns_services(keep).unwrap();
+        let Some(MatterLocalService::Commissionable { id, .. }) = on_wifi else { panic!("{on_wifi:?}") };
+        assert_ne!(announced[0].name, format!("{id:016X}"), "one does not take the other's place");
         matter.close_comm_window(&Notify).unwrap();
         assert!(services(&matter).unwrap().is_empty());
     }
