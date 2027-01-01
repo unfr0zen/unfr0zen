@@ -64,7 +64,7 @@ struct Root: View {
         if home.offline && home.reading != nil {
           Label("Offline · Last readings", systemImage: "wifi.slash").padding(8).background(
             frost, in: Capsule())
-        } else if home.busy {
+        } else if home.blocking {
           ProgressView().padding(6)
         }
       }

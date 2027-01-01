@@ -10,6 +10,7 @@ struct Reading: Decodable {
 
   var name: String
   var mode: String
+  var action: String?
   var preset: String
   var target: Double?
   var currentTemperature: Double?
@@ -31,7 +32,8 @@ struct Reading: Decodable {
   }
   var humidity: String { currentHumidity.map { String(format: "%.0f%%", $0) } ?? "—" }
   static let sample = Reading(
-    name: "Downstairs", mode: "heat", preset: "none", target: 20, currentTemperature: 19,
+    name: "Downstairs", mode: "heat", action: "heating", preset: "none", target: 20,
+    currentTemperature: 19,
     currentHumidity: 52, temperatureScale: "C", batteryLevel: 3.89, currentVersion: "6.5-14",
     localIp: "192.168.1.42", rssi: -58, openthermHotWaterTarget: 60, hotWaterTemperature: 42)
 }
@@ -43,10 +45,18 @@ func degrees(_ value: Double?) -> String {
 }
 
 @MainActor @Observable final class Home {
-  var connection = Connection.load()
-  var reading: Reading?
+  var connection: Connection?
+  private var confirmed: Reading?
+  var reading: Reading? {
+    guard var state = confirmed else { return nil }
+    if let room = desired[.room] { state.target = room }
+    if let water = desired[.water] { state.openthermHotWaterTarget = water }
+    return state
+  }
   var demo = false
-  var busy = false
+  private(set) var blocking = false
+  var busy: Bool { blocking || syncing }
+  var syncing: Bool { !desired.isEmpty }
   var message: String?
   var offline = false
   private var regularTarget: Double? = 20
@@ -54,7 +64,7 @@ func degrees(_ value: Double?) -> String {
   func preview() {
     demo = true
     regularTarget = 20
-    reading = .sample
+    confirmed = .sample
   }
 
   func reset() {
@@ -62,8 +72,9 @@ func degrees(_ value: Double?) -> String {
       message = error.localizedDescription
       return
     }
+    restart()
     connection = nil
-    reading = nil
+    confirmed = nil
     demo = false
     offline = false
     message = nil
@@ -71,8 +82,8 @@ func degrees(_ value: Double?) -> String {
 
   func pair(_ qr: String) async {
     guard !busy, connection == nil, !demo else { return }
-    busy = true
-    defer { busy = false }
+    blocking = true
+    defer { blocking = false }
     do {
       var device = try Connection(qr: qr)
       let data = try await device.request("pair", method: "POST")
@@ -105,7 +116,23 @@ func degrees(_ value: Double?) -> String {
     return "Couldn’t reach the paired device on Wi-Fi."
   }
 
-  init() {
+  typealias StateRequest = @MainActor (Connection, Route, [String: String]?) async throws -> Reading
+  private let request: StateRequest
+
+  init(
+    connection: Connection? = Connection.load(), link: Link? = nil,
+    request: @escaping StateRequest = { device, route, body in
+      let data = try await device.request(
+        "state", route: route, method: body == nil ? "GET" : "PUT", body: body)
+      return try Reading.decode(data)
+    }
+  ) {
+    self.connection = connection
+    self.request = request
+    if let link {
+      self.link = link
+      return
+    }
     monitor.pathUpdateHandler = { [weak self] path in
       Task { @MainActor in
         self?.link = Link(path)
@@ -117,6 +144,12 @@ func degrees(_ value: Double?) -> String {
 
   func restart() {
     generation += 1
+    if syncing {
+      writer?.cancel()
+      writer = nil
+      desired.removeAll()
+      message = "Connection changed. Check the temperature after reconnecting."
+    }
     nextLookup = .distantPast
     lookupFailed = false
     if connection != nil { offline = true }
@@ -145,9 +178,9 @@ func degrees(_ value: Double?) -> String {
       !Task.isCancelled && self.connection?.token == connection.token && generation == current
     }
     do {
-      let data = try await connection.request("state", route: route)
+      let state = try await request(connection, route, nil)
       guard valid(), before == revision else { return }
-      reading = try Reading.decode(data)
+      confirmed = state
       offline = false
     } catch {
       if valid(), before == revision { offline = true }
@@ -173,6 +206,65 @@ func degrees(_ value: Double?) -> String {
     }
   }
 
+  enum Temperature: String {
+    case room = "target"
+    case water = "opentherm_hot_water_target"
+  }
+  private var desired: [Temperature: Double] = [:]
+  private var writer: Task<Void, Never>?
+  private var deadline = ContinuousClock.now
+
+  func adjust(_ control: Temperature, to value: Double) {
+    guard !blocking, !offline, let state = reading else { return }
+    if control == .room {
+      guard !state.eco, ["heat", "cool"].contains(state.mode), state.target != nil else { return }
+    } else {
+      guard state.openthermHotWaterTarget != nil else { return }
+    }
+    if demo {
+      change(control.rawValue, String(value))
+      return
+    }
+    guard let connection, let route else { return }
+    revision += 1
+    desired[control] = value
+    deadline = .now + .milliseconds(220)
+    guard writer == nil else { return }
+    let current = generation
+    writer = Task { await flush(connection, route, current) }
+  }
+
+  // Keep the latest intent visible while sending at most one PUT at a time.
+  private func flush(_ device: Connection, _ route: Route, _ current: Int) async {
+
+    while generation == current, !desired.isEmpty {
+      if ContinuousClock.now < deadline {
+        try? await Task.sleep(until: deadline, clock: .continuous)
+        continue
+      }
+      guard let (control, value) = desired.first, let state = confirmed else { break }
+      let previous = control == .room ? state.target : state.openthermHotWaterTarget
+      if previous == value {
+        desired[control] = nil
+        continue
+      }
+      do {
+        let reply = try await request(device, route, [control.rawValue: String(value)])
+        guard generation == current else { return }
+        confirmed = reply
+        if desired[control] == value { desired[control] = nil }
+      } catch {
+        guard generation == current else { return }
+        desired.removeAll()
+        writer = nil
+        message = "Temperature change unconfirmed. " + error.localizedDescription
+        await refresh()
+        return
+      }
+    }
+    if generation == current { writer = nil }
+  }
+
   private var revision = 0
   func change(_ key: String, _ value: String) {
     guard !busy, !offline, var state = reading else { return }
@@ -188,20 +280,22 @@ func degrees(_ value: Double?) -> String {
       case "opentherm_hot_water_target": state.openthermHotWaterTarget = Double(value)
       default: return
       }
-      reading = state
+      state.action =
+        state.mode == "heat" && (state.target ?? 0) > (state.currentTemperature ?? 0)
+        ? "heating" : "idle"
+      confirmed = state
       return
     }
     guard let connection, let route else { return }
     let current = generation
     revision += 1
-    busy = true
+    blocking = true
     Task {
-      defer { busy = false }
+      defer { blocking = false }
       do {
-        let data = try await connection.request(
-          "state", route: route, method: "PUT", body: [key: value])
+        let reply = try await request(connection, route, [key: value])
         guard generation == current else { return }
-        reading = try Reading.decode(data)
+        confirmed = reply
       } catch { message = error.localizedDescription }
     }
   }

@@ -2,7 +2,9 @@
 
 Open [Unfr0zen.xcodeproj](Unfr0zen.xcodeproj) in Xcode and run the Unfr0zen scheme on an iOS 17 or newer simulator. Tap **Try demo** for sample data. Tap the gear and **Exit demo** to return to setup. Demo changes stay in memory and never reach a thermostat.
 
-The [controls](designs/winter-controls.png) and [setup](designs/winter-setup.png) boards show the winter theme. The app follows iOS appearance and switches between the daytime and moonlit WinterHouse illustrations automatically.
+The [controls](designs/winter-controls.png) and [setup](designs/winter-setup.png) boards show the winter theme. The app follows iOS appearance and switches between the daytime and moonlit WinterHouse illustrations automatically. The flame and amber glow appear only when the connected thermostat reports `action` as `heating`. Earlier APIs without this field keep the dial neutral. In demo mode, raise the target above the room temperature to simulate heating.
+
+Room and hot water targets update as you tap. After a 220 ms pause, the app sends the latest selection and shows a small spinner until the thermostat responds. If a change fails, the app restores the last confirmed reading and checks the thermostat again.
 
 ## Virtual Nest 3
 
@@ -82,3 +84,5 @@ All routes use HTTPS on port 8443 and an Authorization bearer header. POST `/api
 Run `python -m unittest discover -s bridge` in the activated environment. The tests use an in-memory MQTT double and a temporary credential directory.
 
 On macOS, run the route and connection-format checks from `apps/ios` with `swiftc Thermostat/Connection.swift Thermostat/Routing.swift Tests/RoutingTests.swift -o /tmp/unfr0zen-routing && /tmp/unfr0zen-routing`. Run `cargo test --locked -p nestlocal` from the repository root for the device-side checks.
+
+To test rapid temperature changes with delayed responses, run `swiftc Thermostat/Connection.swift Thermostat/Routing.swift Thermostat/Model.swift Tests/TemperatureTests.swift -o /tmp/unfr0zen-temperature && /tmp/unfr0zen-temperature` from `apps/ios`.

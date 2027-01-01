@@ -5,9 +5,35 @@ struct Controls: View {
   let state: Reading
   let water: Bool
   @Environment(\.colorScheme) private var scheme
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  private var heating: Bool {
+    !water && !home.offline && state.mode != "off" && state.action == "heating"
+  }
+  private func glow(_ size: CGFloat) -> some View {
+    let dark = scheme == .dark
+    return RadialGradient(
+      stops: [
+        .init(
+          color: dark
+            ? Color(red: 0.30, green: 0.09, blue: 0.02) : Color(red: 1, green: 0.95, blue: 0.82),
+          location: 0),
+        .init(
+          color: dark
+            ? Color(red: 0.24, green: 0.08, blue: 0.04) : Color(red: 1, green: 0.86, blue: 0.72),
+          location: 0.48),
+        .init(
+          color: Color(red: 1, green: 0.38, blue: 0.02).opacity(dark ? 0.56 : 0.32), location: 0.69),
+        .init(color: .orange.opacity(0.10), location: 0.86),
+        .init(color: .orange.opacity(0), location: 1),
+      ], center: .center, startRadius: 0, endRadius: size * 0.64
+    )
+    .padding(-size * 0.15).opacity(heating ? 1 : 0)
+    .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: heating)
+    .allowsHitTesting(false)
+  }
   @State private var draft: Double?
   var range: ClosedRange<Double> { water ? state.waterRange ?? 40...65 : 4.5...35 }
-  var target: Double? { water ? state.openthermHotWaterTarget : state.target }
+  var target: Double? { water ? home.reading?.openthermHotWaterTarget : home.reading?.target }
   var step: Double { water ? 1 : 0.5 }
   var accent: Color { water || state.mode == "cool" ? waterBlue : flame }
   var enabled: Bool {
@@ -24,7 +50,7 @@ struct Controls: View {
     min(range.upperBound, max(range.lowerBound, (value / step).rounded() * step))
   }
   func send(_ value: Double) {
-    home.change(water ? "opentherm_hot_water_target" : "target", String(clamp(value)))
+    home.adjust(water ? .water : .room, to: clamp(value))
   }
   var body: some View {
     ScrollView {
@@ -40,7 +66,10 @@ struct Controls: View {
             Circle().stroke(accent.opacity(0.21), lineWidth: 24).padding(20)
             Circle().trim(from: 0, to: 348 / 360 * fraction).stroke(accent, lineWidth: 24)
               .rotationEffect(.degrees(96)).padding(20).shadow(
-                color: accent.opacity(scheme == .dark ? 0.85 : 0.3), radius: 15)
+                color: accent.opacity(heating || water ? (scheme == .dark ? 0.9 : 0.45) : 0),
+                radius: 15
+              )
+              .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: heating)
             ForEach(0...119, id: \.self) { i in
               Rectangle().fill(i <= Int(fraction * 116) ? Color.white : ink.opacity(0.5)).frame(
                 width: 1, height: i % 5 == 0 ? 20 : 12
@@ -50,15 +79,28 @@ struct Controls: View {
               color: .black.opacity(0.25), radius: 4, y: 3
             ).offset(y: -radius).rotationEffect(.degrees(angle))
             VStack {
-              Text(title).font(.title2.bold())
+              if heating {
+                Label(
+                  state.mode == "heat_cool" ? "Heating" : state.eco ? "Eco heating" : "Heating to",
+                  systemImage: "flame"
+                )
+                .font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.75)
+              } else {
+                Text(title).font(.title2.bold())
+              }
               Text(
                 !water && ["off", "heat_cool"].contains(state.mode) ? "—" : degrees(draft ?? target)
               ).font(.system(size: size * 0.30, weight: .bold)).minimumScaleFactor(0.6).lineLimit(1)
               Text(
                 "Now " + degrees(water ? state.hotWaterTemperature : state.currentTemperature)
               ).font(.title2.bold()).foregroundStyle(ink.opacity(0.78))
-            }.frame(width: size * 0.72)
-          }.contentShape(Circle()).gesture(
+            }.frame(width: size * 0.72).overlay(alignment: .bottom) {
+              if home.syncing {
+                ProgressView().controlSize(.small).offset(y: 23).accessibilityLabel(
+                  "Saving temperature")
+              }
+            }
+          }.background { glow(size) }.contentShape(Circle()).gesture(
             DragGesture(minimumDistance: 5).onChanged { gesture in
               let x = gesture.location.x - size / 2
               let y = gesture.location.y - size / 2
@@ -114,9 +156,9 @@ struct Controls: View {
               tile("Eco", state.eco ? "leaf.fill" : "leaf").foregroundStyle(
                 state.eco ? waterBlue : ink)
             }
-          }
+          }.disabled(home.busy)
         }
-      }.disabled(home.busy || home.offline).padding(14)
+      }.disabled(home.blocking || home.offline).padding(14)
     }
   }
   func tile(_ label: String, _ icon: String) -> some View {
