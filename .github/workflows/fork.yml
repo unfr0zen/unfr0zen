@@ -214,11 +214,11 @@ jobs:
         run: python3 -m pytest platform/common/radio/tests
       - name: radio firmware
         run: |
-          for test in source-match radio personality; do
+          for test in source-match radio end-device personality; do
             python3 platform/common/radio/thread/test-$test.py build/radio/radio.elf
           done
           # The EM357's Thread image has no Zigbee personality to select.
-          for test in source-match radio; do
+          for test in source-match radio end-device; do
             python3 platform/common/radio/thread/test-$test.py build/radio-em357-thread/radio.elf
           done
       - name: Thread diagnostics

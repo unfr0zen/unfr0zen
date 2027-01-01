@@ -441,9 +441,11 @@ async fn run(config: flags::Config) {
             Ok(()) => logf!("zigbee: the radio wakes the unit"),
             Err(e) => logf!("zigbee: {e}: while the unit sleeps, Zigbee messages wait for it to wake"),
         }
-        if config.mqtt.is_empty() && !config.matter {
-            tokio::spawn(wifi::keep(config.settings.clone().into()));
-        }
+    }
+    // Thread and Zigbee have one radio: with Zigbee, Matter is over Wi-Fi.
+    let wifi_spare = config.mqtt.is_empty() && (config.matter_thread || (config.zigbee && !config.matter));
+    if wifi_spare {
+        tokio::spawn(wifi::keep(config.settings.clone().into()));
     }
     if !config.wake_iface.is_empty() {
         let bridge = bridge.clone().filter(|_| broker_port.is_some());
@@ -453,6 +455,7 @@ async fn run(config: flags::Config) {
         wake::start(
             broker_port,
             config.matter,
+            config.matter_thread,
             config.zigbee,
             config.wake_iface.clone(),
             move || {
@@ -490,6 +493,8 @@ async fn run(config: flags::Config) {
             discriminator: config.matter_discriminator,
             storage: config.matter_store.clone().into(),
             thread: config.matter_thread,
+            wifi: !wifi_spare,
+            wiring: config.settings.clone().into(),
         };
         matter::start(settings, bridge);
     }

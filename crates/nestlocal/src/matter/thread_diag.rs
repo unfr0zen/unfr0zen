@@ -397,7 +397,7 @@ mod tests {
 
     #[test]
     fn mesh_local_prefix_starts_with_its_length_in_bits() {
-        let controller = Controller::default();
+        let controller = Controller::new(Default::default(), std::path::Path::new(""));
         let read = || {
             let mut value = None;
             controller

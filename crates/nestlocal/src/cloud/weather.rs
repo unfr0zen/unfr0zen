@@ -44,7 +44,10 @@ pub struct Outdoor {
     /// A change apply_zones has yet to finish with, which keeps the unit
     /// awake for it.
     zone_pending: AtomicBool,
+    watchers: Mutex<Vec<Watcher>>,
 }
+
+type Watcher = Box<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct State {
@@ -150,12 +153,23 @@ fn put(m: &mut Fields, k: &str, v: Option<f64>) {
 impl Outdoor {
     pub fn set(&self, temp: Option<f64>, humidity: Option<f64>) {
         let mut s = self.state.lock().unwrap();
+        let warmth = s.temp;
         if temp.is_some() {
             s.temp = temp;
         }
         if humidity.is_some() {
             s.humidity = humidity;
         }
+        let changed = s.temp != warmth;
+        drop(s);
+        if changed {
+            self.watchers.lock().unwrap().iter().for_each(|watcher| watcher());
+        }
+    }
+
+    /// Calls f whenever the temperature changes.
+    pub fn on_change(&self, f: impl Fn() + Send + Sync + 'static) {
+        self.watchers.lock().unwrap().push(Box::new(f));
     }
 
     /// Home Assistant's latest outdoor temperature, °C.
@@ -401,6 +415,17 @@ mod tests {
         let mut daily = forecast("2026-09-30T00:00:00Z", 20.0, None);
         daily.templow = Some(9.0);
         assert_eq!(lows(&[daily]), vec![(Some(20.0), Some(9.0))]);
+    }
+
+    #[test]
+    fn listeners_hear_of_a_new_temperature_alone() {
+        let (outdoor, heard) = (Outdoor::default(), std::sync::Arc::new(Mutex::new(0)));
+        let count = heard.clone();
+        outdoor.on_change(move || *count.lock().unwrap() += 1);
+        for (temp, humidity) in [(Some(4.0), None), (None, Some(80.0)), (Some(4.0), Some(81.0)), (Some(4.5), None)] {
+            outdoor.set(temp, humidity);
+        }
+        assert_eq!(*heard.lock().unwrap(), 2);
     }
 
     #[test]

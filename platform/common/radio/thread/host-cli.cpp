@@ -1,5 +1,6 @@
 /* Thread discovery fields consumed by Matter's Network Commissioning cluster. */
 #include <openthread/cli.h>
+#include <openthread/ip6.h>
 #include <openthread/thread.h>
 #include <openthread/thread_ftd.h>
 #include <openthread/dataset.h>
@@ -11,8 +12,11 @@ static void hex(const uint8_t *data, unsigned length) {
         otCliOutputFormat("%02x", data[i]);
 }
 
-static void discovered(otActiveScanResult *result, void *) {
+/* `down`: the instance, if its interface goes down again after the scan. */
+static void discovered(otActiveScanResult *result, void *down) {
     if (!result) {
+        if (down)
+            (void)otIp6SetEnabled(static_cast<otInstance *>(down), false);
         otCliAppendResult(OT_ERROR_NONE);
         return;
     }
@@ -28,9 +32,17 @@ static void discovered(otActiveScanResult *result, void *) {
 static otError discover(void *context, uint8_t argc, char *[]) {
     if (argc)
         return OT_ERROR_INVALID_ARGS;
-    otError error =
-        otThreadDiscover(static_cast<otInstance *>(context), 0, OT_PANID_BROADCAST, false, false, discovered, nullptr);
-    return error == OT_ERROR_NONE ? OT_ERROR_PENDING : error;
+    auto *instance = static_cast<otInstance *>(context);
+    /* The interface, which a scan needs, is down on a unit without a network: its receiver would stay on. */
+    otInstance *down = otIp6IsEnabled(instance) ? nullptr : instance;
+    otError error = otIp6SetEnabled(instance, true);
+    if (error == OT_ERROR_NONE)
+        error = otThreadDiscover(instance, 0, OT_PANID_BROADCAST, false, false, discovered, down);
+    if (error == OT_ERROR_NONE)
+        return OT_ERROR_PENDING;
+    if (down)
+        (void)otIp6SetEnabled(instance, false);
+    return error;
 }
 
 /* Public diagnostics only: dataset keys and PSKc never leave this command. */

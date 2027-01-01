@@ -1,8 +1,46 @@
 //! Nest SPI to OpenThread HDLC bridge. Requires exclusive radio access.
+use std::time::Duration;
+
 use nestlocal::{
-    device,
+    boot_time, device,
     radio::{spi, wakeup},
 };
+
+/// In an answer's marker: a sleepy end device's radio, which sleeps soon after.
+const SLEEPS: u8 = 8;
+/// How long after its answer the radio takes the next command without a wake:
+/// it stays awake for 50 ms (rcp.c's HOST_MS).
+const AWAKE: Duration = Duration::from_millis(25);
+
+struct Radio {
+    spi: spi::Spi,
+    wake: device::NcpWake,
+    /// When the radio, one that sleeps, last answered, since boot.
+    answered: Option<Duration>,
+}
+
+impl Radio {
+    fn command(&mut self, frame: &[u8]) -> Result<Vec<u8>, String> {
+        // It does not sleep either while nHOST_INT is low, before it is read.
+        let awake = self.answered.is_none_or(|at| boot_time() < at + AWAKE) || self.spi.host_int();
+        let answer = match awake.then(|| self.spi.ezsp(frame)) {
+            Some(Err(e)) if self.answered.is_some() && e == spi::NO_ANSWER => None,
+            answer => answer,
+        };
+        let (answer, sleeps) = unmarked(answer.unwrap_or_else(|| self.spi.ezsp_waking(frame, self.wake))?);
+        self.answered = sleeps.then(boot_time);
+        Ok(answer)
+    }
+}
+
+/// An answer without SLEEPS, and whether it had it.
+fn unmarked(mut answer: Vec<u8>) -> (Vec<u8>, bool) {
+    let sleeps = answer.first().is_some_and(|marker| marker & SLEEPS != 0);
+    if let Some(marker) = answer.first_mut() {
+        *marker &= !SLEEPS;
+    }
+    (answer, sleeps)
+}
 
 fn payload(response: &[u8]) -> Result<&[u8], String> {
     match response.split_first() {
@@ -30,15 +68,30 @@ fn tx_power_mode(mode: u16) -> ([u8; 3], [u8; 3]) {
     ([7, low, high], [0x52, low, high])
 }
 
+/// The RCP's command for the daemon's request (host-sleep.cpp: three words, its
+/// number, when to wake it, the channel for the radio's own polls).
+fn alarm_command(request: &[u8; 12]) -> [u8; 6] {
+    [3, request[4], request[5], request[6], request[7], request[8]]
+}
+
+/// The daemon's reply: its request's number, and whether it is to poll.
+fn alarm_reply(request: &[u8; 12], answer: &[u8]) -> Result<[u8; 8], String> {
+    let &[0x52, poll] = answer else {
+        return Err(format!("RCP rejected host alarm: {answer:02x?}"));
+    };
+    Ok([request[0], request[1], request[2], request[3], poll, 0, 0, 0])
+}
+
 fn main() -> Result<(), String> {
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::{fs::PermissionsExt, net::UnixDatagram};
     let trace = std::env::args().any(|arg| arg == "--trace");
-    let mut radio = spi::Spi::open()?;
+    let mut spi = spi::Spi::open()?;
     wakeup::arm()?;
-    radio.reset().map_err(|e| format!("resetting the radio: {e}"))?;
-    let status = radio.ezsp(&[0]).map_err(|e| format!("RCP status: {e}"))?;
+    spi.reset().map_err(|e| format!("resetting the radio: {e}"))?;
+    let mut radio = Radio { spi, wake: device::radio()?.ncp_wake, answered: None };
+    let status = radio.command(&[0]).map_err(|e| format!("RCP status: {e}"))?;
     if status != [0x52, 2, 0] {
         return Err(format!("unsupported RCP: {status:02x?}"));
     }
@@ -48,12 +101,12 @@ fn main() -> Result<(), String> {
         None => "/usr/share/nestlocal/thread-rcp.identity",
     };
     let expected = std::fs::read_to_string(identity_path).map_err(|e| format!("{identity_path}: {e}"))?;
-    verify_identity(&radio.ezsp(&[4]).map_err(|e| format!("RCP identity: {e}"))?, &expected)?;
+    verify_identity(&radio.command(&[4]).map_err(|e| format!("RCP identity: {e}"))?, &expected)?;
     if std::env::args().any(|arg| arg == "--probe") {
         return Ok(());
     }
     let (command, expected) = tx_power_mode(device::radio()?.tx_power_mode);
-    let answer = radio.ezsp(&command)?;
+    let answer = radio.command(&command)?;
     if answer != expected {
         return Err(format!("RCP transmit power mode: {answer:02x?}, not {expected:02x?}"));
     }
@@ -88,16 +141,12 @@ fn main() -> Result<(), String> {
     let mut alarm_peer = None;
     let mut started = false;
     loop {
-        let mut request = [0; 8];
+        let mut request = [0; 12];
         match alarm.recv_from(&mut request) {
-            Ok((8, peer)) => {
+            Ok((12, peer)) => {
                 let peer = peer.as_pathname().ok_or("unnamed alarm peer")?.to_path_buf();
-                let mut command = vec![3];
-                command.extend_from_slice(&request[4..]);
-                if radio.ezsp(&command)? != [0x52, 2, 0] {
-                    return Err("RCP rejected host alarm".into());
-                }
-                alarm.send_to(&request, &peer).map_err(|e| e.to_string())?;
+                let reply = alarm_reply(&request, &radio.command(&alarm_command(&request))?)?;
+                alarm.send_to(&reply, &peer).map_err(|e| e.to_string())?;
                 alarm_peer = Some(peer);
             }
             Ok(_) => return Err("invalid host alarm".into()),
@@ -113,13 +162,13 @@ fn main() -> Result<(), String> {
                 }
                 let mut command = vec![1];
                 command.extend_from_slice(&buffer[..length]);
-                radio.ezsp(&command)?;
+                radio.command(&command)?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
             Err(error) => return Err(error.to_string()),
         }
-        if started && radio.host_int() {
-            let response = radio.ezsp(&[2])?;
+        if started && radio.spi.host_int() {
+            let response = radio.command(&[2])?;
             let data = payload(&response)?;
             if trace {
                 eprintln!("RX {data:02x?}");
@@ -135,7 +184,7 @@ fn main() -> Result<(), String> {
         // The PTY carries host commands; POLLPRI signals a radio interrupt.
         let mut fds = [
             libc::pollfd { fd: master.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: radio.host_int_fd(), events: libc::POLLPRI | libc::POLLERR, revents: 0 },
+            libc::pollfd { fd: radio.spi.host_int_fd(), events: libc::POLLPRI | libc::POLLERR, revents: 0 },
             libc::pollfd { fd: alarm.as_raw_fd(), events: libc::POLLIN, revents: 0 },
         ];
         let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) };
@@ -143,7 +192,7 @@ fn main() -> Result<(), String> {
             return Err(std::io::Error::last_os_error().to_string());
         }
         // Reading the level also acknowledges the sysfs edge notification.
-        radio.host_int();
+        radio.spi.host_int();
     }
 }
 
@@ -167,6 +216,25 @@ mod tests {
     fn the_transmit_power_mode_is_sent_and_read_back_low_byte_first() {
         assert_eq!(tx_power_mode(0), ([7, 0, 0], [0x52, 0, 0]));
         assert_eq!(tx_power_mode(0x8002), ([7, 0x02, 0x80], [0x52, 0x02, 0x80]));
+    }
+
+    #[test]
+    fn the_daemons_alarm_goes_to_the_radio_and_its_wish_for_a_poll_comes_back() {
+        let request = [0xaa, 0xbb, 0, 0, 0x10, 0x27, 1, 0, 25, 0, 0, 0];
+        assert_eq!(alarm_command(&request), [3, 0x10, 0x27, 1, 0, 25]);
+        assert_eq!(alarm_reply(&request, &[0x52, 0]), Ok([0xaa, 0xbb, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(alarm_reply(&request, &[0x52, 1]), Ok([0xaa, 0xbb, 0, 0, 1, 0, 0, 0]));
+        assert!(alarm_reply(&request, &[0x52, 2, 0]).is_err());
+    }
+
+    #[test]
+    fn an_answer_says_whether_the_radio_sleeps_before_the_next_command() {
+        assert_eq!(unmarked(vec![0x5a, 0x7e]), (vec![0x52, 0x7e], true));
+        assert_eq!(unmarked(vec![0x5c, 0x08]), (vec![0x54, 0x08], true));
+        for marker in [0x52, 0x53, 0x54] {
+            assert_eq!(unmarked(vec![marker, 0x08]), (vec![marker, 0x08], false));
+        }
+        assert_eq!(unmarked(vec![]), (vec![], false));
     }
 
     #[test]

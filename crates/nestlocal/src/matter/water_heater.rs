@@ -446,6 +446,10 @@ impl thermostat::ClusterHandler for HotWater<'_> {
         ctx: impl ReadContext,
         builder: ArrayAttributeRead<ScheduleStructArrayBuilder<P>, ScheduleStructBuilder<P>>,
     ) -> Result<P, Error> {
+        if self.schedules.lapsed() {
+            self.dataver.changed();
+            ctx.notify_own_attr_changed(SCHEDULES);
+        }
         let writer = msch::writer(&ctx, self.matter, ctx.attr().fab_idx);
         msch::read(&self.schedules.shown(&writer, || self.current()), builder)
     }
@@ -457,6 +461,7 @@ impl thermostat::ClusterHandler for HotWater<'_> {
     ) -> Result<(), Error> {
         self.schedules
             .write(&msch::writer(&ctx, self.matter, ctx.attr().fab_idx), 1, value)
+            .map(|until| self.nest.lapses(until))
             .inspect_err(|e| crate::logf!("matter: hot water Schedules write refused, {e:?}"))
     }
 
@@ -488,7 +493,7 @@ impl thermostat::ClusterHandler for HotWater<'_> {
         request: thermostat::AtomicRequestRequest<'_>,
         response: thermostat::AtomicResponseBuilder<P>,
     ) -> Result<P, Error> {
-        let refused = || {
+        let ended = || {
             self.dataver.changed();
             ctx.notify_own_attr_changed(SCHEDULES);
         };
@@ -498,7 +503,7 @@ impl thermostat::ClusterHandler for HotWater<'_> {
             response,
             || self.current(),
             |initial, p| self.commit_checked(initial, p),
-            refused,
+            ended,
         )
     }
 
@@ -619,8 +624,9 @@ impl management::ClusterHandler for Management {
 /// Matter) or by running out; `was` then holds whether one runs. The first
 /// call only records it.
 pub fn report_boost(emitter: impl EventEmitter, nest: &Nest, was: &mut Option<bool>) -> Result<(), Error> {
-    let dev = nest.view().dev;
-    let running = crate::thermostat::bridge::hot_water_boost(&dev).is_some();
+    let view = nest.view();
+    let dev = &view.dev;
+    let running = crate::thermostat::bridge::hot_water_boost(dev).is_some();
     let before = was.replace(running);
     match (before, running) {
         (Some(false), true) => {
@@ -801,6 +807,24 @@ mod tests {
             .collect();
         let features = ScheduleTypeFeaturesBitmap::SUPPORTS_SETPOINTS | ScheduleTypeFeaturesBitmap::SUPPORTS_OFF;
         assert_eq!(types, [(SystemModeEnum::Heat, features)]);
+    }
+
+    #[test]
+    fn controllers_are_told_when_an_atomic_write_times_out() {
+        let h = HotWater::new(Dataver::new(0), test_matter(), unit(fields! {"has_hot_water_control" => true}));
+        let told = || {
+            let (reader, mut buf) = (ctx(8), [0u8; 2048]);
+            let mut wb = WriteBuf::new(&mut buf);
+            let parent = TLVWriteParent::new("test", &mut wb);
+            let array = ScheduleStructArrayBuilder::new(parent, &TLVTag::Anonymous).unwrap();
+            h.schedules(&reader, ArrayAttributeRead::ReadAll(array)).unwrap();
+            let told = reader.told.into_inner().unwrap();
+            told.iter().filter(|(.., attr)| *attr == SCHEDULES).count()
+        };
+        h.schedules.begin(&(1, String::new()), Some(1000), h.current()).unwrap();
+        assert_eq!(told(), 0, "still open");
+        h.schedules.atomic().as_mut().unwrap().until = embassy_time::Instant::now();
+        assert_eq!((told(), told()), (1, 0), "once");
     }
 
     #[test]

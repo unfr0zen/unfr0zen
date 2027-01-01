@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use md5::{Digest, Md5};
+pub use nestlocal::boot_time;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -146,18 +147,6 @@ fn load_identity(path: &Path, serial: &str) -> io::Result<Identity> {
     let identity = Identity { id: sensor_id(serial), key: hex(&key), sequence: 1 };
     write_identity(path, &identity)?;
     Ok(identity)
-}
-
-/// Time since boot, counting sleep: a reading ages while the unit sleeps.
-pub fn boot_time() -> Duration {
-    #[cfg(target_os = "linux")]
-    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
-    #[cfg(not(target_os = "linux"))]
-    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
-    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: now is a valid timespec for the call to fill.
-    unsafe { libc::clock_gettime(CLOCK, &mut now) };
-    Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
 
 struct State {

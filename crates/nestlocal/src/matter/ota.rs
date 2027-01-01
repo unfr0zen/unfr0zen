@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use embassy_futures::join::join;
-use embassy_futures::select::{select3, Either3};
+use embassy_futures::select::{select, select3, Either, Either3};
 use rs_matter::bdx::BdxDownloadInitiator;
 use rs_matter::crypto::Crypto;
 use rs_matter::dm::clusters::ota_prov::{DownloadProtocolEnum, OtaApplyOutcome, StatusEnum};
@@ -30,8 +30,10 @@ use rs_matter::transport::exchange::Exchange;
 use rs_matter::Matter;
 use serde::{Deserialize, Serialize};
 
-use super::resume::{until, Waiting};
+use super::resume::{call, sleep, until, Waiting};
+use super::srp;
 use crate::logf;
+use crate::system::wifi;
 use crate::update::package::{Expected, Unwrap};
 use crate::update::{self, Updates};
 
@@ -54,6 +56,22 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 /// Whether an update is under way, which keeps the unit awake.
 pub fn busy() -> bool {
     BUSY.load(Ordering::SeqCst)
+}
+
+/// An update under way, until dropped.
+struct Busy;
+
+impl Busy {
+    fn new() -> Self {
+        BUSY.store(true, Ordering::SeqCst);
+        Busy
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::SeqCst);
+    }
 }
 
 /// The cluster's state, shared by its handler and the update loop.
@@ -162,9 +180,9 @@ async fn ask<C: Crypto + Copy, E: AttrChangeNotifier + EventEmitter>(
             }
             until(|| !absent.iter().all(is_absent)).await;
         };
-        let asked = match select3(ota.providers.wait_changed(), async_io::Timer::after(wait), back).await {
+        let asked = match select3(ota.providers.wait_changed(), sleep(wait), back).await {
             Either3::First(()) | Either3::Third(()) => false,
-            Either3::Second(_) => true,
+            Either3::Second(()) => true,
         };
         wait = QUERY_EVERY;
         let defaults: Vec<Provider> = (0..ota.providers.len()).filter_map(|i| ota.providers.get(i)).collect();
@@ -174,9 +192,9 @@ async fn ask<C: Crypto + Copy, E: AttrChangeNotifier + EventEmitter>(
                 continue;
             }
             let provider = due.provider;
-            BUSY.store(true, Ordering::SeqCst);
+            let busy = Busy::new();
             let result = update_from(matter, crypto, ota, notifier, &updates, &provider, applied).await;
-            BUSY.store(false, Ordering::SeqCst);
+            drop(busy);
             match result {
                 Ok(true) => {
                     // Restarting into it.
@@ -283,7 +301,10 @@ async fn query<C: Crypto + Copy>(matter: &Matter<'_>, crypto: C, provider: &Prov
             }
             Ok(None) => return Ok(None),
             Err(delay) => {
-                async_io::Timer::after(bounded(delay)).await;
+                // The unit may sleep meanwhile.
+                BUSY.store(false, Ordering::SeqCst);
+                sleep(bounded(delay)).await;
+                BUSY.store(true, Ordering::SeqCst);
             }
         }
     }
@@ -308,6 +329,15 @@ async fn install<C: Crypto + Copy, E: AttrChangeNotifier + EventEmitter>(
     let (node, file) = parse_bdx_url(&offer.uri).map_err(|e| format!("{}: {e:?}", offer.uri))?;
     logf!("matter OTA: downloading {} ({:#x}) from {}", offer.version_string, offer.version, offer.uri);
     session.downloading(Some(0));
+    // Over Thread the image takes hours, and the provider may have called the unit there: once on Wi-Fi, if it can
+    // be, the unit opens a session of its own for it.
+    let mut on_wifi = Some(wifi::need());
+    if srp::registered() || super::addresses().is_none() {
+        match select(until(super::reached_on_wifi), sleep(wifi::JOIN)).await {
+            Either::First(()) => drop(call(matter, crypto, provider.fab_idx, node, |_| None).await),
+            Either::Second(()) => drop(on_wifi.take()),
+        }
+    }
     let bundle = std::fs::File::create(update::DOWNLOAD).map_err(|e| format!("{}: {e}", update::DOWNLOAD))?;
     let expected = Expected { product: matter.dev_det().pid, version: Some(offer.version), bare: false };
     let mut image = Unwrap::new(expected, std::io::BufWriter::new(bundle));

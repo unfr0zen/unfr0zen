@@ -13,13 +13,31 @@ Credentials are validated before staging and saved by Matter on successful
 commissioning; fail-safe rollback reloads committed credentials. An empty
 network store clears the radio's dataset once commissioning is idle.
 
-Commissioning uses the unit's existing Wi-Fi connection or the DA14580 BLE
-transport on supported firmware. There is no dataset field in the GUI; the
-commissioner supplies Thread credentials over IP or BLE. Thread discovery includes
+Commissioning uses BLE, on the Thermostat E and on a gen3 with supported DA14580
+firmware, or the unit's existing Wi-Fi connection. There is no dataset field in the
+GUI; the commissioner supplies the Thread credentials. Commissioners (CHIP's and
+matter.js's) leave Network Commissioning out for a unit they reach over IP, and look
+for one over IP as well as BLE: with BLE and no Thread network, a unit whose settings
+menu opened a pairing window does not announce it on Wi-Fi. Thread discovery includes
 the protocol version through the daemon's `nest-discover` command. Matter's UDP
 socket accepts both Wi-Fi and Thread traffic, with mDNS on Wi-Fi and SRP on
-Thread. Phone commissioning compatibility and automatic transport failover
-require device testing.
+Thread, and answers what came over Thread there, past Linux's route over Wi-Fi
+(`crates/nestlocal/src/matter/udp.rs`). Phone commissioning compatibility requires
+device testing.
+
+Without MQTT nothing else needs Wi-Fi, which goes off
+(`crates/nestlocal/src/system/wifi.rs`). The unit announces itself through the
+border router alone, by SRP, and has it look its controllers up, by DNS-SD. On
+Wi-Fi as well, it would give them an address that goes with Wi-Fi, and a border
+router may leave it to announce its service itself. The unit calls every
+controller with a subscription as Matter starts, over Thread though Wi-Fi is on,
+and as that goes off the ones that last reached it there or did not answer
+(`crates/nestlocal/src/matter/resume.rs`). It is on Wi-Fi as well with SSH on, for
+a pairing, and while it is paired but has not been on Thread, its services
+registered, for a minute. With Wi-Fi off, that comes on for a day once a
+controller does not answer within a minute, or within 30 s of another that does,
+or once none got a report for 10 minutes, as past a border router that lost the
+network they are on.
 
 The service keeps OpenThread state under `/media/data/nestlocal-thread` (0700).
 Matter's credential directory is also private when Thread is selected. Setting up again
@@ -43,8 +61,9 @@ with the Zigbee NCP in `../runtime.c`.
 The `thread-rcp` binary (`crates/nestlocal/src/bin/thread-rcp.rs`) carries HDLC
 bytes over Nest's existing SPI wiring and exposes a pseudo-terminal. `ot-daemon`
 runs the Thread stack on Linux and creates `thread0`, a 1280-byte-MTU IPv6 TUN
-interface. `ot-ctl -I thread0` controls that instance. The installed service uses full-device router mode (`mode rdn`).
-The Linux host uses OpenThread's Thread 1.3 profile with SRP enabled. The RCP
+interface. `ot-ctl -I thread0` controls that instance. nestlocal joins the network as a router (`mode rdn`), or
+wired with R and no C wire as a [sleepy end device](#sleepy-end-device) (`mode -`).
+The Linux host uses OpenThread's Thread 1.3 profile with SRP and DNS clients enabled. The RCP
 provides software transmit security and timed transmission, using the EM3581's
 24 MHz DWT cycle counter for its microsecond clock. Certification and sleepy-end-
 device timing conformance are outside this experimental implementation.
@@ -73,6 +92,35 @@ builds; the SPI handshake checks protocol version 2. `zbwake.ko` version 2
 the CPU awake for 100 ms on each IRQ to protect SPI transfers during suspend
 preparation. Reboot after replacing an already loaded older module.
 
+### Sleepy end device
+
+Wired with R and no C wire, the unit powers itself by power stealing, which can
+keep neither the receiver on nor Linux awake. It joins as a sleepy end device:
+the radio switches its receiver on for a poll of its parent and off after it
+(`OT_RADIO_CAPS_RX_ON_WHEN_IDLE`), and is in deep sleep between polls. The bridge
+wakes it with nWAKE (the gen2's with nSSEL) before a command, unless it answered
+one in the last 25 ms.
+
+A poll of OpenThread's would wake Linux, so the radio sends its own: a secured
+data request about every 4 s, or every 250 ms for 4.5 s after a message either
+way. It wakes Linux for what the parent has, for the daemon's alarm, after 4
+polls in a row without an ACK, and after 900 since the daemon's last frame with a
+frame counter of the same key, which tells the daemon how far that is: it allows for
+1000 used without its knowledge when it starts again. The daemon
+has the parent keep the unit for an hour, and polls it within that time itself.
+
+The radio polls only while the daemon is idle and attached: SPI command 3, which
+sets the alarm (its delay in milliseconds, 32 bits), also carries the channel to
+poll on, 0 for none, and the daemon's next Spinel frame ends the polls until its
+next alarm. Its answer says whether the daemon is to poll the parent itself. The
+daemon sets the alarm once the radio had nothing for 50 ms: frames come in
+bursts, which it would slow down by a third.
+
+A controller learns from the unit's session intervals (6 s idle, 1 s active) how
+long to wait for an answer.
+
+### Router
+
 OpenThread router maintenance schedules frequent host wakes. IRQ-driven suspend
 does not provide the same power profile as running a complete router stack on
 the EM3581. The RCP has separate 64-entry short- and extended-address source-match
@@ -83,7 +131,8 @@ host-side indirect queue to deliver data to polling sleepy children. The build
 redirects only the PHY object's child lookups, leaving SDK Zigbee state separate.
 Physical ACK timing and sleepy-child delivery require hardware validation.
 
-The built ARM tables and SDK early-ACK ISR can be tested without RF hardware:
+The built ARM tables, the SDK early-ACK ISR and a sleepy end device's radio, with a
+simulated host and parent, can be tested without RF hardware:
 
 ```sh
 python3 -m venv .work/thread-radio-test-venv
@@ -91,6 +140,7 @@ python3 -m venv .work/thread-radio-test-venv
 .work/thread-radio-test-venv/bin/python radio/thread/test-source-match.py build/radio/radio.elf
 .work/thread-radio-test-venv/bin/python radio/thread/test-radio.py build/radio/radio.elf
 .work/thread-radio-test-venv/bin/python radio/thread/test-personality.py build/radio/radio.elf
+.work/thread-radio-test-venv/bin/python radio/thread/test-end-device.py build/radio/radio.elf
 ```
 
 The radio supplies live calibrated RSSI, CCA threshold access and asynchronous
@@ -192,12 +242,9 @@ independent.
 
 ## Matter transport
 
-With `thread0` up and a child attached, provide a Linux IPv6 route through it to
-the controller's network. On a unit with no existing IPv6 default route:
-
-```sh
-ip -6 route add default dev thread0
-```
+nestlocal brings `thread0` up when Matter has a Thread network, and gives Linux
+its addresses and an IPv6 default route with metric 2048, after Wi-Fi's. Without
+a network the interface is down and the radio in deep sleep.
 
 Run the built nestlocal with its usual settings plus `-matter-thread`. Stop the
 existing instance and prevent its supervisor from restarting it first. This
@@ -208,11 +255,10 @@ wake alarm and uses
 providing an SRP server and DNS-SD advertising proxy is required.
 
 The daemon is dedicated to this Matter service: nestlocal removes obsolete
-Matter SRP records when the commissioning window or fabrics change. Wi-Fi
-remains available for administration and Matter. Existing Matter fabric data is reused;
-provisioning a Thread dataset does not replace a Matter controller. An unpaired
-unit advertises its pairing service for on-network commissioning and, on
-supported DA14580 firmware, BLE commissioning.
+Matter SRP records when the commissioning window or fabrics change. Existing Matter fabric data is reused;
+provisioning a Thread dataset does not replace a Matter controller. Forgetting the
+controllers from the settings menu also removes the dataset, before the new pairing
+window opens.
 
 Validate controller writes and reported values while capturing UDP port 5540
 on `thread0`. The address registered through SRP must also be present in

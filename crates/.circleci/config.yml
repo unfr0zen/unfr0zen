@@ -54,16 +54,17 @@ jobs:
           name: radio
           command: python3 -m pytest platform/common/radio/tests --junitxml=.work/test-results/radio/junit.xml
       # The built image's ARM code under Unicorn: source matching and the PHY's
-      # early-ACK ISR, the radio's measurements and entropy, and the selection
-      # between its Thread and Zigbee personalities.
+      # early-ACK ISR, the radio's measurements and entropy, a sleepy end
+      # device's polls, and the selection between its Thread and Zigbee
+      # personalities.
       - run:
           name: radio firmware
           command: |
-            for test in source-match radio personality; do
+            for test in source-match radio end-device personality; do
               python3 platform/common/radio/thread/test-$test.py build/radio/radio.elf
             done
             # The EM357's Thread image has no Zigbee personality to select.
-            for test in source-match radio; do
+            for test in source-match radio end-device; do
               python3 platform/common/radio/thread/test-$test.py build/radio-em357-thread/radio.elf
             done
       # The daemon's nest-diag producer against mocked OpenThread APIs: only

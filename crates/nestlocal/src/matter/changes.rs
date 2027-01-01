@@ -1,20 +1,20 @@
 //! Which attributes a change reaches. Readings the unit takes on its own
 //! change every few minutes (its battery, humidity, backplate and room
-//! temperatures) and each would otherwise mark every attribute of every
-//! cluster changed, so every subscription would carry the whole node over
-//! Wi-Fi. A change to those alone marks only the clusters that read them,
+//! temperatures). A change to those alone marks only the clusters that read them,
 //! once it reaches thermostat/report.rs's step from the value last
 //! reported, and a change to nothing Matter reads marks nothing. So do the
 //! setpoints and the relays, which change with each adjustment and each
-//! heating cycle: they mark only the attributes that read them. Anything
-//! else marks everything, as before.
+//! heating cycle: they mark only the attributes that read them. After
+//! anything else the unit reads its own clusters, and marks what answers
+//! otherwise than before (answers.rs).
 //!
 //! A cluster outside these tables reads none of the fields in them: Humidity
 //! reads device.current_humidity, Backplate the state's backplate_temperature
 //! (on its own endpoint), Battery (on the root endpoint)
 //! device.battery_level, Thermostat's LocalTemperature the state's
 //! current_temperature, its occupied setpoints the state's target, target_low
-//! and target_high, its ThermostatRunningState the state's action,
+//! and target_high, its SetpointChange attributes the bridge's last change,
+//! its ThermostatRunningState the state's action,
 //! fan_running, heat_stage_2 and cool_stage_2, its calibration the state's
 //! backplate_temperature_offset, Fan's PercentCurrent fan_running, and ExternalTemperature the stand-in sensor's reading. The
 //! shared bucket's setpoints and relays reach the clusters through the state
@@ -58,6 +58,7 @@ pub enum Path {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Changed {
     Paths(Vec<Path>),
+    /// Every attribute may have.
     All,
 }
 
@@ -69,13 +70,15 @@ fn device_field(field: &str) -> Option<Vec<Path>> {
         "backplate_temperature" => vec![],
         "battery_level" => vec![Path::Cluster(ROOT_ENDPOINT_ID, Battery::CLUSTER.id)],
         // Read by no cluster, nor are the state's copies.
-        "leaf" | "time_to_target" | "fan_current_speed" => vec![],
+        "leaf" | "leaf_threshold_heat" | "leaf_threshold_cool" | "time_to_target" | "fan_current_speed" => vec![],
+        "preconditioning_active" | "sunlight_correction_active" | "heatpump_setback_active" => vec![],
+        "rssi" | "local_ip" | "filter_runtime_sec" => vec![],
         _ => return None,
     })
 }
 
 /// A shared bucket field the clusters read only through the state, whose
-/// changes say what they reach.
+/// changes say what they reach, if at all.
 fn read_through_state(field: &str) -> bool {
     matches!(
         field,
@@ -83,6 +86,7 @@ fn read_through_state(field: &str) -> bool {
             | "target_temperature"
             | "target_temperature_low"
             | "target_temperature_high"
+            | "target_change_pending"
             | "hvac_fan_state"
     ) || HEAT_STAGES.iter().chain(COOL_STAGES).any(|stage| stage.1 == field)
 }
@@ -113,16 +117,24 @@ struct Sensed {
 /// backplate_temperature), and shows the regulating sensor's
 /// temperature as current_temperature.
 fn state_field(field: &str) -> Option<Vec<Path>> {
-    use thermostat_cluster::AttributeId::{OccupiedCoolingSetpoint, OccupiedHeatingSetpoint, ThermostatRunningState};
+    use thermostat_cluster::AttributeId::{
+        OccupiedCoolingSetpoint, OccupiedHeatingSetpoint, SetpointChangeAmount, SetpointChangeSource,
+        SetpointChangeSourceTimestamp, ThermostatRunningState,
+    };
     match field {
         "current_temperature" => Some(vec![local_temperature()]),
         "backplate_temperature" => Some(vec![Path::Cluster(BACKPLATE, Backplate::CLUSTER.id)]),
         "backplate_temperature_offset" => Some(vec![offset()]),
         "current_humidity" | "battery_level" | "battery" | "leaf" | "time_to_target" => Some(vec![]),
+        "preconditioning_active" | "sunlight_correction_active" | "heatpump_setback_active" => Some(vec![]),
+        "rssi" | "local_ip" | "filter_runtime_sec" | "filter_runtime_h" => Some(vec![]),
         // Either setpoint moves the other when the dead band keeps them apart.
         "target" | "target_low" | "target_high" => {
             Some(vec![thermostat_attr(OccupiedHeatingSetpoint), thermostat_attr(OccupiedCoolingSetpoint)])
         }
+        "setpoint_change_source" => Some(vec![thermostat_attr(SetpointChangeSource)]),
+        "setpoint_change_amount" => Some(vec![thermostat_attr(SetpointChangeAmount)]),
+        "setpoint_change_time" => Some(vec![thermostat_attr(SetpointChangeSourceTimestamp)]),
         "action" | "heat_stage_2" | "cool_stage_2" => Some(vec![thermostat_attr(ThermostatRunningState)]),
         "fan_running" => Some(vec![
             thermostat_attr(ThermostatRunningState),
@@ -145,6 +157,7 @@ pub struct Seen {
     /// The state the clusters read (Nest::view).
     state: Fields,
     external: Option<f64>,
+    outdoor: Option<f64>,
     remote: usize,
     source: Option<&'static str>,
     sensed: Sensed,
@@ -169,8 +182,9 @@ impl Seen {
                 .filter(|o| o.local_schedules.is_some() || !o.paired_modes.is_empty())
                 .map(|o| (o.key, (o.local_schedules, o.paired_modes)))
                 .collect(),
-            state: nest.view().state,
+            state: nest.view().state.clone(),
             external: nest.external_reading(),
+            outdoor: nest.outdoor_temperature(),
             remote: nest.remote_status(),
             source: nest.temperature_source(),
             sensed: {
@@ -202,23 +216,29 @@ impl Seen {
         if !moved("external_temperature", as_number(self.external).as_ref(), as_number(now.external).as_ref()) {
             reported.external = self.external;
         }
+        if !moved("external_temperature", as_number(self.outdoor).as_ref(), as_number(now.outdoor).as_ref()) {
+            reported.outdoor = self.outdoor;
+        }
         if !light_moved(self.sensed.light, now.sensed.light) {
             reported.sensed.light = self.sensed.light;
         }
         let changed = self.changes(&reported, serial);
-        // A full report sends every reading as it is now, held ones too.
+        // Then the held readings are told of too.
         *self = if changed == Changed::All { now } else { reported };
         changed
     }
 
     /// What changed from `self` to `now`, on the unit `serial`.
-    fn changes(&self, now: &Seen, serial: &str) -> Changed {
+    pub fn changes(&self, now: &Seen, serial: &str) -> Changed {
         let mut paths = Vec::new();
         if self.source != now.source || self.local != now.local {
             return Changed::All;
         }
         if self.external != now.external {
             paths.push(Path::Cluster(EXTERNAL_TEMPERATURE, ExternalTemperature::CLUSTER.id));
+        }
+        if self.outdoor != now.outdoor {
+            paths.push(thermostat_attr(thermostat_cluster::AttributeId::OutdoorTemperature));
         }
         if self.remote != now.remote {
             paths.push(Path::Cluster(REMOTE_STATUS, RemoteStatus::CLUSTER.id));
@@ -266,9 +286,9 @@ impl Seen {
                 if differing(before, after).any(|f| !read_through_state(f)) {
                     return Changed::All;
                 }
-            } else if !key.starts_with("kryptonite.") {
+            } else if !key.starts_with("kryptonite.") && differing(before, after).any(|f| f != "sensor_insights") {
                 // A paired sensor's bucket: Matter reads its temperature
-                // through the state alone.
+                // through the state alone, and no statistics of it.
                 return Changed::All;
             }
         }
@@ -291,16 +311,11 @@ fn differing<'a>(before: &'a Fields, after: &'a Fields) -> impl Iterator<Item = 
 }
 
 /// Tells the subscriptions what changed.
-pub fn notify(notifier: &impl AttrChangeNotifier, changed: &Changed) {
-    match changed {
-        Changed::All => notifier.notify_all_changed(),
-        Changed::Paths(paths) => {
-            for path in paths {
-                match *path {
-                    Path::Attr(e, c, a) => notifier.notify_attr_changed(e, c, a),
-                    Path::Cluster(e, c) => notifier.notify_cluster_changed(e, c),
-                }
-            }
+pub fn notify(notifier: &impl AttrChangeNotifier, paths: &[Path]) {
+    for path in paths {
+        match *path {
+            Path::Attr(e, c, a) => notifier.notify_attr_changed(e, c, a),
+            Path::Cluster(e, c) => notifier.notify_cluster_changed(e, c),
         }
     }
 }
@@ -318,6 +333,7 @@ mod tests {
             objects,
             local: BTreeMap::new(),
             state,
+            outdoor: None,
             external: None,
             remote: 0,
             source: Some("backplate"),
@@ -409,6 +425,32 @@ mod tests {
     }
 
     #[test]
+    fn a_setpoint_the_unit_changes_reaches_only_what_tells_of_it() {
+        use thermostat_cluster::AttributeId::{
+            OccupiedCoolingSetpoint, OccupiedHeatingSetpoint, SetpointChangeAmount, SetpointChangeSource,
+            SetpointChangeSourceTimestamp,
+        };
+        let unit = crate::matter::tests::nest(
+            fields! {"leaf_threshold_heat" => 20.39, "fan_current_speed" => "stage1"},
+            fields! {"can_heat" => true, "target_temperature_type" => "heat", "target_temperature" => 21.5},
+        );
+        let store = &unit.bridge.store;
+        store.merge("shared.S", &fields! {"target_change_pending" => true}, 0, 0, true);
+        let mut seen = Seen::of(&unit);
+        store.merge("device.S", &fields! {"leaf_threshold_heat" => 18.89, "fan_current_speed" => "off"}, 0, 0, true);
+        let target = fields! {"target_temperature" => 20.0, "target_change_pending" => false};
+        store.merge("shared.S", &target, 0, 0, true);
+        let attributes = [
+            OccupiedCoolingSetpoint,
+            OccupiedHeatingSetpoint,
+            SetpointChangeSource,
+            SetpointChangeAmount,
+            SetpointChangeSourceTimestamp,
+        ];
+        assert_eq!(seen.advance(Seen::of(&unit), "S"), Changed::Paths(attributes.map(thermostat_attr).to_vec()));
+    }
+
+    #[test]
     fn a_relay_reaches_only_the_running_state_and_the_fan_current() {
         use thermostat_cluster::AttributeId::ThermostatRunningState;
         let before = unit(|_, _| {});
@@ -430,9 +472,30 @@ mod tests {
         let before = unit(|_, _| {});
         let now = unit(|device, _| {
             device.extend(fields! {"leaf" => true, "fan_current_speed" => 2, "time_to_target" => 4_102_444_800i64});
+            device.extend(fields! {"rssi" => -60, "local_ip" => "", "filter_runtime_sec" => 7200});
+            device.extend(fields! {"leaf_threshold_heat" => 18.89, "leaf_threshold_cool" => 25.5});
+            device.extend(fields! {"preconditioning_active" => true, "sunlight_correction_active" => true});
+            device.extend(fields! {"heatpump_setback_active" => true});
         });
-        assert_ne!(before.state, now.state, "the state copies leaf and time_to_target");
+        let copied = ["leaf", "time_to_target", "rssi", "local_ip", "filter_runtime_sec", "filter_runtime_h"];
+        let active = ["preconditioning_active", "sunlight_correction_active", "heatpump_setback_active"];
+        for field in copied.into_iter().chain(active) {
+            assert_ne!(before.state.get(field), now.state.get(field), "the state copies {field}");
+        }
         assert_eq!(before.changes(&now, "S"), Changed::Paths(vec![]));
+    }
+
+    #[test]
+    fn a_paired_sensors_statistics_reach_nothing_and_its_choice_everything() {
+        let unit = |active: &[&str], difference: i64| {
+            let mut seen = base();
+            let settings = fields! {"active_rcs_sensors" => active, "sensor_insights" => vec![difference]};
+            seen.objects.insert("rcs_settings.S".into(), settings);
+            seen
+        };
+        let before = unit(&[], -1);
+        assert_eq!(before.changes(&unit(&[], 11), "S"), Changed::Paths(vec![]));
+        assert_eq!(before.changes(&unit(&["kryptonite.A"], 11), "S"), Changed::All);
     }
 
     #[test]
@@ -517,6 +580,11 @@ mod tests {
             Changed::Paths(vec![Path::Cluster(EXTERNAL_TEMPERATURE, ExternalTemperature::CLUSTER.id)])
         );
         now.external = Some(20.04);
+        assert_eq!(seen.advance(now.clone(), "S"), Changed::Paths(vec![]));
+        let outdoor = thermostat_attr(thermostat_cluster::AttributeId::OutdoorTemperature);
+        now.outdoor = Some(12.0);
+        assert_eq!(seen.advance(now.clone(), "S"), Changed::Paths(vec![outdoor]));
+        now.outdoor = Some(12.04);
         assert_eq!(seen.advance(now, "S"), Changed::Paths(vec![]));
     }
 
@@ -631,6 +699,7 @@ mod tests {
             ("\"target\"".into(), SETPOINT_READS),
             ("\"target_low\"".into(), SETPOINT_READS),
             ("\"target_high\"".into(), SETPOINT_READS),
+            ("setpoint_change()".into(), THERMOSTAT_READS),
             ("\"action\"".into(), THERMOSTAT_READS),
             ("\"heat_stage_2\"".into(), THERMOSTAT_READS),
             ("\"cool_stage_2\"".into(), THERMOSTAT_READS),
@@ -642,7 +711,10 @@ mod tests {
         // Read through the state, or by no cluster at all.
         let unread = ["target_temperature", "target_temperature_low", "target_temperature_high", "hvac_fan_state"]
             .into_iter()
-            .chain(["leaf", "time_to_target", "fan_current_speed"])
+            .chain(["leaf", "leaf_threshold_heat", "leaf_threshold_cool", "time_to_target", "fan_current_speed"])
+            .chain(["preconditioning_active", "sunlight_correction_active", "heatpump_setback_active"])
+            .chain(["target_change_pending", "sensor_insights"])
+            .chain(["rssi", "local_ip", "filter_runtime_sec", "filter_runtime_h"])
             .chain(HEAT_STAGES.iter().chain(COOL_STAGES).flat_map(|stage| [stage.1, stage.0]))
             .filter(|field| !["heat_stage_2", "cool_stage_2"].contains(field));
         readers.extend(unread.map(|field| (format!("\"{field}\""), NO_CLUSTER)));

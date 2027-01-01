@@ -15,10 +15,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 static CONNECTED: AtomicBool = AtomicBool::new(false);
-static READY: AtomicBool = AtomicBool::new(false);
+/// Bluetooth serves the pairing under way, or is there for the next one.
+static USABLE: AtomicBool = AtomicBool::new(true);
 /// A pairing the settings menu started is under way: Bluetooth advertises
 /// for it, and only for it.
 static WANTED: AtomicBool = AtomicBool::new(false);
+
+/// The commissioner still connected is the last pairing's, and has to go.
+static LEAVE: AtomicBool = AtomicBool::new(false);
+
+/// Lets go of the last pairing's commissioner before the next one.
+pub async fn let_go() {
+    LEAVE.store(true, Ordering::SeqCst);
+    super::resume::until(|| !sleep_blocked()).await;
+    LEAVE.store(false, Ordering::SeqCst);
+}
+
+/// Ends the advertising of a pairing the service stopped in.
+pub async fn stop() {
+    #[cfg(target_os = "linux")]
+    embassy_futures::select::select(bluez::stop(), async_io::Timer::after(Duration::from_secs(5))).await;
+}
 
 pub fn want(wanted: bool) {
     WANTED.store(wanted, Ordering::SeqCst);
@@ -31,23 +48,54 @@ pub fn wanted() -> bool {
 pub fn sleep_blocked() -> bool {
     CONNECTED.load(Ordering::SeqCst)
 }
-pub fn ready() -> bool {
-    READY.load(Ordering::SeqCst)
+pub fn usable() -> bool {
+    USABLE.load(Ordering::SeqCst)
+}
+
+/// What a pairing holds, given back when the service stops in its midst.
+#[cfg(target_os = "linux")]
+struct Held;
+#[cfg(target_os = "linux")]
+impl Drop for Held {
+    fn drop(&mut self) {
+        WANTED.store(false, Ordering::SeqCst);
+        CONNECTED.store(false, Ordering::SeqCst);
+        USABLE.store(true, Ordering::SeqCst);
+        crate::sensor::port::lease::request(false);
+    }
 }
 
 pub async fn run(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &str) {
     #[cfg(target_os = "linux")]
-    {
+    let _held = Held;
+    #[cfg(target_os = "linux")]
+    loop {
         if let Err(e) = serve(matter, comm, btp, serial).await {
             crate::logf!("matter BLE: unavailable: {e}; IP commissioning remains available");
         }
         CONNECTED.store(false, Ordering::SeqCst);
-        READY.store(false, Ordering::SeqCst);
+        USABLE.store(false, Ordering::SeqCst);
         btp.reset();
+        while wanted() {
+            idle().await;
+        }
+        // BlueZ may be back for the next pairing.
+        USABLE.store(crate::device::current().bluez(), Ordering::SeqCst);
+        while !wanted() {
+            idle().await;
+        }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (matter, comm, btp, serial);
-    std::future::pending::<()>().await;
+    {
+        let _ = (matter, comm, btp, serial);
+        USABLE.store(false, Ordering::SeqCst);
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn idle() -> async_io::Timer {
+    async_io::Timer::after(Duration::from_millis(250))
 }
 
 #[cfg(target_os = "linux")]
@@ -66,8 +114,6 @@ async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &st
     }
     // The chip is nlclient's, through the relay or the stand-in, but for a
     // pairing the settings menu starts: Matter borrows it for that alone.
-    READY.store(true, Ordering::SeqCst);
-    let idle = || async_io::Timer::after(Duration::from_millis(250));
     loop {
         while !wanted() {
             idle().await;
@@ -93,9 +139,11 @@ async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &st
         }
         if let Err(e) = result {
             crate::logf!("matter BLE: {e}; this pairing goes on over IP");
+            USABLE.store(false, Ordering::SeqCst);
             while wanted() {
                 idle().await;
             }
+            USABLE.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -131,7 +179,11 @@ async fn pair(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &str
         } else if peer.is_some() {
             closed_since.get_or_insert_with(Instant::now);
         }
-        if peer.is_some() && (btp.timeout() || closed_since.is_some_and(|at| at.elapsed() >= Duration::from_secs(30))) {
+        if peer.is_some()
+            && (LEAVE.load(Ordering::SeqCst)
+                || btp.timeout()
+                || closed_since.is_some_and(|at| at.elapsed() >= Duration::from_secs(30)))
+        {
             uart.command(10, &[], 12, &[1]).await?;
             advertising = false;
             peer = None;

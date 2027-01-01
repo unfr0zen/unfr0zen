@@ -12,7 +12,15 @@ import sys
 
 from elftools.elf.elffile import ELFFile
 from unicorn import UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_MCLASS, UC_MODE_THUMB, Uc
-from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_SP
+from unicorn.arm_const import (
+    UC_ARM_REG_LR,
+    UC_ARM_REG_PC,
+    UC_ARM_REG_R0,
+    UC_ARM_REG_R1,
+    UC_ARM_REG_R2,
+    UC_ARM_REG_R3,
+    UC_ARM_REG_SP,
+)
 
 with open(sys.argv[1], "rb") as firmware:
     elf = ELFFile(firmware)
@@ -47,7 +55,7 @@ for name in ["halStackCancelSymbolDelay", "halPtaStackEvent"]:
 def call(name, *args):
     cpu.reg_write(UC_ARM_REG_SP, 0x2001FFF0)
     cpu.reg_write(UC_ARM_REG_LR, 0x0807FFF1)
-    for register, value in zip([UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2], args, strict=False):
+    for register, value in zip([UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3], args, strict=False):
         cpu.reg_write(register, value)
     cpu.emu_start(symbols[name] | 1, 0x0807FFF0, count=100000)
     assert cpu.reg_read(UC_ARM_REG_PC) == 0x0807FFF0, name

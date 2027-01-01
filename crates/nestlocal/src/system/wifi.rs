@@ -1,14 +1,14 @@
-//! Keeps Wi-Fi off on a unit that only Zigbee reaches, where it costs battery
-//! for nothing: most of all with no network in reach, as nlclient then keeps
-//! the unit awake to look for one. It comes on for what needs it (`need`),
-//! and once a day for the time when the coordinator does not give it.
+//! Keeps Wi-Fi off on a unit that only Zigbee or Thread reaches, where it costs
+//! battery for nothing: most of all with no network in reach, as nlclient then
+//! keeps the unit awake to look for one. It comes on for what needs it (`need`),
+//! and once a day for the time when no coordinator gives it.
 //!
 //! connman switches it, as it does for nlclient, which turns it on as it
 //! starts and as its Network screen opens: it then stays on for GRACE.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::Notify;
@@ -29,17 +29,19 @@ const NETWORKS: &str = "/var/lib/connman";
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long Wi-Fi stays on after nestlocal's start and after nlclient turned
-/// it on (time to join a network), and how long a network that SSH came over
-/// may be gone.
+/// it on (time to join a network), and how long a network the unit is reached
+/// over may be gone.
 const GRACE: Duration = Duration::from_secs(600);
 /// How long joining the network and hearing the time may take.
 pub const JOIN: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(3600);
 const DAY: Duration = Duration::from_secs(24 * 3600);
 /// How often to look, in time awake. connman is still at work for as long
 /// after it answers.
 const STEP: Duration = Duration::from_secs(5);
 
 static NEEDS: AtomicUsize = AtomicUsize::new(0);
+static USABLE: AtomicBool = AtomicBool::new(true);
 static CHANGED: Notify = Notify::const_new();
 
 /// Keeps Wi-Fi on, and the unit awake, while it lives.
@@ -62,6 +64,11 @@ pub fn needed() -> bool {
     NEEDS.load(Ordering::SeqCst) > 0
 }
 
+/// Whether it may come on and then has a network to join, when last seen.
+pub fn usable() -> bool {
+    USABLE.load(Ordering::SeqCst)
+}
+
 /// Wi-Fi as connman has it, and what bears on it.
 #[derive(Clone, Copy, Default)]
 struct State {
@@ -71,13 +78,14 @@ struct State {
     connected: bool,
     /// connman knows a network to join.
     saved: bool,
-    /// By more than the daily look.
+    /// By more than the daily look, or by a Matter exchange that may be under way there.
     needed: bool,
     /// The thermostat went through its setup screens.
     set_up: bool,
     /// The screen is lit: someone may be in the Network settings.
     lit: bool,
-    ssh: bool,
+    /// The unit is reached over it, whose network is looked for this often once gone.
+    reached: Option<Duration>,
     /// When the time last came, since boot.
     told: Duration,
 }
@@ -88,14 +96,16 @@ struct Keeper {
     until: Duration,
     /// Off, by nestlocal or by nlclient: only nlclient turns it on then.
     off: bool,
-    /// The last daily look, and its need while it goes on.
+    /// The last look for a network, and its need while it goes on.
     looked: Duration,
     look: Option<Need>,
+    /// The unit was reached over it when last seen.
+    reached: bool,
 }
 
 impl Keeper {
     fn new(now: Duration) -> Keeper {
-        Keeper { until: now + GRACE, off: false, looked: now, look: None }
+        Keeper { until: now + GRACE, off: false, looked: now, look: None, reached: false }
     }
 
     /// What to turn Wi-Fi to, if it is not so already. No state: it could not
@@ -106,18 +116,19 @@ impl Keeper {
             self.off |= state.is_some();
             return None;
         };
-        if (state.on && self.off) || !state.set_up || (state.ssh && state.connected) {
+        if (state.on && self.off) || !state.set_up || (state.reached.is_some() && state.connected) {
             self.until = now + GRACE;
         }
-        // Once a day: for the time, or for the network that SSH came over.
+        let due = |often: Duration| now >= self.looked + often;
+        // The first time as soon as the unit is reached over it.
+        let absent = !state.connected && state.reached.is_some_and(|often| due(often) || !self.reached);
+        let untold = due(DAY) && now >= state.told + DAY;
+        self.reached = state.reached.is_some();
         if self.look.is_some() {
             if state.told > self.looked || now >= self.looked + JOIN {
                 self.look = None;
             }
-        } else if state.saved
-            && now >= self.looked + DAY
-            && (now >= state.told + DAY || (state.ssh && !state.connected))
-        {
+        } else if state.saved && (absent || untold) {
             self.looked = now;
             self.look = Some(need());
         }
@@ -137,6 +148,9 @@ pub async fn keep(settings: PathBuf) {
     let mut keeper = Keeper::new(since_boot());
     loop {
         let state = state(&bus, &settings, keeper.look.is_some()).await;
+        if let Some(state) = &state {
+            USABLE.store(state.enabled && state.saved, Ordering::SeqCst);
+        }
         if let Some(on) = keeper.next(since_boot(), state) {
             let _awake = need();
             let to = if on { "on" } else { "off: nothing needs it" };
@@ -160,17 +174,18 @@ async fn state(bus: &zbus::Connection, settings: &Path, looking: bool) -> Option
     let reply = tokio::time::timeout(CALL_TIMEOUT, call).await.ok()?.ok()?;
     let properties: HashMap<String, OwnedVariant> = reply.body().deserialize().ok()?;
     let is = |name: &str| bool::try_from(properties.get(name)?.clone()).ok();
+    let connected = is("Connected")?;
+    // Matter's controllers have no other way to the unit while it is not on Thread.
+    let reached = crate::matter::off_thread().then_some(HOUR).or_else(|| ssh().then_some(DAY));
     Some(State {
         enabled: true,
         on: is("Powered")?,
-        connected: is("Connected")?,
+        connected,
         saved: saved(Path::new(NETWORKS)),
-        needed: NEEDS.load(Ordering::SeqCst) > usize::from(looking),
+        needed: NEEDS.load(Ordering::SeqCst) > usize::from(looking) || connected && crate::matter::exchange_open(),
         set_up: value(&nlclient, "startup_sequence_completed") == Some(b"1"),
         lit: lit(Path::new("/sys/class/backlight")),
-        ssh: ["/proc/net/tcp", "/proc/net/tcp6"]
-            .iter()
-            .any(|table| std::fs::read_to_string(table).is_ok_and(|table| ssh_listens(&table))),
+        reached,
         told: clock::told(),
     })
 }
@@ -204,6 +219,12 @@ fn lit(backlights: &Path) -> bool {
         .any(|light| std::fs::read(light.path().join("brightness")).is_ok_and(|level| level != b"0\n"))
 }
 
+/// Whether the unit has an SSH server, which keeps Wi-Fi on.
+pub fn ssh() -> bool {
+    let listens = |table| std::fs::read_to_string(table).is_ok_and(|table| ssh_listens(&table));
+    ["/proc/net/tcp", "/proc/net/tcp6"].into_iter().any(listens)
+}
+
 /// Whether an SSH server listens, in /proc/net/tcp's or tcp6's text.
 fn ssh_listens(table: &str) -> bool {
     table.lines().skip(1).any(|line| {
@@ -225,7 +246,7 @@ mod tests {
         needed: false,
         set_up: true,
         lit: false,
-        ssh: false,
+        reached: None,
         told: Duration::from_secs(40),
     };
     const OFF: State = State { on: false, connected: false, ..ON };
@@ -341,18 +362,37 @@ mod tests {
     }
 
     #[test]
-    fn ssh_keeps_wifi_on_while_the_network_is_there() {
-        let ssh = State { ssh: true, ..ON };
-        let gone = State { connected: false, ..ssh };
+    fn a_unit_reached_over_wifi_keeps_it_on_while_the_network_is_there() {
+        let reached = State { reached: Some(DAY), ..ON };
+        let gone = State { connected: false, ..reached };
         let mut keeper = Keeper::new(START);
-        assert_eq!(keeper.next(after(5000), Some(ssh)), None);
+        assert_eq!(keeper.next(after(5000), Some(reached)), None);
         assert_eq!(keeper.next(after(5599), Some(gone)), None);
         assert_eq!(keeper.next(after(5600), Some(gone)), Some(false));
         // Back the next day.
         let later = 5600 + DAY.as_secs();
-        assert_eq!(keeper.next(after(later), Some(State { ssh: true, ..OFF })), Some(true));
-        assert_eq!(keeper.next(after(later + 10), Some(ssh)), None);
-        assert_eq!(keeper.next(after(later + 300), Some(ssh)), None);
+        assert_eq!(keeper.next(after(later), Some(State { reached: Some(DAY), ..OFF })), Some(true));
+        assert_eq!(keeper.next(after(later + 10), Some(reached)), None);
+        assert_eq!(keeper.next(after(later + 300), Some(reached)), None);
+    }
+
+    #[test]
+    fn a_unit_no_longer_reached_over_thread_has_wifi_on_at_once() {
+        let mut keeper = off();
+        let reached = |state| Some(State { reached: Some(HOUR), ..state });
+        assert_eq!(keeper.next(after(3000), reached(OFF)), Some(true));
+        // No network in reach: again every hour.
+        assert_eq!(keeper.next(after(3059), reached(State { connected: false, ..ON })), None);
+        assert_eq!(keeper.next(after(3060), reached(State { connected: false, ..ON })), Some(false));
+        assert_eq!(keeper.next(after(6599), reached(OFF)), None);
+        assert_eq!(keeper.next(after(6600), reached(OFF)), Some(true));
+        assert_eq!(keeper.next(after(6660), reached(State { connected: false, ..ON })), Some(false));
+        // Back on Thread, and off it again.
+        assert_eq!(keeper.next(after(7000), Some(OFF)), None);
+        assert_eq!(keeper.next(after(8000), reached(OFF)), Some(true));
+        assert_eq!(keeper.next(after(9000), reached(ON)), None);
+        assert_eq!(keeper.next(after(9599), Some(ON)), None);
+        assert_eq!(keeper.next(after(9600), Some(ON)), Some(false));
     }
 
     #[test]
