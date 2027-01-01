@@ -112,6 +112,8 @@ struct Controls: View {
                 return
               }
               let a = atan2(x, -y) * 180 / Double.pi
+              // The two ends meet at the bottom. Crossing that gap must not
+              // jump from the lowest setpoint to the highest in one drag.
               guard abs(a) <= 174, abs(a - angle) < 180 else { return }
               draft = clamp(
                 range.lowerBound + (a + 174) / 348 * (range.upperBound - range.lowerBound))

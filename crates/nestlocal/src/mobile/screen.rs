@@ -59,6 +59,8 @@ fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(tmp, path)
 }
 
+/// The phone pins the certificate itself. Reuse it across address changes
+/// and never silently issue a different one for an already paired phone.
 fn identity(dir: &Path, ip: Ipv4Addr) -> Result<String, Error> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
@@ -76,6 +78,7 @@ fn identity(dir: &Path, ip: Ipv4Addr) -> Result<String, Error> {
 
 pub(super) struct Window {
     hash: String,
+    // The five-minute window includes time the thermostat spends asleep.
     expires: Duration,
     replace: bool,
 }
@@ -88,6 +91,8 @@ impl Api {
         if !replace && self.dir.join("phone.sha256").exists() {
             return Err("already paired".into());
         }
+        // Retire any terminal code before showing the on-device code.
+        // Otherwise cancelling this window could make the old code valid again.
         let old = self.dir.join("pair.sha256");
         if old.exists() {
             fs::remove_file(old)?;
@@ -158,6 +163,8 @@ async fn open(api: &Arc<Api>, listener: &mut Option<JoinHandle<()>>, ip: Ipv4Add
     let pin = identity(&api.dir, ip)?;
     api.listener(listener).await?;
     let png = api.open_window(ip, &pin, replace, &secret()?)?;
+    // nlclient loads the image as soon as it sees the "Scan " status.
+    // Publish the complete PNG first, even when replacing an earlier code.
     ui::publish("phone.png", &png)?;
     ui::publish("phone.status", b"Scan with unfr0zen on your iPhone.")?;
     Ok(())
@@ -177,10 +184,14 @@ pub fn start(
             return;
         }
         let dir = Path::new(ui::DIR);
+        // Claim the request by name. A later Cancel can then occupy
+        // phone.request without being deleted when we finish this one.
         let taken = dir.join("phone.taken");
         if fs::rename(dir.join("phone.request"), &taken).is_err() {
             return;
         }
+        // A service restart can leave an old request in /var/run. Treat
+        // stale or unreadable requests as cancellation, never as permission to pair.
         let command = fs::metadata(&taken)
             .and_then(|m| m.modified())
             .ok()
@@ -205,6 +216,8 @@ pub fn start(
             }
         }
         loop {
+            // Redemption clears the window from an HTTPS task without
+            // sending a UI request. Poll only while a code is on screen.
             let command = if active.is_some() {
                 tokio::time::timeout(Duration::from_secs(1), requests.recv()).await.ok()
             } else {

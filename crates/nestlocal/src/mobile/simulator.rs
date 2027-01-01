@@ -166,6 +166,8 @@ impl Console {
             let obj = input.as_object().filter(|v| v.len() == 1).ok_or("one command required")?;
             let (key, value) = obj.iter().next().unwrap();
             match key.as_str() {
+                // Stop accepting phone connections but leave the console,
+                // simulated room and pairing intact for the reconnect test.
                 "online" if value == false => {
                     if let Some(task) = self.listener.take() {
                         task.abort();
@@ -196,6 +198,7 @@ impl Console {
         if paired {
             self.code.clear();
         } else if self.code.is_empty() || self.api.started.lock().unwrap().elapsed() >= Duration::from_secs(295) {
+            // Leave a few seconds to scan before the five-minute code expires.
             self.renew()?;
         }
         Ok(json!({

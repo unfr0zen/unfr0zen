@@ -35,6 +35,7 @@ class Thermostat:
 
     def receive(self, topic, payload):
         if topic is None:
+            # A broker disconnect invalidates both availability and cached readings.
             self.topics.clear()
         else:
             key = topic.removeprefix(self.prefix)
@@ -86,6 +87,8 @@ class Thermostat:
             result = self.client.publish(self.prefix + "set/" + key, str(wanted), qos=0, retain=False)
             if result.rc != mqtt.MQTT_ERR_SUCCESS:
                 raise web.HTTPServiceUnavailable()
+            # MQTT publish success only means the client accepted the message.
+            # Like the native API, confirm the value from thermostat state.
             try:
                 async with asyncio.timeout(7):
                     while True:

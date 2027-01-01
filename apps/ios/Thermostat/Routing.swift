@@ -21,6 +21,8 @@ struct Route: Equatable {
   let host: String
   let remote: Bool
 
+  // Wi-Fi always tries the paired LAN address. A failed local request
+  // must not silently switch to the cached cellular endpoint.
   static func select(_ link: Link, local: String, enabled: Bool, cached: String?) -> Route? {
     switch link {
     case .wifi: return Route(host: local, remote: false)

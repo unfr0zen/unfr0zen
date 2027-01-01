@@ -117,6 +117,8 @@ struct custom_flow {
     /* Matter has a controller: pairing asks before forgetting it. */
     int matter_paired;
     /* Negative when nestlocal is not installed. */
+    /* A missing status (-1) hides pairing. Zero offers a new code and
+     * one requires confirmation before replacing the current phone. */
     int phone_paired;
 };
 

@@ -47,6 +47,8 @@ func degrees(_ value: Double?) -> String {
 @MainActor @Observable final class Home {
   var connection: Connection?
   private var confirmed: Reading?
+  // Preview pending setpoints immediately. The heating glow still follows
+  // the action reported by the thermostat, even while a write is pending.
   var reading: Reading? {
     guard var state = confirmed else { return nil }
     if let room = desired[.room] { state.target = room }
@@ -143,6 +145,8 @@ func degrees(_ value: Double?) -> String {
   }
 
   func restart() {
+    // A cancelled request may already have reached the thermostat. Ignore
+    // late replies and let a fresh read settle the dial on the new route.
     generation += 1
     if syncing {
       writer?.cancel()
@@ -172,6 +176,8 @@ func degrees(_ value: Double?) -> String {
       offline = true
       return
     }
+    // A poll can finish after a write on the same connection. The revision
+    // catches that race even when the network generation hasn't changed.
     let before = revision
     let current = generation
     func valid() -> Bool {
@@ -228,6 +234,8 @@ func degrees(_ value: Double?) -> String {
     guard let connection, let route else { return }
     revision += 1
     desired[control] = value
+    // Each tap extends the same quiet period. The writer rechecks this
+    // deadline after waking, so a burst of taps needs only one request.
     deadline = .now + .milliseconds(220)
     guard writer == nil else { return }
     let current = generation
@@ -252,6 +260,7 @@ func degrees(_ value: Double?) -> String {
         let reply = try await request(device, route, [control.rawValue: String(value)])
         guard generation == current else { return }
         confirmed = reply
+        // A newer tap during the await still needs its own PUT.
         if desired[control] == value { desired[control] = nil }
       } catch {
         guard generation == current else { return }

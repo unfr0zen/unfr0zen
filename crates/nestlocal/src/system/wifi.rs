@@ -29,8 +29,8 @@ const NETWORKS: &str = "/var/lib/connman";
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long Wi-Fi stays on after nestlocal's start and after nlclient turned
-/// it on (time to join a network), and how long a network that SSH came over
-/// may be gone.
+/// it on (time to join a network). Also covers brief network outages while
+/// SSH or the phone API is listening.
 const GRACE: Duration = Duration::from_secs(600);
 /// How long joining the network and hearing the time may take.
 pub const JOIN: Duration = Duration::from_secs(60);
@@ -109,7 +109,7 @@ impl Keeper {
         if (state.on && self.off) || !state.set_up || (state.local_server && state.connected) {
             self.until = now + GRACE;
         }
-        // Once a day: for the time, or for the network that SSH came over.
+        // Once a day, check the time or try to reconnect for SSH or the phone API.
         if self.look.is_some() {
             if state.told > self.looked || now >= self.looked + JOIN {
                 self.look = None;

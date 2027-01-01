@@ -410,6 +410,7 @@
         const canvas = $("qr"),
           ctx = canvas.getContext("2d"),
           scale = 8;
+        // Rust supplies just the modules. Leave a four-module quiet zone on every side.
         canvas.width = canvas.height = (rows.length + 8) * scale;
         ctx.fillStyle = "white";
         ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -477,6 +478,8 @@
         $("toggle").textContent = online ? "Disconnect" : "Reconnect";
         $("forget").hidden = !paired;
       }
+      // Polls and controls share a queue. Compute each change from the last
+      // reply so two quick taps cannot both increment the same old value.
       function send(command = () => null) {
         queue = queue
           .then(async () => {

@@ -24,6 +24,8 @@ pub(crate) mod simulator;
 
 const DIR: &str = "/media/data/nestlocal-mobile";
 
+/// Whether to listen at startup. A cancelled first pairing can leave a
+/// certificate behind without a phone or a provisioning code.
 pub fn configured() -> bool {
     let dir = Path::new(DIR);
     dir.join("cert.pem").is_file() && (dir.join("phone.sha256").is_file() || dir.join("pair.sha256").is_file())
@@ -66,6 +68,9 @@ fn pair(dir: &Path, secret: &str) -> Result<Value, Status> {
     Ok(json!({"token":token}))
 }
 
+/// Project the shared thermostat state onto the phone API. The phone has a
+/// single dial, so in Eco it needs the active limit for the current mode.
+/// Keep the regular target in the bridge for when the user leaves Eco.
 fn snapshot(bridge: &Bridge) -> Result<Value, Status> {
     let buckets = bridge.buckets();
     let (Some(dev), Some(shared)) = (buckets.get("device"), buckets.get("shared")) else {
@@ -98,6 +103,8 @@ fn snapshot(bridge: &Bridge) -> Result<Value, Status> {
     });
     state.insert("name".into(), bridge.device_name().into());
     let boiler = bridge.opentherm.snapshot();
+    // The presence of the target enables the water dial. A temperature
+    // reading alone does not tell us which setpoints the boiler accepts.
     if let Some((low, high)) = boiler.hot_water_limits(dev) {
         state.insert("hot_water_min_setpoint".into(), low.into());
         state.insert("hot_water_max_setpoint".into(), high.into());
@@ -110,6 +117,8 @@ fn snapshot(bridge: &Bridge) -> Result<Value, Status> {
     Ok(Value::Object(state))
 }
 
+/// Validate one control and return the value to expect in a later snapshot.
+/// The bridge takes strings, but the thermostat reports numeric setpoints.
 fn command(state: &Value, body: &Fields) -> Result<Value, Status> {
     if body.len() != 1 {
         return Err(Status::BAD_REQUEST);
@@ -154,6 +163,8 @@ impl Api {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "))
             .ok_or(Status::UNAUTHORIZED)?;
+        // Only a private IPv4 peer can exchange a QR secret. Subsequent
+        // requests use the phone credential even on the local network.
         if req.uri().path() == "/api/v1/pair" && req.method() == Method::POST && local {
             return self.redeem(token);
         }
@@ -174,6 +185,9 @@ impl Api {
         }
         let bytes = Limited::new(req.into_body(), 1024).collect().await.map_err(|_| Status::BAD_REQUEST)?.to_bytes();
         let body: Fields = serde_json::from_slice(&bytes).map_err(|_| Status::BAD_REQUEST)?;
+        // Applying a command queues work for nlclient. Hold the write slot
+        // until we observe the requested value or time out, so another phone
+        // write cannot replace the target while we wait for confirmation.
         let _guard = self.writing.try_lock().map_err(|_| Status::CONFLICT)?;
         let wanted = command(&snapshot(&self.bridge)?, &body)?;
         let (key, value) = body.iter().next().unwrap();
@@ -196,6 +210,8 @@ async fn listen(
     tls: Arc<rustls::ServerConfig>,
 ) -> Result<(), String> {
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+    // Count connections from the start of the TLS handshake. A slow client
+    // consumes memory on the thermostat even before it sends an HTTP request.
     let slots = Arc::new(tokio::sync::Semaphore::new(4));
     loop {
         let (tcp, addr) = listener.accept().await.map_err(|e| e.to_string())?;

@@ -1604,6 +1604,8 @@ static void refresh_status(void *raw) {
         }
         if (!same_text(status, s->status)) {
             read_text(PHONE_STATUS, s->status, sizeof(s->status), "Pairing unavailable");
+            /* The service writes an English status after publishing the PNG.
+             * Match that prefix before translating the prompt for display. */
             s->activity_started = starts_with(s->status, "Scan ");
             load_image(raw);
             if (s->activity_started && !PAGE_IMAGE(raw)) {
@@ -1797,6 +1799,8 @@ static int draw(void *raw, void *context) {
     void *image = PAGE_IMAGE(raw);
     if (image && s->flow.page == CUSTOM_PHONE && s->activity_started) {
         draw_image_fn *draw_image = PTR(PTR(context, 0), CONTEXT_DRAW_IMAGE_SLOT);
+        /* Anchor the lower edge so the prompt and Cancel stay inside
+         * the circular bezel even when the QR module size changes. */
         int bottom = SCALED(s, 65);
         draw_image(context, -native_image_width(image) / 2, bottom - native_image_height(image), image, style);
         /* Separate the prompt from the button to omit the stock paragraph gap.
