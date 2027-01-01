@@ -2,6 +2,7 @@
 //! router announces the unit's services, and finds it its controllers. The
 //! radio, dataset, interface and IPv6 routes are managed by the launcher.
 
+use std::cell::Cell;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -17,7 +18,7 @@ use rs_matter::{
     Matter,
 };
 
-use super::resume::until;
+use super::resume::{sleep, until};
 use super::timer::since_boot;
 use super::{THREAD_PATIENCE, THREAD_ROUND_TRIP};
 use crate::logf;
@@ -72,6 +73,9 @@ const WINDOW_POLL: u32 = 500;
 /// announcement on Wi-Fi alone: the border router's takes its place, with an address the controller may not reach.
 const HEAD_START: Duration = Duration::from_secs(10);
 
+/// How long the unit waits for a border router to let go of what it announces before it leaves the network.
+const TAKING_BACK: Duration = Duration::from_secs(15);
+
 #[derive(Clone, Debug, PartialEq)]
 struct Service {
     name: String,
@@ -93,9 +97,21 @@ fn adding(matter: &Matter<'_>) -> Option<String> {
     })
 }
 
-fn services(matter: &Matter<'_>, sequence: u16) -> Result<Vec<Service>, Error> {
+/// The pairing window that is open, by rs-matter's number for it.
+pub fn window(matter: &Matter<'_>) -> Option<u64> {
+    matter.with_state(|state| match state.pase.comm_window()?.mdns_service() {
+        MatterLocalService::Commissionable { id, .. } => Some(id),
+        _ => None,
+    })
+}
+
+/// All but the window `by_bluetooth`.
+fn services(matter: &Matter<'_>, sequence: u16, by_bluetooth: Option<u64>) -> Result<Vec<Service>, Error> {
     let mut descriptors = Vec::new();
     matter.mdns_services(|service| {
+        if matches!(service, MatterLocalService::Commissionable { id, .. } if Some(id) == by_bluetooth) {
+            return Ok(());
+        }
         descriptors.push(match service {
             // By a name of its own beside the unit's on Wi-Fi: a controller tries both, and leaves the one it cannot reach.
             MatterLocalService::Commissionable { id, discriminator, enhanced } => {
@@ -296,8 +312,28 @@ async fn sync_addresses() -> std::io::Result<()> {
     Ok(())
 }
 
+/// What is not to be at a border router: it may go on announcing for two hours what a unit that has left gave it.
+#[derive(Default)]
+pub struct Names {
+    /// The pairing window for Bluetooth alone.
+    pub by_bluetooth: Cell<Option<u64>>,
+    /// Any, as the unit is about to leave the network.
+    pub leaving: Cell<bool>,
+    /// The border router has let go of them all.
+    gone: Cell<bool>,
+}
+
+impl Names {
+    /// Has the border router let go of them all, until `leaving` ends. It may be gone, and is not waited for for long.
+    pub async fn take_back(&self) {
+        self.gone.set(false);
+        self.leaving.set(true);
+        select(until(|| self.gone.get()), sleep(TAKING_BACK)).await;
+    }
+}
+
 /// Has the border router announce the unit's services. The unit does so itself too while it is `on_wifi`.
-pub async fn run(matter: &Matter<'_>, serial: &str, on_wifi: &impl Fn() -> bool) -> Result<(), Error> {
+pub async fn run(matter: &Matter<'_>, serial: &str, on_wifi: &impl Fn() -> bool, names: &Names) -> Result<(), Error> {
     // DNS labels and CLI tokens share this deliberately restricted alphabet.
     if serial.is_empty() || serial.len() > 40 || !serial.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err(ErrorCode::Invalid.into());
@@ -312,14 +348,15 @@ pub async fn run(matter: &Matter<'_>, serial: &str, on_wifi: &impl Fn() -> bool)
     loop {
         let attached = command("state").await.is_ok_and(|state| super::thread::attached(&state));
         let sequence = SEQUENCE.load(Ordering::SeqCst);
-        let mut wanted = services(matter, sequence)?;
+        let leaving = names.leaving.get();
+        let mut wanted = if leaving { Vec::new() } else { services(matter, sequence, names.by_bluetooth.get())? };
         let new = adding(matter).filter(|name| !given.iter().any(|service| service.name == *name));
         let held = head_start.held(new, attached, on_wifi(), since_boot());
         wanted.retain(|service| held.as_ref() != Some(&service.name));
         given.retain(|service| wanted.iter().any(|other| other.name == service.name));
         let paired = wanted.iter().any(|service| service.kind == OPERATIONAL);
         let update = async {
-            let period = if wanted.iter().any(|service| service.kind == COMMISSIONABLE) { WINDOW_POLL } else { 0 };
+            let period = if window(matter).is_some() { WINDOW_POLL } else { 0 };
             if polled.replace(period) != Some(period) {
                 command(&format!("pollperiod {period}")).await.inspect_err(|_| polled = None)?;
             }
@@ -344,7 +381,11 @@ pub async fn run(matter: &Matter<'_>, serial: &str, on_wifi: &impl Fn() -> bool)
                 }
             }
             let mut changed = false;
-            for (name, kind) in obsolete_services(&listing, &wanted) {
+            let obsolete = obsolete_services(&listing, &wanted);
+            if leaving && obsolete.is_empty() {
+                names.gone.set(true);
+            }
+            for (name, kind) in obsolete {
                 // One that is wanted again is added anew below.
                 given.retain(|service| service.name != name);
                 command(&format!("srp client service remove {name} {kind}")).await?;
@@ -364,9 +405,6 @@ pub async fn run(matter: &Matter<'_>, serial: &str, on_wifi: &impl Fn() -> bool)
             }
             // The client keeps these states while the unit is off the network.
             let attached = super::thread::attached(&command("state").await?);
-            if !attached {
-                head_start = HeadStart::default();
-            }
             let current = !changed && sequence == SEQUENCE.load(Ordering::SeqCst);
             Ok::<_, std::io::Error>(attached && registered && current)
         }
@@ -617,12 +655,14 @@ mod tests {
             discriminator: 3840,
         };
         let matter = Matter::new(&info, comm.into(), &TEST_DEV_ATT, 5540);
-        assert!(services(&matter, 7).unwrap().is_empty());
+        assert!(services(&matter, 7, None).unwrap().is_empty());
         matter.open_basic_comm_window(900, default_crypto(rand::rng(), DAC_PRIVKEY), &Notify).unwrap();
         assert_eq!(adding(&matter), None, "no controller yet");
-        let announced = services(&matter, 7).unwrap();
+        let announced = services(&matter, 7, None).unwrap();
         assert_eq!(announced.len(), 1);
         assert_eq!(announced[0].kind, "_matterc._udp");
+        let by_bluetooth = window(&matter);
+        assert!(services(&matter, 7, by_bluetooth).unwrap().is_empty(), "one for Bluetooth alone");
         let command = &announced[0].add;
         assert!(command.len() < 512);
         let hex = command.split_whitespace().last().unwrap();
@@ -639,6 +679,8 @@ mod tests {
         let Some(MatterLocalService::Commissionable { id, .. }) = on_wifi else { panic!("{on_wifi:?}") };
         assert_ne!(announced[0].name, format!("{id:016X}"), "one does not take the other's place");
         matter.close_comm_window(&Notify).unwrap();
-        assert!(services(&matter, 7).unwrap().is_empty());
+        assert!(services(&matter, 7, None).unwrap().is_empty());
+        matter.open_basic_comm_window(900, default_crypto(rand::rng(), DAC_PRIVKEY), &Notify).unwrap();
+        assert_eq!(services(&matter, 7, by_bluetooth).unwrap().len(), 1, "a controller's, after one by Bluetooth");
     }
 }

@@ -959,6 +959,7 @@ fn run_network<C: NetworkController>(
     // controller that finds the unit on Wi-Fi does not give it.
     let from_menu = std::cell::Cell::new(false);
     let for_bluetooth = || settings.thread && from_menu.get() && ble::usable() && matches!(has_network(), Ok(false));
+    let names = srp::Names::default();
     let on_wifi = || {
         let stays = || settings.wifi || pairing.get() || off_thread() || crate::system::wifi::ssh();
         !settings.thread || stays() && !for_bluetooth() && addresses().is_some()
@@ -969,7 +970,7 @@ fn run_network<C: NetworkController>(
     let mut mdns = pin!(async {
         if settings.thread {
             embassy_futures::select::select(
-                srp::run(&matter, &nest.bridge.serial, &on_wifi),
+                srp::run(&matter, &nest.bridge.serial, &on_wifi, &names),
                 mdns(&matter, &crypto, &nest.bridge.serial, &mdns_refreshes, &on_wifi, &announced),
             )
             .coalesce()
@@ -1183,7 +1184,12 @@ fn run_network<C: NetworkController>(
                 // Before a window opens, which would be announced there: one after a reset waits for a daemon that is
                 // starting again.
                 let since = std::time::Instant::now();
-                while !configured && !thread_cleared && (reset || !matter.is_icd_busy()) {
+                // A controller may give the unit a network while the border router lets go of its names.
+                while !thread_cleared && !has_network()? && (reset || !matter.is_icd_busy()) {
+                    if !names.leaving.get() {
+                        names.take_back().await;
+                        continue;
+                    }
                     thread_cleared = controller.clear_dataset().await.is_ok();
                     if !thread_cleared {
                         logf!("matter: cannot clear unconfigured Thread network; retrying");
@@ -1193,6 +1199,7 @@ fn run_network<C: NetworkController>(
                         resume::sleep(resume::POLL).await;
                     }
                 }
+                names.leaving.set(false);
             }
             let requested = crate::nlclient::settings_ui::take_request("matter");
             let cancel = crate::nlclient::settings_ui::take_request("matter-cancel");
@@ -1211,6 +1218,7 @@ fn run_network<C: NetworkController>(
                     resume::sleep(2 * resume::POLL).await;
                 }
                 matter.open_basic_comm_window(attempt::TIMEOUT.as_secs() as u16, &crypto, &im)?;
+                names.by_bluetooth.set(srp::window(&matter).filter(|_| for_bluetooth()));
                 attempt =
                     Some(attempt::Attempt::new(std::time::Instant::now(), &pairing::committed_fabrics(&matter, &kv)?));
                 outcome = None;
@@ -1237,9 +1245,8 @@ fn run_network<C: NetworkController>(
                     committed: &committed,
                 };
                 if let Some(end) = current.step(std::time::Instant::now(), &seen, cancel) {
-                    if end == attempt::Outcome::Paired {
-                        matter.close_comm_window(&im)?;
-                    } else {
+                    // The window of one that is over has closed: another would be the new controller's.
+                    if end != attempt::Outcome::Paired {
                         pairing::revoke(&matter, &im)?;
                     }
                     logf!("matter: pairing ended: {}", end.status());
