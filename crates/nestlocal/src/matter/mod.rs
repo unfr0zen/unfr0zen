@@ -958,7 +958,12 @@ fn run_network<C: NetworkController>(
     // One the settings menu started, or is about to: over Bluetooth alone without a Thread network, which a
     // controller that finds the unit on Wi-Fi does not give it.
     let from_menu = std::cell::Cell::new(false);
-    let for_bluetooth = || settings.thread && from_menu.get() && ble::usable() && matches!(has_network(), Ok(false));
+    // As the settings menu asked for a pairing, Thread's daemon did not answer: it would take no network.
+    let no_daemon = std::cell::Cell::new(false);
+    let for_bluetooth = || {
+        let to_thread = settings.thread && !no_daemon.get() && matches!(has_network(), Ok(false));
+        to_thread && from_menu.get() && ble::usable()
+    };
     let names = srp::Names::default();
     let on_wifi = || {
         let stays = || settings.wifi || pairing.get() || off_thread() || crate::system::wifi::ssh();
@@ -1163,22 +1168,8 @@ fn run_network<C: NetworkController>(
                 im.notify_all_changed();
                 let _ = refresh_mdns.try_send(());
             }
-            let configured = has_network()?;
-            let now = if !ble::usable() {
-                DiscoveryCapabilities::IP
-            } else if settings.thread && !configured {
-                DiscoveryCapabilities::BLE
-            } else {
-                DiscoveryCapabilities::IP | DiscoveryCapabilities::BLE
-            };
-            if capabilities != now {
-                capabilities = now;
-                if let Err(e) = crate::nlclient::settings_ui::matter_codes(&comm, info.pid, capabilities) {
-                    logf!("matter UI: {e}");
-                }
-            }
             if settings.thread {
-                if configured {
+                if has_network()? {
                     thread_cleared = false;
                 }
                 // Before a window opens, which would be announced there: one after a reset waits for a daemon that is
@@ -1186,11 +1177,13 @@ fn run_network<C: NetworkController>(
                 let since = std::time::Instant::now();
                 // A controller may give the unit a network while the border router lets go of its names.
                 while !thread_cleared && !has_network()? && (reset || !matter.is_icd_busy()) {
-                    if !names.leaving.get() {
-                        names.take_back().await;
-                        continue;
+                    if srp::daemon_answers().await {
+                        if !names.leaving.get() {
+                            names.take_back().await;
+                            continue;
+                        }
+                        thread_cleared = controller.clear_dataset().await.is_ok();
                     }
-                    thread_cleared = controller.clear_dataset().await.is_ok();
                     if !thread_cleared {
                         logf!("matter: cannot clear unconfigured Thread network; retrying");
                         if !reset || since.elapsed() > THREAD_PATIENCE {
@@ -1203,6 +1196,21 @@ fn run_network<C: NetworkController>(
             }
             let requested = crate::nlclient::settings_ui::take_request("matter");
             let cancel = crate::nlclient::settings_ui::take_request("matter-cancel");
+            if settings.thread && (reset || requested) {
+                no_daemon.set(!srp::daemon_answers().await);
+            }
+            // The screen keeps the code it first showed: one for Bluetooth alone would not do once that fails.
+            let now = if ble::usable() {
+                DiscoveryCapabilities::IP | DiscoveryCapabilities::BLE
+            } else {
+                DiscoveryCapabilities::IP
+            };
+            if capabilities != now {
+                capabilities = now;
+                if let Err(e) = crate::nlclient::settings_ui::matter_codes(&comm, info.pid, capabilities) {
+                    logf!("matter UI: {e}");
+                }
+            }
             if requested && !reset {
                 SLEEP_BLOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
                 replacement.begin(&matter, &kv)?;

@@ -200,6 +200,11 @@ pub(super) async fn command_to(_: &std::path::Path, _: &str) -> std::io::Result<
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+/// Whether Thread's daemon is there.
+pub async fn daemon_answers() -> bool {
+    command("state").await.is_ok()
+}
+
 /// The services to have the border router remove, one of a kind at a time: Apple's refuses an update that removes two,
 /// with all else in it. One whose removal is under way goes first, even if it is wanted again.
 fn obsolete_services<'a>(listing: &'a str, wanted: &[Service]) -> Vec<(&'a str, &'a str)> {
