@@ -1,4 +1,5 @@
 //! Matter's Thread network controller, backed by the dedicated OpenThread CLI socket.
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -62,12 +63,19 @@ struct Status {
 
 pub struct Controller {
     status: Mutex<Status>,
-    socket: std::path::PathBuf,
+    socket: PathBuf,
     role: Role,
+    /// Holds the dataset the daemon was last given by Matter.
+    given: PathBuf,
 }
 impl Controller {
-    pub fn new(role: Role) -> Self {
-        Self { status: Mutex::default(), socket: "/run/openthread-thread0.sock".into(), role }
+    pub fn new(role: Role, storage: &Path) -> Self {
+        Self {
+            status: Mutex::default(),
+            socket: "/run/openthread-thread0.sock".into(),
+            role,
+            given: storage.join("thread-dataset"),
+        }
     }
     async fn command(&self, line: &str) -> std::io::Result<String> {
         super::srp::command_to(&self.socket, line).await
@@ -140,6 +148,24 @@ fn dataset_id(mut tlvs: &[u8]) -> Result<[u8; 8], Error> {
     id.ok_or_else(|| ErrorCode::InvalidData.into())
 }
 
+/// Whether a dataset is a later one of the network `given` is for.
+fn later(dataset: &[u8], given: &[u8]) -> bool {
+    fn value(mut tlvs: &[u8], kind: u8) -> Option<&[u8]> {
+        while let [found, size, rest @ ..] = tlvs {
+            let value = rest.get(..usize::from(*size))?;
+            if *found == kind {
+                return Some(value);
+            }
+            tlvs = &rest[value.len()..];
+        }
+        None
+    }
+    const EXTENDED_PAN_ID: u8 = 2;
+    const ACTIVE_TIMESTAMP: u8 = 14;
+    value(dataset, EXTENDED_PAN_ID) == value(given, EXTENDED_PAN_ID)
+        && value(dataset, ACTIVE_TIMESTAMP) > value(given, ACTIVE_TIMESTAMP)
+}
+
 fn response_value(response: &str) -> Option<&str> {
     response.lines().map(|line| line.trim().trim_start_matches("> ")).find(|line| !line.is_empty() && *line != "Done")
 }
@@ -189,15 +215,25 @@ impl NetCtl for Controller {
             return Err(Error::from(ErrorCode::InvalidData).into());
         };
         let id = dataset_id(dataset_tlv)?;
-        let hex: String = dataset_tlv.iter().map(|byte| format!("{byte:02x}")).collect();
+        let given: String = dataset_tlv.iter().map(|byte| format!("{byte:02x}")).collect();
         let (mode, rest) = link(self.role);
         let join = async {
-            let current = self.command("dataset active -x").await.ok();
+            let own = match self.command("dataset active -x").await {
+                Ok(answer) => response_value(&answer).map(str::to_string),
+                Err(e) if e.to_string().contains("NotFound") => None,
+                Err(e) => return Err(io_error(e).into()),
+            };
             let current_mode = self.command("mode").await.map_err(io_error)?;
-            if current.as_deref().and_then(response_value) != Some(hex.as_str())
-                || response_value(&current_mode) != Some(mode)
-                || !self.attached().await?
-            {
+            // A later one is what the network has changed since, its channel or its key, unless the daemon has it from
+            // Matter: then its controller did not complete the change.
+            let later = own.as_ref().filter(|own| decode_hex(own).is_some_and(|own| later(&own, dataset_tlv)));
+            let changed = later.filter(|own| std::fs::read_to_string(&self.given).ok().as_ref() != Some(own));
+            let hex = changed.unwrap_or(&given);
+            if own.as_ref() != Some(hex) || response_value(&current_mode) != Some(mode) || !self.attached().await? {
+                // One that goes back stays written down: the daemon may start again with it.
+                if later.is_none() {
+                    let _ = std::fs::write(&self.given, hex);
+                }
                 self.command("thread stop").await.map_err(io_error)?;
                 self.command(&format!("dataset set active {hex}")).await.map_err(io_error)?;
                 self.command(&format!("mode {mode}")).await.map_err(io_error)?;
@@ -295,6 +331,7 @@ impl super::NetworkController for Controller {
     async fn clear_dataset(&self) -> Result<(), Error> {
         // A controller giving the unit this network again has it join only if it does not read as connected.
         *self.status.lock().unwrap() = Status::default();
+        let _ = std::fs::remove_file(&self.given);
         for line in ["thread stop", "ifconfig down", "dataset clear", "dataset commit pending", "dataset commit active"]
         {
             self.command(line).await.map_err(io_error)?;
@@ -363,7 +400,8 @@ mod tests {
         use std::os::unix::net::UnixListener;
         let path = std::env::temp_dir().join(format!("thread-cli-{:x}.sock", rand::random::<u64>()));
         let listener = UnixListener::bind(&path).unwrap();
-        let controller = Controller { socket: path.clone(), ..Controller::new(role) };
+        let given = path.with_extension("dataset");
+        let controller = Controller { socket: path.clone(), role, given: given.clone(), status: Mutex::default() };
         let server = std::thread::spawn(move || {
             for (request, response) in script {
                 let (mut socket, _) = listener.accept().unwrap();
@@ -373,6 +411,7 @@ mod tests {
                 socket.write_all(response.as_bytes()).unwrap();
             }
             std::fs::remove_file(path).unwrap();
+            let _ = std::fs::remove_file(given);
         });
         (controller, server)
     }
@@ -451,6 +490,43 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn what_a_network_has_changed_since_it_was_given_stays() {
+        let given = dataset();
+        let hex = |dataset: &[u8]| dataset.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let mut changed = given.clone();
+        // The channel, and the timestamp, which ends the dataset.
+        changed[4] = 25;
+        *changed.last_mut().unwrap() = 2;
+        let mut other = changed.clone();
+        other[11] = 42;
+        let answers = |line: &str, answer: &str| (line.to_string(), format!("{answer}\r\nDone\r\n"));
+        // The daemon's own, the one Matter gave it, the daemon's state if it is asked, and the one it starts with.
+        for (own, by_matter, state, started) in [
+            (&changed, &given, Some("child"), None),
+            (&changed, &given, Some("detached"), Some(&changed)),
+            (&changed, &changed, None, Some(&given)),
+            (&other, &given, None, Some(&given)),
+        ] {
+            let mut script = vec![answers("dataset active -x", &hex(own)), answers("mode", "rdn")];
+            script.extend(state.map(|state| answers("state", state)));
+            if let Some(dataset) = started {
+                let set = format!("dataset set active {}", hex(dataset));
+                let start = ["thread stop", &set, "mode rdn", "ifconfig up", "thread start"];
+                script.extend(start.map(|line| answers(line, "")));
+            }
+            script.push(answers("state", "child"));
+            let (mut controller, server) = mock_cli(script);
+            let storage = tempfile::tempdir().unwrap();
+            controller.given = storage.path().join("given");
+            std::fs::write(&controller.given, hex(by_matter)).unwrap();
+            futures_lite::future::block_on(controller.connect(&WirelessCreds::Thread { dataset_tlv: &given })).unwrap();
+            server.join().unwrap();
+            assert_eq!(std::fs::read_to_string(&controller.given).unwrap(), hex(by_matter));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_network_the_unit_was_made_to_leave_is_not_connected() {
         let dataset = dataset();
         let hex: String = dataset.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -464,11 +540,14 @@ mod tests {
         {
             script.push((line.into(), "Done\r\n".into()));
         }
-        let (controller, server) = mock_cli(script);
+        let (mut controller, server) = mock_cli(script);
+        let storage = tempfile::tempdir().unwrap();
+        controller.given = storage.path().join("given");
+        std::fs::write(&controller.given, &hex).unwrap();
         futures_lite::future::block_on(controller.connect(&WirelessCreds::Thread { dataset_tlv: &dataset })).unwrap();
         assert!(controller.connected().unwrap());
         futures_lite::future::block_on(super::super::NetworkController::clear_dataset(&controller)).unwrap();
-        assert!(!controller.connected().unwrap());
+        assert!(!controller.connected().unwrap() && !controller.given.exists());
         assert!(controller.last_network_id(|id| Ok(id.is_none())).unwrap());
         server.join().unwrap();
     }

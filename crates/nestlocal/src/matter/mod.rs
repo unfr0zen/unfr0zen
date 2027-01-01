@@ -484,7 +484,7 @@ fn run(
     alarm: Option<&crate::system::wake::Alarm>,
 ) -> Result<bool, Error> {
     if settings.thread {
-        let controller = thread::Controller::new(crate::zigbee::role::wanted(&settings.wiring));
+        let controller = thread::Controller::new(crate::zigbee::role::wanted(&settings.wiring), &settings.storage);
         run_network(settings, nest, changes, alarm, thread::ThreadNetworks::new(), controller)
     } else {
         run_network(settings, nest, changes, alarm, wifi::WifiNetworks::new(), wifi::Controller::default())
