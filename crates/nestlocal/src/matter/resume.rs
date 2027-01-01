@@ -11,16 +11,21 @@
 //! each of these controllers before the reporter starts, and `release` ends
 //! it. The reporter serves one subscription at a time, so the wait is short
 //! once any controller with a subscription is there.
+//!
+//! A controller that has the unit at its address on Wi-Fi loses it as that
+//! goes off, with Matter over Thread: the unit calls it again, the same way.
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::num::NonZeroU8;
 use std::time::Duration;
 
 use embassy_futures::select::{select, Either};
 use embassy_time::{Instant, Timer};
 use rs_matter::crypto::Crypto;
+use rs_matter::dm::ImStats;
 use rs_matter::error::Error;
 use rs_matter::persist::{
     KvBlobStore, KvBlobStoreAccess, KV_BUF_SIZE, PERSISTENT_SUBSCRIPTIONS_END, PERSISTENT_SUBSCRIPTIONS_START,
@@ -42,6 +47,8 @@ const RETRY: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(10 * 60);
 /// How often the sessions are looked at for one the controller opened.
 const POLL: Duration = Duration::from_secs(1);
+/// How long the released reports may take, those to absent controllers included.
+pub const REPORTS: Duration = Duration::from_secs(5 * 60);
 
 /// A controller with a subscription, by its fabric and node ID.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,6 +71,12 @@ pub struct Stored {
 fn stored(load: impl FnMut(u16) -> Option<Vec<u8>>) -> Vec<Stored> {
     let keys = PERSISTENT_SUBSCRIPTIONS_START..PERSISTENT_SUBSCRIPTIONS_END;
     keys.map_while(load).filter_map(subscription).collect()
+}
+
+/// The controllers of the stored subscriptions.
+pub fn controllers(kv: &impl KvBlobStoreAccess) -> Vec<Subscriber> {
+    let load = |key| kv.access(|store, buf| store.load(key, buf).ok().flatten().map(<[u8]>::to_vec));
+    stored(load).iter().map(|stored| stored.subscriber).collect()
 }
 
 /// The controllers whose subscriptions rs-matter resumed as it started. It
@@ -174,9 +187,25 @@ pub struct Held<'a> {
 pub struct Waiting {
     held: RefCell<Vec<Subscriber>>,
     until: Cell<Option<Instant>>,
+    /// Those held since Wi-Fi last went off, but for the ones that got their
+    /// report.
+    called: RefCell<Vec<Subscriber>>,
 }
 
 impl Waiting {
+    /// Has none of them called again as Wi-Fi goes off: one may be gone for
+    /// good.
+    pub fn forget(&self) {
+        self.called.take();
+    }
+
+    /// Nor those with a stored subscription REPORTS after the release: they got
+    /// their first report, without which rs-matter drops it, and may leave.
+    /// `unreached` sees later ones fail.
+    pub fn settle(&self, stored: &[Subscriber]) {
+        self.called.borrow_mut().retain(|one| !stored.contains(one));
+    }
+
     /// When the reports go out at the latest, which the unit has to be awake
     /// for: `release`'s timers do not wake it.
     pub fn until(&self) -> Option<Instant> {
@@ -191,6 +220,35 @@ impl Waiting {
     }
 }
 
+/// The controllers to call as Wi-Fi goes off: those with a stored subscription
+/// that used it last, and those held since it last went off that did or have no
+/// session. Their sessions end, and all others over Wi-Fi.
+pub fn left_on_wifi(matter: &Matter<'_>, waiting: &Waiting, stored: &[Subscriber]) -> Vec<Subscriber> {
+    matter.with_state(|state| {
+        let mut on_thread =
+            |one: &Subscriber| state.sessions.get_for_node(one.fabric, one.node).map(|s| over_thread(s));
+        let mut left = waiting.called.take();
+        left.retain(|one| on_thread(one) != Some(true));
+        left.extend(stored.iter().filter(|one| on_thread(one) == Some(false)));
+        state
+            .sessions
+            .expire_where(|session| peer(session).is_some_and(|peer| !over_thread(session) || left.contains(&peer)));
+        left
+    })
+}
+
+/// Ends once a report has failed and, until `long` is over, no controller with
+/// a stored subscription has got one.
+pub async fn unreached(im: &impl ImStats, kv: &impl KvBlobStoreAccess, long: impl AsyncFn()) {
+    loop {
+        im.wait_report_failed().await;
+        let one = || controllers(kv).iter().any(|one| im.has_subscription_for(one.fabric, one.node));
+        if let Either::Second(()) = select(until(one), long()).await {
+            return;
+        }
+    }
+}
+
 /// Holds back the reports to the controllers.
 pub fn hold<'a>(matter: &'a Matter<'_>, waiting: &Waiting, controllers: Vec<Subscriber>) -> Vec<Held<'a>> {
     let mut subscribers = Vec::new();
@@ -200,6 +258,8 @@ pub fn hold<'a>(matter: &'a Matter<'_>, waiting: &Waiting, controllers: Vec<Subs
         }
     }
     waiting.held.replace(subscribers.clone());
+    waiting.called.borrow_mut().extend(&subscribers);
+    waiting.until.set(None);
     let setups = matter.transport().case_setups();
     subscribers
         .into_iter()
@@ -211,7 +271,10 @@ pub fn hold<'a>(matter: &'a Matter<'_>, waiting: &Waiting, controllers: Vec<Subs
 /// them after `limit`, or GRACE after any controller with a subscription,
 /// resumed or new (`subscribed`), has one. rs-matter dates a report from
 /// before its wait: `limit` has to end well within the subscriptions' max
-/// interval, or they expire as they resume.
+/// interval, or they expire as they resume. `late` runs before the reports to
+/// those not back go: one that comes back meanwhile still gets its own.
+/// `over_thread` is `call`'s.
+#[allow(clippy::too_many_arguments)]
 pub async fn release<C: Crypto + Copy>(
     matter: &Matter<'_>,
     crypto: C,
@@ -219,10 +282,13 @@ pub async fn release<C: Crypto + Copy>(
     waiting: &Waiting,
     subscribed: impl Fn(NonZeroU8, u64) -> bool,
     limit: Duration,
+    late: impl AsyncFn(),
+    over_thread: &impl Fn(SocketAddr) -> Option<SocketAddr>,
 ) {
-    release_within(matter, crypto, held, waiting, subscribed, limit, GRACE).await;
+    release_within(matter, crypto, held, waiting, subscribed, limit, GRACE, late, over_thread).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn release_within<C: Crypto + Copy>(
     matter: &Matter<'_>,
     crypto: C,
@@ -231,6 +297,8 @@ async fn release_within<C: Crypto + Copy>(
     subscribed: impl Fn(NonZeroU8, u64) -> bool,
     limit: Duration,
     grace: Duration,
+    late: impl AsyncFn(),
+    over_thread: &impl Fn(SocketAddr) -> Option<SocketAddr>,
 ) {
     if held.is_empty() {
         return;
@@ -242,8 +310,12 @@ async fn release_within<C: Crypto + Copy>(
         .into_iter()
         .map(|Held { subscriber, setup }| {
             Box::pin(async move {
-                reach(matter, crypto, subscriber).await;
-                logf!("matter: controller {:016X} is back; resuming its subscription", subscriber.node);
+                reach(matter, crypto, subscriber, over_thread).await;
+                if has_session(matter, subscriber) {
+                    logf!("matter: controller {:016X} is back; resuming its subscription", subscriber.node);
+                    // Its report goes now, and with Wi-Fi going off halfway the subscription would end.
+                    super::EXCHANGE_OPEN.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 waiting.held.borrow_mut().retain(|held| *held != subscriber);
                 drop(setup);
             })
@@ -265,6 +337,10 @@ async fn release_within<C: Crypto + Copy>(
             waiting.until.set(Some(end));
             Timer::at(end).await;
         }
+        // One may have come since the last look.
+        if waiting.held.borrow().iter().any(|subscriber| away(matter, *subscriber)) {
+            late().await;
+        }
     };
     select(all, enough).await;
     if !controllers.is_empty() {
@@ -274,27 +350,41 @@ async fn release_within<C: Crypto + Copy>(
     waiting.until.set(None);
 }
 
-/// Calls the controller until it has a session, which it may open itself.
-async fn reach<C: Crypto + Copy>(matter: &Matter<'_>, crypto: C, subscriber: Subscriber) {
+/// Calls the controller until it has a session, which it may open itself, or its fabric is removed.
+async fn reach<C: Crypto + Copy>(
+    matter: &Matter<'_>,
+    crypto: C,
+    subscriber: Subscriber,
+    over_thread: &impl Fn(SocketAddr) -> Option<SocketAddr>,
+) {
     let mut wait = RETRY;
-    while !has_session(matter, subscriber) {
+    while away(matter, subscriber) {
         // rs-matter logs why a call failed.
-        select(call(matter, crypto, subscriber), until(|| has_session(matter, subscriber))).await;
-        select(sleep(wait), until(|| has_session(matter, subscriber))).await;
+        let call = call(matter, crypto, subscriber.fabric, subscriber.node, over_thread);
+        select(call, until(|| !away(matter, subscriber))).await;
+        select(sleep(wait), until(|| !away(matter, subscriber))).await;
         wait = (wait * 2).min(RETRY_MAX);
     }
 }
 
 /// Opens a session to the controller at the addresses it announces, as
-/// rs-matter does for a report, but within the setup `hold` entered.
-async fn call<C: Crypto + Copy>(matter: &Matter<'_>, crypto: C, subscriber: Subscriber) -> Result<(), Error> {
-    let Subscriber { fabric, node } = subscriber;
+/// rs-matter does for a report, but within the setup `hold` entered, or
+/// beside a session there is. `over_thread` gives an address the way over
+/// Thread, tried first, where the kernel would take another.
+pub(super) async fn call<C: Crypto + Copy>(
+    matter: &Matter<'_>,
+    crypto: C,
+    fabric: NonZeroU8,
+    node: u64,
+    over_thread: impl Fn(SocketAddr) -> Option<SocketAddr>,
+) -> Result<(), Error> {
     let compressed_fabric_id =
         matter.with_state(|state| state.fabrics.fabric(fabric).map(|fabric| fabric.compressed_fabric_id()))?;
     let service = MatterRemoteService::Operational { compressed_fabric_id, node_id: node };
     let controller = matter.transport().resolve(service, Transport::RESOLVE_TIMEOUT_MS).await?;
-    for address in &controller.addrs {
-        let exchange = Exchange::initiate_plaintext(matter.transport(), &crypto, Address::Udp(*address)).await?;
+    let thread = controller.addrs.iter().find_map(|address| over_thread(*address));
+    for address in thread.into_iter().chain(controller.addrs.iter().copied()) {
+        let exchange = Exchange::initiate_plaintext(matter.transport(), &crypto, Address::Udp(address)).await?;
         let mrp = controller.peer_mrp_params();
         if CaseInitiator::perform(matter, exchange, &crypto, fabric, node, Some(&mrp)).await.is_ok() {
             break;
@@ -303,21 +393,32 @@ async fn call<C: Crypto + Copy>(matter: &Matter<'_>, crypto: C, subscriber: Subs
     Ok(())
 }
 
+/// Whether the controller is still waited for.
+fn away(matter: &Matter<'_>, subscriber: Subscriber) -> bool {
+    !has_session(matter, subscriber) && matter.with_state(|state| state.fabrics.get(subscriber.fabric).is_some())
+}
+
 fn has_session(matter: &Matter<'_>, subscriber: Subscriber) -> bool {
     matter.with_state(|state| state.sessions.get_for_node(subscriber.fabric, subscriber.node).is_some())
 }
 
-/// The nodes with a session.
+/// The nodes with a session that did not end.
 fn sessions(matter: &Matter<'_>) -> Vec<Subscriber> {
-    matter.with_state(|state| {
-        let node = |session: &Session| match session.get_session_mode() {
-            SessionMode::Case { fab_idx, .. } => {
-                Some(Subscriber { fabric: *fab_idx, node: session.get_peer_node_id()? })
-            }
-            _ => None,
-        };
-        state.sessions.iter().filter_map(node).collect()
-    })
+    matter.with_state(|state| state.sessions.iter().filter(|session| !session.is_expired()).filter_map(peer).collect())
+}
+
+/// The node a session is with.
+fn peer(session: &Session) -> Option<Subscriber> {
+    match session.get_session_mode() {
+        SessionMode::Case { fab_idx, .. } => Some(Subscriber { fabric: *fab_idx, node: session.get_peer_node_id()? }),
+        _ => None,
+    }
+}
+
+/// Whether the session's last message came over Thread, which its sender's flow
+/// tells (udp.rs).
+fn over_thread(session: &Session) -> bool {
+    matches!(session.get_peer_addr().udp(), Some(SocketAddr::V6(peer)) if peer.flowinfo() != 0)
 }
 
 pub(super) async fn until(done: impl Fn() -> bool) {
@@ -327,7 +428,7 @@ pub(super) async fn until(done: impl Fn() -> bool) {
 }
 
 /// On the clock that counts the time the unit sleeps (timer.rs).
-async fn sleep(time: Duration) {
+pub(super) async fn sleep(time: Duration) {
     Timer::at(after(time)).await;
 }
 
@@ -337,6 +438,7 @@ fn after(time: Duration) -> Instant {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv6Addr, SocketAddrV6};
     use std::pin::pin;
 
     use embassy_futures::select::{select3, select4};
@@ -345,7 +447,7 @@ mod tests {
     use rs_matter::crypto::test_only_crypto;
     use rs_matter::dm::clusters::desc::{ClusterHandler as _, DescHandler};
     use rs_matter::dm::devices::test::{TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
-    use rs_matter::dm::{EmptyHandler, Endpoint, ImStats as _, Node, Privilege};
+    use rs_matter::dm::{AttrChangeNotifier as _, EmptyHandler, Endpoint, Node, Privilege};
     use rs_matter::im::{
         AttrPath, IMStatusCode, ImClient, InteractionModel, InteractionModelState, OpCode, StatusResp,
         SubscribeOutcome, TxOutcome,
@@ -486,6 +588,17 @@ mod tests {
         controller: &Matter<'_>,
         script: impl Future<Output = T>,
     ) -> T {
+        run_off_wifi(storage, unit, controller, std::future::pending(), script)
+    }
+
+    /// The same, where Wi-Fi goes off once `off` is through, and all of the unit changes.
+    fn run_off_wifi<T>(
+        storage: &std::path::Path,
+        unit: &Matter<'_>,
+        controller: &Matter<'_>,
+        off: impl Future<Output = ()>,
+        script: impl Future<Output = T>,
+    ) -> T {
         let crypto = test_only_crypto();
         let buffers: MatterBuffers = MatterBuffers::new();
         let state: InteractionModelState = InteractionModelState::new();
@@ -506,8 +619,17 @@ mod tests {
                 responder.run::<4, 4>(),
                 im.run(),
             );
+            let limit = Duration::from_secs(60);
+            let release = |held| release(unit, &crypto, held, &waiting, subscribed, limit, async || {}, &|_| None);
             let released = async {
-                release(unit, &crypto, held, &waiting, subscribed, Duration::from_secs(60)).await;
+                let back = async {
+                    release(held).await;
+                    std::future::pending::<()>().await;
+                };
+                select(back, off).await;
+                let held = hold(unit, &waiting, left_on_wifi(unit, &waiting, &controllers(&kv)));
+                im.notify_all_changed();
+                release(held).await;
                 std::future::pending::<()>().await;
             };
             match select3(nodes.coalesce(), released, script).await {
@@ -526,7 +648,7 @@ mod tests {
             sleep(Duration::from_millis(200)).await;
         });
         let kv = unit.kv(DirKvBlobStore::new(storage.to_path_buf()));
-        assert_eq!(resumed(&kv, |_, _| true), [subscriber(CONTROLLER)]);
+        assert_eq!(controllers(&kv), [subscriber(CONTROLLER)]);
     }
 
     #[test]
@@ -542,7 +664,7 @@ mod tests {
         let kv = unit.kv(Kept::new(DirKvBlobStore::new(storage.path().to_path_buf())));
         assert_eq!(resumed(&kv, |_, _| true), [ANOTHER, CONTROLLER].map(subscriber));
         assert_eq!(resumed(&kv, |_, node| node == CONTROLLER), [subscriber(CONTROLLER)]);
-        assert_eq!(resumed(&kv, |_, _| true), [subscriber(CONTROLLER)]);
+        assert_eq!(controllers(&kv), [subscriber(CONTROLLER)]);
     }
 
     #[test]
@@ -612,6 +734,131 @@ mod tests {
     }
 
     #[test]
+    fn a_report_waits_for_the_controller_that_wifi_goes_off_on() {
+        let storage = tempfile::tempdir().unwrap();
+        let (unit, controller) = (node(), node());
+        connect(&unit, &controller);
+        let (off, is_off) = async_channel::bounded(1);
+        let off_wifi = async { is_off.recv().await.unwrap() };
+        run_off_wifi(storage.path(), &unit, &controller, off_wifi, async {
+            subscribe(&controller).await;
+            // The unit stores it just after its answer.
+            sleep(Duration::from_millis(200)).await;
+            off.send(()).await.unwrap();
+            let early = select(next_from_unit(&controller), sleep(Duration::from_secs(3))).await;
+            assert!(matches!(early, Either::Second(())), "{early:?}");
+            add_session(&unit, UNIT, CONTROLLER, 2, address());
+            add_session(&controller, CONTROLLER, UNIT, 2, address());
+            let report = select(next_from_unit(&controller), sleep(Duration::from_secs(10))).await;
+            assert!(matches!(report, Either::First(opcode) if opcode == OpCode::ReportData as u8), "{report:?}");
+        });
+    }
+
+    #[test]
+    fn a_controller_gone_for_good_is_called_as_wifi_goes_off_until_that_is_back_for_it() {
+        let (unit, waiting) = (node(), Waiting::default());
+        // As the unit starts, and with no answer then as Wi-Fi goes off.
+        for _ in 0..2 {
+            drop(hold(&unit, &waiting, vec![subscriber(99)]));
+            assert_eq!(left_on_wifi(&unit, &waiting, &[]), [subscriber(99)]);
+        }
+        drop(hold(&unit, &waiting, vec![subscriber(99)]));
+        waiting.forget();
+        assert_eq!(left_on_wifi(&unit, &waiting, &[]), []);
+    }
+
+    #[test]
+    fn a_controller_that_leaves_after_its_first_report_is_not_called() {
+        for gets_it in [true, false] {
+            let storage = tempfile::tempdir().unwrap();
+            stored_subscription(storage.path());
+            let (unit, controller) = (node(), node());
+            let kv = unit.kv(DirKvBlobStore::new(storage.path().to_path_buf()));
+            let waiting = Waiting::default();
+            drop(hold(&unit, &waiting, controllers(&kv)));
+            run(storage.path(), &unit, &controller, async {
+                // One that is gone again does not know the session.
+                add_session(&unit, UNIT, CONTROLLER, 1, address());
+                if gets_it {
+                    add_session(&controller, CONTROLLER, UNIT, 1, address());
+                    next_from_unit(&controller).await;
+                    sleep(Duration::from_millis(200)).await;
+                } else {
+                    let dropped = until(|| controllers(&kv).is_empty());
+                    assert!(matches!(select(dropped, sleep(Duration::from_secs(60))).await, Either::First(())));
+                }
+            });
+            unit.with_state(|state| state.sessions.expire_where(|_| true));
+            waiting.settle(&controllers(&kv));
+            let called = left_on_wifi(&unit, &waiting, &[]);
+            assert_eq!(called.is_empty(), gets_it, "{called:?}");
+        }
+    }
+
+    #[test]
+    fn controllers_are_out_of_reach_once_none_gets_a_report_for_long() {
+        struct Reports {
+            failed: async_channel::Receiver<()>,
+            /// The controller that got the last one.
+            arrived: std::sync::atomic::AtomicU64,
+        }
+        impl ImStats for Reports {
+            fn device_load(&self, _: Option<NonZeroU8>) -> rs_matter::dm::DeviceLoad {
+                unreachable!()
+            }
+            fn has_subscription_for(&self, _: NonZeroU8, node: u64) -> bool {
+                node == self.arrived.load(std::sync::atomic::Ordering::SeqCst)
+            }
+            async fn wait_report_failed(&self) {
+                self.failed.recv().await.unwrap();
+            }
+            fn next_keep_alive_at(&self) -> Option<Instant> {
+                None
+            }
+        }
+        for (arrives, out_of_reach) in [(0, true), (CONTROLLER, false), (ANOTHER, false)] {
+            let storage = tempfile::tempdir().unwrap();
+            stored_subscription(storage.path());
+            let (unit, another) = (node(), node());
+            let kv = unit.kv(DirKvBlobStore::new(storage.path().to_path_buf()));
+            let (fail, failed) = async_channel::unbounded();
+            let reports = Reports { failed, arrived: 0.into() };
+            fail.try_send(()).unwrap();
+            let long = async || sleep(Duration::from_secs(3)).await;
+            let script = async {
+                sleep(Duration::from_millis(1200)).await;
+                if arrives == ANOTHER {
+                    connect_as(&unit, &another, ANOTHER);
+                    subscribe(&another).await;
+                }
+                reports.arrived.store(arrives, std::sync::atomic::Ordering::SeqCst);
+                sleep(Duration::from_secs(4)).await;
+            };
+            let ended = run(storage.path(), &unit, &another, async {
+                matches!(select(unreached(&reports, &kv, long), script).await, Either::First(()))
+            });
+            assert_eq!(ended, out_of_reach, "{arrives}");
+        }
+    }
+
+    #[test]
+    fn a_controller_on_thread_is_not_called_as_wifi_goes_off() {
+        let unit = node();
+        let thread = Address::Udp(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 5540, 1, 0).into());
+        let before = [(CONTROLLER, thread), (CONTROLLER, address()), (ANOTHER, address()), (ANOTHER, thread)];
+        for (id, (node, from)) in (1..).zip(before) {
+            add_session(&unit, UNIT, node, id, from);
+        }
+        let waiting = Waiting::default();
+        // One without a session has left, or its next report opens one.
+        let left = left_on_wifi(&unit, &waiting, &[99, CONTROLLER, ANOTHER].map(subscriber));
+        assert_eq!(left, [subscriber(CONTROLLER)]);
+        assert_eq!(sessions(&unit), [subscriber(ANOTHER)]);
+        drop(hold(&unit, &waiting, [99, ANOTHER].map(subscriber).to_vec()));
+        assert_eq!(left_on_wifi(&unit, &waiting, &[]), [subscriber(99)]);
+    }
+
+    #[test]
     fn an_absent_controller_holds_the_others_reports_only_briefly() {
         let (unit, controller) = (node(), node());
         let waiting = Waiting::default();
@@ -621,7 +868,10 @@ mod tests {
         let (limit, grace) = (Duration::from_secs(3600), Duration::from_secs(2));
         futures_lite::future::block_on(async {
             let crypto = test_only_crypto();
-            let mut release = pin!(release_within(&unit, &crypto, held, &waiting, |_, _| false, limit, grace));
+            let held_back = Cell::new(false);
+            let late = async || held_back.set(absent(99));
+            let none = |_, _| false;
+            let mut release = pin!(release_within(&unit, &crypto, held, &waiting, none, limit, grace, late, &|_| None));
             select(&mut release, sleep(Duration::from_millis(100))).await;
             let wake = waiting.until().expect("the unit wakes to give up");
             assert!(wake > after(limit - Duration::from_secs(5)));
@@ -630,12 +880,27 @@ mod tests {
             assert!(absent(99) && !absent(CONTROLLER));
             select(&mut release, sleep(Duration::from_millis(1500))).await;
             assert!(waiting.until().expect("the unit wakes for the others") <= after(grace));
+            assert!(!held_back.get());
 
             assert!(matches!(select(release, sleep(Duration::from_secs(5))).await, Either::First(())));
+            assert!(held_back.get(), "told before the report goes");
         });
         assert!(waiting.until().is_none() && !absent(99));
         let setups = unit.transport().case_setups();
         assert!(matches!(setups.enter(FABRIC, 99), CaseSetupTurn::Establish(_)), "the reporter may try it itself");
+    }
+
+    #[test]
+    fn the_controller_of_a_removed_fabric_is_not_away() {
+        let unit = node();
+        let waiting = Waiting::default();
+        let held = hold(&unit, &waiting, vec![subscriber(99)]);
+        unit.with_state(|state| state.fabrics.remove(FABRIC)).unwrap();
+        let (crypto, limit) = (test_only_crypto(), Duration::from_secs(3600));
+        let late = async || panic!("nobody is waited for");
+        let release = release(&unit, &crypto, held, &waiting, |_, _| false, limit, late, &|_| None);
+        let released = futures_lite::future::block_on(select(release, sleep(Duration::from_secs(5))));
+        assert!(matches!(released, Either::First(())));
     }
 
     /// As a provider of updates may be.
@@ -650,7 +915,8 @@ mod tests {
             let crypto = test_only_crypto();
             let (limit, grace) = (Duration::from_secs(3600), Duration::from_millis(10));
             let new = |_, node| node == CONTROLLER && subscribed.get();
-            let mut release = pin!(release_within(&unit, &crypto, held, &waiting, new, limit, grace));
+            let late = async || {};
+            let mut release = pin!(release_within(&unit, &crypto, held, &waiting, new, limit, grace, late, &|_| None));
             let early = select(&mut release, sleep(Duration::from_millis(1500))).await;
             assert!(matches!(early, Either::Second(())));
             subscribed.set(true);

@@ -1,15 +1,43 @@
-//! Matter DNS-SD registration through a dedicated OpenThread daemon on thread0.
-//! The radio, dataset, interface and IPv6 routes are managed by the launcher.
+//! Matter DNS-SD through a dedicated OpenThread daemon on thread0: the border
+//! router announces the unit's services, and finds it its controllers. The
+//! radio, dataset, interface and IPv6 routes are managed by the launcher.
 
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
+use embassy_futures::select::{select, Either};
 use rs_matter::{
     error::{Error, ErrorCode},
+    transport::network::{
+        mdns::{DottedName, MdnsRemoteService},
+        MatterRemoteService,
+    },
     Matter,
 };
 
+use super::resume::until;
+use super::timer::since_boot;
+use super::THREAD_PATIENCE;
 use crate::logf;
+
+/// Whether the last look found the unit on Thread and its services registered, and for how many
+/// seconds it has not, paired.
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+static MISSING: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the unit's controllers find it over Thread.
+pub fn registered() -> bool {
+    REGISTERED.load(Ordering::SeqCst)
+}
+
+/// For how long the unit has been paired but not found over Thread.
+pub fn missing() -> Duration {
+    Duration::from_secs(MISSING.load(Ordering::SeqCst).into())
+}
+
+/// The service a paired unit has for each of its controllers' fabrics.
+const OPERATIONAL: &str = "_matter._tcp";
 
 #[derive(Clone, Debug, PartialEq)]
 struct Service {
@@ -59,7 +87,6 @@ pub(super) async fn command(line: &str) -> std::io::Result<String> {
 
 #[cfg(unix)]
 pub(super) async fn command_to(path: &std::path::Path, line: &str) -> std::io::Result<String> {
-    use embassy_futures::select::{select, Either};
     use futures_lite::io::{AsyncReadExt, AsyncWriteExt};
     use std::os::unix::net::UnixStream;
     static CLI: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -85,7 +112,11 @@ pub(super) async fn command_to(path: &std::path::Path, line: &str) -> std::io::R
             }
         }
     };
-    let timeout = if line == "nest-discover" { 20 } else { 3 };
+    let timeout = match line.split(' ').next() {
+        Some("nest-discover") => 20,
+        Some("dns") => 6,
+        _ => 3,
+    };
     match select(request, async_io::Timer::after(Duration::from_secs(timeout))).await {
         Either::First(result) => result,
         Either::Second(_) => Err(std::io::ErrorKind::TimedOut.into()),
@@ -105,11 +136,18 @@ fn obsolete_services<'a>(listing: &'a str, wanted: &[Service]) -> Vec<(&'a str, 
             let (name, line) = line.split_once("\", name:\"")?;
             let (kind, _) = line.split_once('"')?;
             let kind = kind.split(',').next()?;
-            (matches!(kind, "_matter._tcp" | "_matterc._udp")
-                && !wanted.iter().any(|s| s.name == name && s.kind == kind))
-            .then_some((name, kind))
+            (matches!(kind, OPERATIONAL | "_matterc._udp") && !wanted.iter().any(|s| s.name == name && s.kind == kind))
+                .then_some((name, kind))
         })
         .collect()
+}
+
+/// Whether the border router took all that `wanted` has for controllers.
+fn taken(listing: &str, wanted: &[Service]) -> bool {
+    wanted.iter().filter(|service| service.kind == OPERATIONAL).all(|service| {
+        let start = format!("instance:\"{}\", name:\"{}", service.name, service.kind);
+        listing.lines().any(|line| line.contains(&start) && line.contains("state:Registered"))
+    })
 }
 
 /// IPv6 addresses the Thread stack owns and can advertise through SRP.
@@ -155,17 +193,21 @@ pub async fn run(matter: &Matter<'_>, serial: &str) -> Result<(), Error> {
     }
     let hostname = format!("unfr0zen-thread-{serial}");
     let mut registered = Vec::<Service>::new();
+    let mut lost = None;
     loop {
         let wanted = services(matter)?;
+        let paired = wanted.iter().any(|service| service.kind == OPERATIONAL);
         let update = async {
             sync_addresses().await?;
             let host = command("srp client host").await?;
+            // The name last: once it is there, so is the rest.
             if !host.contains(&format!("name:\"{hostname}\"")) {
-                command(&format!("srp client host name {hostname}")).await?;
                 command("srp client host address auto").await?;
                 command("srp client autostart enable").await?;
+                command(&format!("srp client host name {hostname}")).await?;
                 registered.clear();
             }
+            let mut changed = false;
             let listing = command("srp client service").await?;
             for (name, kind) in obsolete_services(&listing, &wanted) {
                 command(&format!("srp client service remove {name} {kind}")).await?;
@@ -177,18 +219,79 @@ pub async fn run(matter: &Matter<'_>, serial: &str) -> Result<(), Error> {
                         command(&format!("srp client service clear {} {}", service.name, service.kind)).await?;
                     }
                     command(&service.add).await?;
+                    changed = true;
                     logf!("matter: Thread SRP service {} {}", service.name, service.kind);
                 }
             }
-            Ok::<(), std::io::Error>(())
+            // The client keeps these states while the unit is off the network.
+            let on = super::thread::attached(&command("state").await?);
+            Ok::<_, std::io::Error>(on && !changed && host.contains("state:Registered") && taken(&listing, &wanted))
         }
         .await;
-        match update {
-            Ok(()) => registered = wanted,
-            Err(error) => logf!("matter: Thread SRP: {error}; retrying"),
+        let found = match update {
+            Ok(found) => {
+                registered = wanted;
+                found
+            }
+            Err(error) => {
+                logf!("matter: Thread SRP: {error}; retrying");
+                false
+            }
+        };
+        REGISTERED.store(found, Ordering::SeqCst);
+        lost = (paired && !found).then(|| lost.unwrap_or_else(since_boot));
+        let before = missing();
+        MISSING.store(lost.map_or(0, |since| (since_boot() - since).as_secs().max(1) as u32), Ordering::SeqCst);
+        if before <= THREAD_PATIENCE && missing() > THREAD_PATIENCE {
+            logf!("matter: not found over Thread for {} s; Wi-Fi serves meanwhile", THREAD_PATIENCE.as_secs());
         }
         async_io::Timer::after(Duration::from_secs(2)).await;
     }
+}
+
+/// Finds rs-matter the controllers it has to call, as the builtin mDNS does on Wi-Fi, until that takes over (`on_wifi`).
+pub async fn look_up(matter: &Matter<'_>, on_wifi: &impl Fn() -> bool) {
+    until(|| registered() || on_wifi()).await;
+    let responder = matter.transport().mdns_responder();
+    loop {
+        // Not while a command runs: the daemon takes no other one until it has its answer or has given up.
+        let service = match select(responder.wait_resolve_request(), until(on_wifi)).await {
+            Either::First(service) => service,
+            Either::Second(()) => return,
+        };
+        let MatterRemoteService::Operational { compressed_fabric_id, node_id } = service else {
+            continue;
+        };
+        let instance = format!("{compressed_fabric_id:016X}-{node_id:016X}");
+        // Two tries of 1.2 s each, for the service (its SRV record alone) and for its host's address.
+        let options = "def def 1200 2 def srv";
+        match command(&format!("dns servicehost {instance} {OPERATIONAL}.default.service.arpa {options}")).await {
+            Ok(answer) => {
+                let (port, address) = host(&answer);
+                let service = MdnsRemoteService {
+                    instance_name: DottedName(&format!("{instance}._matter._tcp.local")),
+                    port,
+                    addrs: address.into_iter(),
+                    txt: std::iter::empty(),
+                    scope_id: 0,
+                };
+                matter.transport().try_deposit_mdns_resolve(&service, &[]);
+            }
+            Err(error) => logf!("matter: looking up {instance} over Thread: {error}"),
+        }
+    }
+}
+
+/// The port and the address in the daemon's answer to `dns servicehost`.
+fn host(answer: &str) -> (Option<u16>, Option<IpAddr>) {
+    let field = |name: &str, end: char| {
+        answer.lines().find_map(|line| line.trim_start_matches("> ").strip_prefix(name)?.split(end).next())
+    };
+    let address: Option<Ipv6Addr> = field("HostAddress:", ' ').and_then(|address| address.parse().ok());
+    (
+        field("Port:", ',').and_then(|port| port.parse().ok()),
+        address.filter(|address| !address.is_unspecified()).map(IpAddr::V6),
+    )
 }
 
 #[cfg(test)]
@@ -217,6 +320,16 @@ mod tests {
     }
 
     #[test]
+    fn a_controller_the_border_router_found_has_its_port_and_address() {
+        let answer = "DNS service resolution response for 00C0-01B6 for service _matter._tcp.default.service.arpa.\r\n\
+                      Port:35457, Priority:0, Weight:0, TTL:10\r\nHost:0060.default.service.arpa.\r\n\
+                      HostAddress:fd00:0:0:0:0:0:0:1234 TTL:10\r\nTXT:[T=36] TTL:10\r\n\r\nDone\r\n";
+        assert_eq!(host(answer), (Some(35457), Some("fd00::1234".parse().unwrap())));
+        assert_eq!(host(&answer.replace("fd00:0:0:0:0:0:0:1234", "0:0:0:0:0:0:0:0")), (Some(35457), None));
+        assert_eq!(host("Done\r\n"), (None, None));
+    }
+
+    #[test]
     fn only_a_default_route_over_thread_counts() {
         let zero = "0".repeat(32);
         let route = |destination: &str, prefix: &str, iface: &str| {
@@ -235,6 +348,18 @@ mod tests {
         let wanted = vec![Service { name: "B".into(), kind: "_matter._tcp".into(), add: String::new() }];
         assert_eq!(obsolete_services(listing, &wanted), vec![("A", "_matterc._udp")]);
         assert!(obsolete_services("Done\r\n", &wanted).is_empty());
+    }
+
+    #[test]
+    fn a_unit_is_found_over_thread_once_the_border_router_has_each_fabrics_service() {
+        let service = |name: &str, kind: &str| Service { name: name.into(), kind: kind.into(), add: String::new() };
+        let listing = "> instance:\"A\", name:\"_matter._tcp,_IFABRIC\", state:Registered, port:5540\r\n\
+                       instance:\"B\", name:\"_matter._tcp,_IFABRIC\", state:Adding, port:5540\r\nDone\r\n";
+        let (first, second) = (service("A", "_matter._tcp"), service("B", "_matter._tcp"));
+        assert!(taken(listing, std::slice::from_ref(&first)));
+        assert!(!taken(listing, &[first.clone(), second]));
+        assert!(!taken("Done\r\n", std::slice::from_ref(&first)));
+        assert!(taken(listing, &[first, service("C", "_matterc._udp")]), "a pairing window's is for no controller yet");
     }
 
     #[test]

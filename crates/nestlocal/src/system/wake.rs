@@ -42,8 +42,9 @@
 //!
 //! Matter registers native IPv4 and IPv6 UDP destination-port wake patterns
 //! through RegisterWakeKa; the gen 1's and gen 2's nlsleepd has no such call,
-//! and the library preloaded into it sets them instead. Until they are set, and while
-//! Matter is starting or commissioning, nestlocal declines sleep. A
+//! and the library preloaded into it sets them instead. Until they are set (unless
+//! Matter is over Thread, whose radio wakes the unit) and while Matter is
+//! starting or commissioning, nestlocal declines sleep. A
 //! controller's lookups of the unit wake it through that library too
 //! (matter/wake_patterns.rs), and Matter's clock counts the time asleep
 //! (matter/timer.rs).
@@ -199,12 +200,14 @@ impl Wake {
 }
 
 /// Starts waking the unit for the broker on `broker_port`, if any, watching
-/// `iface`, registering UDP wake filters if `matter`, and keeping it awake while
-/// the Zigbee radio has something to say if `zigbee`; `on_wake` runs on each
-/// wake, before the hold, and the unit stays awake while `holding` names a reason.
+/// `iface`, registering UDP wake filters if `matter`, over `thread` or not, and
+/// keeping it awake while the Zigbee radio has something to say if `zigbee`;
+/// `on_wake` runs on each wake, before the hold, and the unit stays awake while
+/// `holding` names a reason.
 pub fn start(
     broker_port: Option<u16>,
     matter: bool,
+    thread: bool,
     zigbee: bool,
     iface: String,
     on_wake: impl Fn() + Send + Sync + 'static,
@@ -218,7 +221,7 @@ pub fn start(
         capture::start(iface.clone(), wake.clone());
     }
     let _ = HOLDING.set(Box::new(holding));
-    tokio::spawn(run(wake, matter, zigbee, iface, Arc::new(on_wake)));
+    tokio::spawn(run(wake, matter, thread, zigbee, iface, Arc::new(on_wake)));
 }
 
 /// The clocks at nestlocal's start: since boot with and without the time asleep.
@@ -272,7 +275,14 @@ fn holder() -> Option<&'static str> {
 
 /// Serves the sniffer and the sleep entity and keeps the registration up;
 /// returns only if the system bus cannot be reached.
-async fn run(wake: Option<Arc<Wake>>, matter: bool, zigbee: bool, iface: String, on_wake: Arc<dyn Fn() + Send + Sync>) {
+async fn run(
+    wake: Option<Arc<Wake>>,
+    matter: bool,
+    thread: bool,
+    zigbee: bool,
+    iface: String,
+    on_wake: Arc<dyn Fn() + Send + Sync>,
+) {
     let bus = match zbus::Connection::system().await {
         Ok(bus) => bus,
         Err(e) => {
@@ -280,7 +290,7 @@ async fn run(wake: Option<Arc<Wake>>, matter: bool, zigbee: bool, iface: String,
             return;
         }
     };
-    let ready = Arc::new(AtomicBool::new(!matter));
+    let ready = Arc::new(AtomicBool::new(!matter || thread));
     let entity =
         SleepClient { wake: wake.clone(), bus: bus.clone(), on_wake, matter, ready: ready.clone(), zigbee, iface };
     let served = match &wake {
@@ -300,13 +310,13 @@ async fn run(wake: Option<Arc<Wake>>, matter: bool, zigbee: bool, iface: String,
                 use futures_lite::StreamExt;
                 while let Some(change) = changes.next().await {
                     if change.args().is_ok_and(|a| a.new_owner().is_some()) {
-                        enroll(&bus, matter, &ready).await;
+                        enroll(&bus, matter, thread, &ready).await;
                     }
                 }
             });
         }
     }
-    enroll(&bus, matter, &ready).await;
+    enroll(&bus, matter, thread, &ready).await;
     let Some(wake) = wake else {
         // Matter or Zigbee only: nothing to sniff; the connection must stay,
         // or the entity goes with it.
@@ -338,15 +348,15 @@ async fn run(wake: Option<Arc<Wake>>, matter: bool, zigbee: bool, iface: String,
 /// Registers the sleep entity and Matter filters before allowing sleep, again
 /// while nlsleepd does not answer: it answers nothing while it starts, and a
 /// unit left unregistered stays awake.
-async fn enroll(bus: &zbus::Connection, matter: bool, ready: &Arc<AtomicBool>) {
+async fn enroll(bus: &zbus::Connection, matter: bool, thread: bool, ready: &Arc<AtomicBool>) {
     // True once nlsleepd answered, whatever it said.
-    while !try_enroll(bus, matter, ready).await {
+    while !try_enroll(bus, matter, thread, ready).await {
         tokio::time::sleep(ENROLL_RETRY).await;
     }
 }
 
-async fn try_enroll(bus: &zbus::Connection, matter: bool, ready: &Arc<AtomicBool>) -> bool {
-    ready.store(!matter, Ordering::SeqCst);
+async fn try_enroll(bus: &zbus::Connection, matter: bool, thread: bool, ready: &Arc<AtomicBool>) -> bool {
+    ready.store(!matter || thread, Ordering::SeqCst);
     match call(bus, MANAGER_PATH, MANAGER, "RegisterEntity", &(ENTITY_PATH,)).await {
         Ok(()) => logf!("wake: registered with nlsleepd as a sleep entity"),
         Err(e) => {
@@ -373,7 +383,7 @@ async fn try_enroll(bus: &zbus::Connection, matter: bool, ready: &Arc<AtomicBool
                 Err(e) if unsupported(&e) && crate::matter::wake_patterns::in_nlsleepd() => {
                     let (bus, ready) = (bus.clone(), ready.clone());
                     tokio::spawn(async move {
-                        while !crate::matter::wake_patterns::matter_port_listed() {
+                        while !thread && !crate::matter::wake_patterns::matter_port_listed() {
                             tokio::time::sleep(Duration::from_secs(2)).await;
                         }
                         ready.store(true, Ordering::SeqCst);
@@ -386,7 +396,10 @@ async fn try_enroll(bus: &zbus::Connection, matter: bool, ready: &Arc<AtomicBool
                     return true;
                 }
                 Err(e) => {
-                    logf!("wake: {name}: {e}; keeping Matter awake");
+                    logf!("wake: {name}: {e}{}", if thread { "" } else { "; keeping Matter awake" });
+                    if thread && e != NO_ANSWER {
+                        release_when_idle(bus.clone(), matter, ready.clone());
+                    }
                     return e != NO_ANSWER;
                 }
             }

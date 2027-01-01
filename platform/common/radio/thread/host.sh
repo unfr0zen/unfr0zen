@@ -17,7 +17,7 @@ cmake -S platform/common/radio/thread/host -B "$OT_HOST_BUILD/sleep" -GNinja \
     -DOT_PLATFORM=posix -DOT_FTD=ON -DOT_MTD=OFF -DOT_RCP=OFF \
     -DOT_APP_NCP=OFF -DOT_APP_RCP=OFF -DOT_DAEMON=ON -DOT_READLINE=OFF \
     -DOT_POSIX_RCP_HDLC_BUS=ON -DOT_PLATFORM_NETIF=ON \
-    -DOT_SRP_CLIENT=ON -DOT_ECDSA=ON -DOT_THREAD_VERSION=1.3 \
+    -DOT_SRP_CLIENT=ON -DOT_DNS_CLIENT=ON -DOT_ECDSA=ON -DOT_THREAD_VERSION=1.3 \
     -DOT_LOG_LEVEL=INFO -DOT_LOG_LEVEL_DYNAMIC=ON
 cmake --build "$OT_HOST_BUILD/sleep" --target ot-daemon ot-ctl -j "${JOBS:-8}"
 for name in ot-daemon ot-ctl; do

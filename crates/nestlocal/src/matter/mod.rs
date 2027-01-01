@@ -119,6 +119,8 @@ pub struct Settings {
     pub storage: PathBuf,
     /// Enables Thread network commissioning and SRP alongside Wi-Fi discovery.
     pub thread: bool,
+    /// Wi-Fi stays on. Else it is Thread that controllers reach the unit over.
+    pub wifi: bool,
     /// nlclient's settings file, whose wiring decides the unit's role on its Thread network.
     pub wiring: PathBuf,
 }
@@ -273,6 +275,15 @@ static EXCHANGE_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 static KEEP_ALIVE_DUE: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
 static THREAD_REQUIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Until when the unit is on Wi-Fi for a controller that did not answer it over Thread, in seconds since boot.
+static UNANSWERED_UNTIL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether a controller has not reached the unit over Thread for a while, which leaves it Wi-Fi.
+pub fn off_thread() -> bool {
+    let until = UNANSWERED_UNTIL.load(std::sync::atomic::Ordering::SeqCst);
+    srp::missing() > THREAD_PATIENCE || timer::since_boot() < Duration::from_secs(until.into())
+}
+
 pub fn sleep_blocked() -> bool {
     SLEEP_BLOCKED.load(std::sync::atomic::Ordering::SeqCst)
         || ble::sleep_blocked()
@@ -307,6 +318,15 @@ fn report_due(due: Option<Duration>, now: Duration) -> bool {
 const SUBSCRIPTION_MAX_INTERVAL: u16 = 60 * 60;
 /// How long after a start the controllers with a subscription are waited for.
 const RESUME_LIMIT: Duration = Duration::from_secs(SUBSCRIPTION_MAX_INTERVAL as u64 - 5 * 60);
+
+/// How long the unit may be off Thread, or call a controller there, before it is on Wi-Fi for its controllers.
+const THREAD_PATIENCE: Duration = Duration::from_secs(60);
+/// How long no controller may get a report over Thread before it is: one that starts again is back before.
+const UNREACHED: Duration = Duration::from_secs(10 * 60);
+/// How long it then stays there for one that did not answer.
+const UNANSWERED: Duration = Duration::from_secs(24 * 3600);
+/// How long Wi-Fi stays on after a pairing: the new controller reads all of the unit.
+const PAIRED: Duration = Duration::from_secs(2 * 60);
 
 /// The longest message and its answer take about 0.6 s over Thread, in milliseconds here.
 const THREAD_ROUND_TRIP: u32 = 1000;
@@ -880,16 +900,24 @@ fn run_network<C: NetworkController>(
         }
     });
     let (refresh_mdns, mdns_refreshes) = async_channel::bounded::<()>(1);
+    // Where Wi-Fi goes off, only for a pairing and while the unit is not on Thread: a controller that found it on
+    // Wi-Fi would lose it, and a border router does not announce what the unit announces itself.
+    let pairing = std::cell::Cell::new(false);
+    let on_wifi = || {
+        let stays = || settings.wifi || pairing.get() || off_thread() || crate::system::wifi::ssh();
+        !settings.thread || stays() && addresses().is_some()
+    };
+    let window_open = || !matches!(matter.comm_window_state(), CommWindowState::Closed);
     let mut mdns = pin!(async {
         if settings.thread {
             embassy_futures::select::select(
                 srp::run(&matter, &nest.bridge.serial),
-                mdns(&matter, &crypto, &nest.bridge.serial, &mdns_refreshes),
+                mdns(&matter, &crypto, &nest.bridge.serial, &mdns_refreshes, &on_wifi),
             )
             .coalesce()
             .await
         } else {
-            mdns(&matter, &crypto, &nest.bridge.serial, &mdns_refreshes).await
+            mdns(&matter, &crypto, &nest.bridge.serial, &mdns_refreshes, &on_wifi).await
         }
     });
 
@@ -926,9 +954,9 @@ fn run_network<C: NetworkController>(
                     Either3::Second(Ok(())) => Some(true),
                     Either3::Third(()) => None,
                 };
-            // Not during an update, which a rebuilt node's own would leave claimed.
-            let updating = nest.bridge.updates().is_some_and(|updates| updates.installing());
-            if valued.is_some() && !updating && shape.grows_into(&current_shape(), settings.thread, external) {
+            // Not during an update or a pairing, which end with this.
+            let busy = pairing.get() || window_open() || nest.bridge.updates().is_some_and(|u| u.installing());
+            if valued.is_some() && !busy && shape.grows_into(&current_shape(), settings.thread, external) {
                 reshaped.set(true);
                 break;
             }
@@ -943,14 +971,90 @@ fn run_network<C: NetworkController>(
         }
         Ok::<(), Error>(())
     });
+    let thread_alone = settings.thread && !settings.wifi;
+    // The controllers are being called over Thread.
+    let calling = std::cell::Cell::new(false);
+    // A controller takes the address it is called from for the unit's, and the one on Wi-Fi goes with that. A firewall
+    // may also let no call through from there.
+    #[cfg(target_os = "linux")]
+    let over_thread = |to| {
+        let thread_too = thread_alone && addresses().is_some() && srp::registered() && !off_thread();
+        thread_too.then(|| socket.over_thread(to)).flatten()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let over_thread = |_| None;
     let mut updates = pin!(async {
+        let unanswered = async || {
+            // On Wi-Fi, Thread may not be there yet: as Wi-Fi goes off, the controller is called there.
+            if !thread_alone || addresses().is_some() {
+                return;
+            }
+            logf!("matter: a controller does not answer over Thread; on Wi-Fi for it");
+            let until = timer::since_boot() + UNANSWERED;
+            UNANSWERED_UNTIL.store(until.as_secs() as u32, std::sync::atomic::Ordering::SeqCst);
+            waiting.forget();
+            // At once, and the unit awake meanwhile.
+            let _on = crate::system::wifi::usable().then(crate::system::wifi::need);
+            resume::sleep(crate::system::wifi::JOIN).await;
+        };
+        // The unit is still on Thread where its border router has lost the network its controllers are on.
+        let unreached = async {
+            loop {
+                let long = async || {
+                    resume::sleep(UNREACHED).await;
+                    resume::until(|| addresses().is_none() || off_thread()).await;
+                };
+                resume::unreached(&im, &kv, long).await;
+                unanswered().await;
+            }
+        };
         let resume = async {
-            resume::release(&matter, &crypto, held, &waiting, subscribed, RESUME_LIMIT).await;
-            std::future::pending().await
+            let mut held = held;
+            loop {
+                let patience = async {
+                    if thread_alone {
+                        resume::until(|| addresses().is_none() && srp::registered()).await;
+                        calling.set(true);
+                        resume::sleep(THREAD_PATIENCE).await;
+                        calling.set(false);
+                        unanswered().await;
+                    }
+                    std::future::pending::<()>().await
+                };
+                let back = async {
+                    // Nothing finds the unit its controllers before.
+                    let found = resume::until(|| on_wifi() || srp::registered());
+                    embassy_futures::select::select(found, resume::sleep(2 * THREAD_PATIENCE)).await;
+                    let limit = RESUME_LIMIT;
+                    let release =
+                        resume::release(&matter, &crypto, held, &waiting, subscribed, limit, &unanswered, &over_thread);
+                    embassy_futures::select::select(release, patience).await;
+                    calling.set(false);
+                    loop {
+                        resume::sleep(resume::REPORTS).await;
+                        waiting.settle(&resume::controllers(&kv));
+                    }
+                };
+                // Controllers may have the unit at its address there.
+                let left_wifi = async {
+                    if !thread_alone {
+                        std::future::pending::<()>().await;
+                    }
+                    resume::until(|| addresses().is_some()).await;
+                    resume::until(|| addresses().is_none()).await;
+                };
+                embassy_futures::select::select(back, left_wifi).await;
+                calling.set(false);
+                let left = resume::left_on_wifi(&matter, &waiting, &resume::controllers(&kv));
+                if !left.is_empty() {
+                    logf!("matter: Wi-Fi is off; calling the controllers that are not on Thread");
+                }
+                held = resume::hold(&matter, &waiting, left);
+            }
         };
         let updates =
             ota::run(&matter, &crypto, &ota, &im, nest.bridge.updates().cloned(), &settings.storage, &waiting);
-        embassy_futures::select::select(updates, resume).coalesce().await
+        embassy_futures::select::select3(updates, resume, unreached).coalesce().await
     });
 
     matter.print_standard_qr_text(DiscoveryCapabilities::IP)?;
@@ -958,8 +1062,8 @@ fn run_network<C: NetworkController>(
     let mut commissionable = pin!(async {
         let mut thread_cleared = false;
         let mut ble_ready = false;
-        // Only the settings menu opens a window, for attempt::TIMEOUT, paired
-        // or not; an open window keeps the unit awake. The attempt's outcome
+        // The settings menu opens a window, for attempt::TIMEOUT, paired or
+        // not; an open window keeps the unit awake. The attempt's outcome
         // stays on the menu's status line until the next one.
         let mut attempt: Option<attempt::Attempt> = None;
         let mut outcome: Option<attempt::Outcome> = None;
@@ -967,6 +1071,9 @@ fn run_network<C: NetworkController>(
         let mut published_paired = None;
         // The keep-alive wake the alarm is set for, seconds since 1970.
         let mut armed = None;
+        let (mut wifi, mut paired_at) = (None, None);
+        let fabrics = || -> Vec<u8> { matter.with_state(|s| s.fabrics.iter().map(|f| f.fab_idx().get()).collect()) };
+        let mut known = fabrics();
         loop {
             if ble_ready != ble::ready() {
                 ble_ready = ble::ready();
@@ -1013,6 +1120,7 @@ fn run_network<C: NetworkController>(
             }
             let reset = crate::nlclient::settings_ui::take_request("matter-reset");
             if reset {
+                pairing.set(true);
                 SLEEP_BLOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
                 crate::nlclient::settings_ui::status("matter", "Removing controllers...");
                 for index in replacement.forget(&matter, &kv, &im).await.inspect_err(|_| {
@@ -1028,11 +1136,11 @@ fn run_network<C: NetworkController>(
             if requested && !reset {
                 SLEEP_BLOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
                 replacement.begin(&matter, &kv)?;
-                if attempt.is_some() || !matches!(matter.comm_window_state(), CommWindowState::Closed) {
+                if attempt.is_some() || window_open() {
                     pairing::revoke(&matter, &im)?;
                 }
             }
-            if (reset || requested) && matches!(matter.comm_window_state(), CommWindowState::Closed) {
+            if (reset || requested) && !window_open() {
                 matter.open_basic_comm_window(attempt::TIMEOUT.as_secs() as u16, &crypto, &im)?;
                 attempt =
                     Some(attempt::Attempt::new(std::time::Instant::now(), &pairing::committed_fabrics(&matter, &kv)?));
@@ -1045,19 +1153,18 @@ fn run_network<C: NetworkController>(
             }
             if let Some(current) = attempt.as_mut() {
                 let committed = pairing::committed_fabrics(&matter, &kv)?;
-                let fabrics: Vec<u8> = matter.with_state(|s| s.fabrics.iter().map(|f| f.fab_idx().get()).collect());
                 let pase = matter.with_state(|state| {
                     state.sessions.iter().any(|session| {
                         matches!(session.get_session_mode(), rs_matter::transport::session::SessionMode::Pase { .. })
                     })
                 });
                 let seen = attempt::Seen {
-                    open: !matches!(matter.comm_window_state(), CommWindowState::Closed),
+                    open: window_open(),
                     pase,
                     bluetooth: ble::sleep_blocked(),
                     busy: matter.is_icd_busy(),
                     armed: matter.with_state(|s| s.failsafe.is_armed()),
-                    fabrics: &fabrics,
+                    fabrics: &fabrics(),
                     committed: &committed,
                 };
                 if let Some(end) = current.step(std::time::Instant::now(), &seen, cancel) {
@@ -1072,11 +1179,32 @@ fn run_network<C: NetworkController>(
                 }
             }
             ble::want(attempt.is_some());
-            SLEEP_BLOCKED.store(
-                attempt.is_some() || !matches!(matter.comm_window_state(), CommWindowState::Closed),
-                std::sync::atomic::Ordering::SeqCst,
-            );
-            EXCHANGE_OPEN.store(matter.is_icd_busy(), std::sync::atomic::Ordering::SeqCst);
+            // A controller opens a window too, for another one.
+            let open = attempt.is_some() || window_open();
+            let adding = matter.with_state(|s| s.failsafe.is_armed());
+            // A controller is there once nothing takes it back.
+            if !adding {
+                let now = fabrics();
+                if now.iter().any(|index| !known.contains(index)) {
+                    paired_at = Some(timer::since_boot());
+                }
+                known = now;
+            }
+            if known.is_empty() {
+                // Nor is there one that did not answer.
+                UNANSWERED_UNTIL.store(0, std::sync::atomic::Ordering::SeqCst);
+                paired_at = None;
+            }
+            // A window may run out while a commissioner is at work.
+            let going_on = open || pairing.get() && adding;
+            pairing.set(going_on || paired_at.is_some_and(|at| timer::since_boot() < at + PAIRED));
+            wifi = pairing.get().then(|| wifi.take().unwrap_or_else(crate::system::wifi::need));
+            SLEEP_BLOCKED.store(open, std::sync::atomic::Ordering::SeqCst);
+            // Off Thread, the unit stays awake until wifi.rs, which looks every 5 s, turns Wi-Fi on.
+            let lost = thread_alone
+                && crate::system::wifi::usable()
+                && (1..THREAD_PATIENCE.as_secs() + 10).contains(&srp::missing().as_secs());
+            EXCHANGE_OPEN.store(matter.is_icd_busy() || calling.get() || lost, std::sync::atomic::Ordering::SeqCst);
             if let Some(alarm) = alarm {
                 // A subscription waiting for its controller is due all along.
                 let due = waiting.until().or_else(|| rs_matter::dm::ImStats::next_keep_alive_at(&im));
@@ -1105,7 +1233,7 @@ fn run_network<C: NetworkController>(
                 "matter",
                 if let (None, Some(outcome)) = (&attempt, outcome) {
                     outcome.status()
-                } else if matches!(matter.comm_window_state(), CommWindowState::Closed) {
+                } else if !window_open() {
                     if paired {
                         "Paired. Enable pairing to replace the controller."
                     } else {
@@ -1861,8 +1989,9 @@ async fn mdns<C: Crypto + Copy>(
     crypto: C,
     serial: &str,
     refreshes: &async_channel::Receiver<()>,
+    on_wifi: &impl Fn() -> bool,
 ) -> Result<(), Error> {
-    use embassy_futures::select::{select3, Either3};
+    use embassy_futures::select::{select4, Either4};
     use rs_matter::transport::network::mdns::builtin::{BuiltinMdns, Host};
     use rs_matter::transport::network::mdns::{
         MDNS_IPV4_BROADCAST_ADDR, MDNS_IPV6_BROADCAST_ADDR, MDNS_SOCKET_DEFAULT_BIND_ADDR,
@@ -1873,6 +2002,10 @@ async fn mdns<C: Crypto + Copy>(
     let hostname = leak(serial.to_string());
     let mut waited = false;
     loop {
+        if !on_wifi() {
+            srp::look_up(matter, on_wifi).await;
+            continue;
+        }
         // The network may come up after nestlocal does.
         let Some(on) = addresses() else {
             if !waited {
@@ -1930,10 +2063,11 @@ async fn mdns<C: Crypto + Copy>(
                 }
             }
         };
-        match select3(announce, changed, refreshes.recv()).await {
-            Either3::First(result) => return result,
-            Either3::Second(()) => logf!("matter: the unit's addresses changed"),
-            Either3::Third(_) => logf!("matter: refreshing announcements after pairing replacement"),
+        match select4(announce, changed, refreshes.recv(), resume::until(|| !on_wifi())).await {
+            Either4::First(result) => return result,
+            Either4::Second(()) => logf!("matter: the unit's addresses changed"),
+            Either4::Third(_) => logf!("matter: refreshing announcements after pairing replacement"),
+            Either4::Fourth(()) => logf!("matter: on Thread; Wi-Fi no longer needed"),
         }
     }
 }
@@ -1989,6 +2123,11 @@ fn addresses() -> Option<Addresses> {
     Some(Addresses { name, index, ipv4, ipv6 })
 }
 
+/// Whether Wi-Fi has an IPv6 address for more than its own link, which it gets a little after the IPv4 one.
+fn reached_on_wifi() -> bool {
+    addresses().is_some_and(|on| on.ipv6.iter().any(|address| !address.is_unicast_link_local()))
+}
+
 /// The interface with an IPv6 link-local address, one with IPv4 too first: its name, index and
 /// lasting IPv6 addresses (not the temporary, deprecated or still tentative
 /// ones). From the kernel's own list: if_addrs leaves link-local addresses
@@ -2018,7 +2157,10 @@ fn link_local() -> Option<(String, u32, Vec<std::net::Ipv6Addr>)> {
         .filter(|i| matches!(i.addr, if_addrs::IfAddr::V4(_)))
         .map(|i| i.name)
         .collect();
-    let link_local = |(_, _, scope, name): &&(std::net::Ipv6Addr, u32, u32, &str)| *scope == 0x20 && *name != "lo";
+    // On Thread it is the border router that announces the unit (srp.rs).
+    let link_local = |(_, _, scope, name): &&(std::net::Ipv6Addr, u32, u32, &str)| {
+        *scope == 0x20 && !matches!(*name, "lo" | "thread0")
+    };
     let &(_, index, _, name) = rows
         .iter()
         .filter(link_local)

@@ -1,4 +1,4 @@
-//! Matter's UDP socket, which answers a message from Thread over Thread.
+//! Matter's UDP socket, which answers a message from Thread over Thread, and calls a controller there if asked to.
 //!
 //! The kernel sends by its best route, Wi-Fi's while that is on: the answer would leave from another address than the
 //! message was sent to, for a router that may not know the way back or let it through. Nest's kernels can't route by
@@ -39,6 +39,16 @@ impl Socket {
             None
         };
         Ok(Self { udp, packets, asked: RefCell::default(), groups: RefCell::default(), joined: Cell::default() })
+    }
+
+    /// The address of a node to be called over Thread, if that leads there.
+    pub fn over_thread(&self, to: SocketAddr) -> Option<SocketAddr> {
+        let SocketAddr::V6(mut to) = to else { return None };
+        if to.ip().is_unicast_link_local() {
+            return None;
+        }
+        to.set_flowinfo(self.flow(routed(&std::fs::read_to_string("/proc/net/if_inet6").ok()?)?));
+        Some(to.into())
     }
 
     fn flow(&self, address: Ipv6Addr) -> u32 {
@@ -142,6 +152,24 @@ fn interface(name: &std::ffi::CStr) -> u32 {
     unsafe { libc::if_nametoindex(name.as_ptr()) }
 }
 
+/// The unit's address on Thread that other networks reach, in /proc/net/if_inet6's text: a lasting one outside the
+/// mesh's own network, which the address of the unit's place in the mesh is in.
+fn routed(table: &str) -> Option<Ipv6Addr> {
+    const DEPRECATED: u32 = 0x20;
+    let addresses = || {
+        table.lines().filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let &[address, _, _, "00", flags, "thread0"] = &fields[..] else { return None };
+            let address = Ipv6Addr::from(u128::from_str_radix(address, 16).ok()?);
+            Some((address, u32::from_str_radix(flags, 16).ok()? & DEPRECATED == 0))
+        })
+    };
+    let network = |address: Ipv6Addr| address.to_bits() >> 64;
+    let place = |address: Ipv6Addr| address.segments()[4..7] == [0, 0xFF, 0xFE00];
+    let mesh = addresses().find(|(address, _)| place(*address)).map(|(address, _)| network(address));
+    addresses().find(|(address, lasting)| *lasting && Some(network(*address)) != mesh).map(|(address, _)| address)
+}
+
 /// The address and the interface a message came to.
 type Way = (Ipv6Addr, u32);
 
@@ -225,6 +253,20 @@ mod tests {
             "60000000000b1140fd6a0000000000000000000000000001fd00001000000000000000000000000215a415a5000b15ae616263";
         let hex: String = packet(from, to, b"abc").iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(hex, expected);
+    }
+
+    #[test]
+    fn a_call_over_thread_comes_from_the_address_other_networks_reach() {
+        let routed = |rows: &[&str]| routed(&rows.join("\n")).map(|address| address.to_string());
+        let own = "fd0497c100000000a1b2c3d4e5f60718 04 40 00 82  thread0";
+        let place = "fd0497c100000000000000fffe00b402 04 40 00 a2  thread0";
+        let link = "fe80000000000000a8b2c3d4e5f60718 04 40 20 a2  thread0";
+        let old = "fd11000000000000a1b2c3d4e5f60718 04 40 00 a2  thread0";
+        let wifi = "fd000101000000000000000000000002 03 40 00 00    wlan0";
+        let other = "fd6a18a500000000a1b2c3d4e5f60718 04 40 00 82  thread0";
+        assert_eq!(routed(&[wifi, own, place, link, old, other]).unwrap(), "fd6a:18a5::a1b2:c3d4:e5f6:718");
+        assert_eq!(routed(&[wifi, own, place, link, old]), None);
+        assert_eq!(routed(&[wifi]), None);
     }
 
     #[test]

@@ -19,8 +19,22 @@ commissioner supplies Thread credentials over IP or BLE. Thread discovery includ
 the protocol version through the daemon's `nest-discover` command. Matter's UDP
 socket accepts both Wi-Fi and Thread traffic, with mDNS on Wi-Fi and SRP on
 Thread, and answers what came over Thread there, past Linux's route over Wi-Fi
-(`crates/nestlocal/src/matter/udp.rs`). Phone commissioning compatibility and
-automatic transport failover require device testing.
+(`crates/nestlocal/src/matter/udp.rs`). Phone commissioning compatibility requires
+device testing.
+
+Without MQTT nothing else needs Wi-Fi, which goes off
+(`crates/nestlocal/src/system/wifi.rs`). The unit announces itself through the
+border router alone, by SRP, and has it look its controllers up, by DNS-SD. On
+Wi-Fi as well, it would give them an address that goes with Wi-Fi, and a border
+router may leave it to announce its service itself. The unit calls every
+controller with a subscription as Matter starts, over Thread though Wi-Fi is on,
+and as that goes off the ones that last reached it there or did not answer
+(`crates/nestlocal/src/matter/resume.rs`). It is on Wi-Fi as well with SSH on, for
+a pairing, and while it is paired but has not been on Thread, its services
+registered, for a minute. With Wi-Fi off, that comes on for a day once a
+controller does not answer within a minute, or within 30 s of another that does,
+or once none got a report for 10 minutes, as past a border router that lost the
+network they are on.
 
 The service keeps OpenThread state under `/media/data/nestlocal-thread` (0700).
 Matter's credential directory is also private when Thread is selected. Setting up again
@@ -46,7 +60,7 @@ bytes over Nest's existing SPI wiring and exposes a pseudo-terminal. `ot-daemon`
 runs the Thread stack on Linux and creates `thread0`, a 1280-byte-MTU IPv6 TUN
 interface. `ot-ctl -I thread0` controls that instance. nestlocal joins the network as a router (`mode rdn`), or
 wired with R and no C wire as a [sleepy end device](#sleepy-end-device) (`mode -`).
-The Linux host uses OpenThread's Thread 1.3 profile with SRP enabled. The RCP
+The Linux host uses OpenThread's Thread 1.3 profile with SRP and DNS clients enabled. The RCP
 provides software transmit security and timed transmission, using the EM3581's
 24 MHz DWT cycle counter for its microsecond clock. Certification and sleepy-end-
 device timing conformance are outside this experimental implementation.
@@ -238,11 +252,10 @@ wake alarm and uses
 providing an SRP server and DNS-SD advertising proxy is required.
 
 The daemon is dedicated to this Matter service: nestlocal removes obsolete
-Matter SRP records when the commissioning window or fabrics change. Wi-Fi
-remains available for administration and Matter. Existing Matter fabric data is reused;
-provisioning a Thread dataset does not replace a Matter controller. An unpaired
-unit advertises its pairing service for on-network commissioning and, on
-supported DA14580 firmware, BLE commissioning.
+Matter SRP records when the commissioning window or fabrics change. Existing Matter fabric data is reused;
+provisioning a Thread dataset does not replace a Matter controller. A unit whose
+settings menu opened a pairing window advertises its pairing service for
+on-network commissioning and, on supported DA14580 firmware, BLE commissioning.
 
 Validate controller writes and reported values while capturing UDP port 5540
 on `thread0`. The address registered through SRP must also be present in
