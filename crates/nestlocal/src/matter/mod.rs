@@ -966,7 +966,7 @@ fn run_network<C: NetworkController>(
     let mut mdns = pin!(async {
         if settings.thread {
             embassy_futures::select::select(
-                srp::run(&matter, &nest.bridge.serial),
+                srp::run(&matter, &nest.bridge.serial, &on_wifi),
                 mdns(&matter, &crypto, &nest.bridge.serial, &mdns_refreshes, &on_wifi),
             )
             .coalesce()

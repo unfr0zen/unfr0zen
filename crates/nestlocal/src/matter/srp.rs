@@ -43,11 +43,29 @@ const COMMISSIONABLE: &str = "_matterc._udp";
 /// How often the radio is to ask for messages while a window is open, in milliseconds: every 4 s otherwise (rcp.c).
 const WINDOW_POLL: u32 = 500;
 
+/// A controller that is being added looks for the unit as soon as that is on Thread. For this long it has the unit's own
+/// announcement on Wi-Fi alone: the border router's takes its place, with an address the controller may not reach.
+const HEAD_START: Duration = Duration::from_secs(10);
+
 #[derive(Clone, Debug, PartialEq)]
 struct Service {
     name: String,
     kind: String,
     add: String,
+}
+
+/// A controller's name for the unit.
+fn instance(fabric: u64, node: u64) -> String {
+    format!("{fabric:016X}-{node:016X}")
+}
+
+/// The name that a controller which is being added has for the unit.
+fn adding(matter: &Matter<'_>) -> Option<String> {
+    matter.with_state(|state| {
+        let (index, _) = state.failsafe.pending_add_noc()?;
+        let fabric = state.fabrics.get(index)?;
+        Some(instance(fabric.compressed_fabric_id(), fabric.node_id()))
+    })
 }
 
 fn services(matter: &Matter<'_>) -> Result<Vec<Service>, Error> {
@@ -161,6 +179,24 @@ fn obsolete_services<'a>(listing: &'a str, wanted: &[Service]) -> Vec<(&'a str, 
     obsolete.into_iter().map(|(kind, _, name)| (name, kind)).collect()
 }
 
+/// The name that a controller which is being added has for the unit, and since when it can look for that.
+#[derive(Default)]
+struct HeadStart(Option<(String, Duration)>);
+
+impl HeadStart {
+    /// The name the border router is not to have `now`: that of the `new` controller, until the unit is on Thread
+    /// (`attached`), and for its head start if the unit announces it on Wi-Fi (`on_wifi`).
+    fn held(&mut self, new: Option<String>, attached: bool, on_wifi: bool, now: Duration) -> Option<String> {
+        if !attached {
+            self.0 = None;
+            return new;
+        }
+        let before = self.0.take().filter(|(name, _)| new.as_ref() == Some(name));
+        self.0 = before.or(new.map(|name| (name, now))).filter(|_| on_wifi);
+        self.0.clone().filter(|(_, since)| now < *since + HEAD_START).map(|(name, _)| name)
+    }
+}
+
 /// Whether the border router took all that `wanted` has for controllers.
 fn taken(listing: &str, wanted: &[Service]) -> bool {
     wanted.iter().filter(|service| service.kind == OPERATIONAL).all(|service| {
@@ -205,16 +241,23 @@ async fn sync_addresses() -> std::io::Result<()> {
     Ok(())
 }
 
-pub async fn run(matter: &Matter<'_>, serial: &str) -> Result<(), Error> {
+/// Has the border router announce the unit's services. The unit does so itself too while it is `on_wifi`.
+pub async fn run(matter: &Matter<'_>, serial: &str, on_wifi: &impl Fn() -> bool) -> Result<(), Error> {
     // DNS labels and CLI tokens share this deliberately restricted alphabet.
     if serial.is_empty() || serial.len() > 40 || !serial.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err(ErrorCode::Invalid.into());
     }
     let hostname = format!("unfr0zen-thread-{serial}");
-    let mut registered = Vec::<Service>::new();
+    let mut given = Vec::<Service>::new();
+    let mut head_start = HeadStart::default();
     let (mut polled, mut lost) = (None, None);
     loop {
-        let wanted = services(matter)?;
+        let attached = command("state").await.is_ok_and(|state| super::thread::attached(&state));
+        let mut wanted = services(matter)?;
+        let new = adding(matter).filter(|name| !given.iter().any(|service| service.name == *name));
+        let held = head_start.held(new, attached, on_wifi(), since_boot());
+        wanted.retain(|service| held.as_ref() != Some(&service.name));
+        given.retain(|service| wanted.iter().any(|other| other.name == service.name));
         let paired = wanted.iter().any(|service| service.kind == OPERATIONAL);
         let update = async {
             let period = if wanted.iter().any(|service| service.kind == COMMISSIONABLE) { WINDOW_POLL } else { 0 };
@@ -228,42 +271,42 @@ pub async fn run(matter: &Matter<'_>, serial: &str) -> Result<(), Error> {
                 command("srp client host address auto").await?;
                 command("srp client autostart enable").await?;
                 command(&format!("srp client host name {hostname}")).await?;
-                registered.clear();
+                given.clear();
                 polled = None;
             }
-            let mut changed = false;
             let listing = command("srp client service").await?;
+            let mut changed = false;
             for (name, kind) in obsolete_services(&listing, &wanted) {
                 // One that is wanted again is added anew below.
-                registered.retain(|service| service.name != name);
+                given.retain(|service| service.name != name);
                 command(&format!("srp client service remove {name} {kind}")).await?;
             }
             for service in &wanted {
                 let present = listing.contains(&format!("instance:\"{}\"", service.name));
-                if !present || !registered.contains(service) {
+                if !present || !given.contains(service) {
                     if present {
                         command(&format!("srp client service clear {} {}", service.name, service.kind)).await?;
                     }
                     command(&service.add).await?;
+                    given.retain(|before| before.name != service.name);
+                    given.push(service.clone());
                     changed = true;
                     logf!("matter: Thread SRP service {} {}", service.name, service.kind);
                 }
             }
             // The client keeps these states while the unit is off the network.
-            let on = super::thread::attached(&command("state").await?);
-            Ok::<_, std::io::Error>(on && !changed && host.contains("state:Registered") && taken(&listing, &wanted))
+            let attached = super::thread::attached(&command("state").await?);
+            if !attached {
+                head_start = HeadStart::default();
+            }
+            let registered = host.contains("state:Registered") && taken(&listing, &wanted);
+            Ok::<_, std::io::Error>(attached && registered && !changed)
         }
         .await;
-        let found = match update {
-            Ok(found) => {
-                registered = wanted;
-                found
-            }
-            Err(error) => {
-                logf!("matter: Thread SRP: {error}; retrying");
-                false
-            }
-        };
+        let found = update.unwrap_or_else(|error| {
+            logf!("matter: Thread SRP: {error}; retrying");
+            false
+        });
         REGISTERED.store(found, Ordering::SeqCst);
         lost = (paired && !found).then(|| lost.unwrap_or_else(since_boot));
         let before = missing();
@@ -288,7 +331,7 @@ pub async fn look_up(matter: &Matter<'_>, on_wifi: &impl Fn() -> bool) {
         let MatterRemoteService::Operational { compressed_fabric_id, node_id } = service else {
             continue;
         };
-        let instance = format!("{compressed_fabric_id:016X}-{node_id:016X}");
+        let instance = instance(compressed_fabric_id, node_id);
         // Two tries of 1.2 s each, for the service (its SRV record alone) and for its host's address.
         let options = "def def 1200 2 def srv";
         match command(&format!("dns servicehost {instance} {OPERATIONAL}.default.service.arpa {options}")).await {
@@ -407,6 +450,24 @@ mod tests {
     }
 
     #[test]
+    fn a_controller_being_added_finds_the_unit_on_wifi_before_the_border_router_announces_it() {
+        let at = Duration::from_secs;
+        let new = |name: &str| Some(name.to_string());
+        let mut start = HeadStart::default();
+        for (on_wifi, now) in [(false, 0), (true, 60)] {
+            assert_eq!(start.held(new("A"), false, on_wifi, at(now)), new("A"), "not on Thread yet");
+        }
+        for (now, held) in [(80, new("A")), (89, new("A")), (90, None), (110, None)] {
+            assert_eq!(start.held(new("A"), true, true, at(now)), held, "{now} s");
+        }
+        assert_eq!(start.held(new("B"), true, true, at(111)), new("B"), "another one has its own");
+        assert_eq!(start.held(new("B"), true, false, at(112)), None, "no Wi-Fi");
+        assert_eq!(start.held(new("B"), true, true, at(113)), new("B"));
+        assert_eq!(start.held(None, true, true, at(114)), None, "it is there");
+        assert_eq!(start.held(new("B"), true, true, at(124)), new("B"), "and is added again");
+    }
+
+    #[test]
     fn commissioning_service_tracks_window_and_encodes_txt_for_cli() {
         let info = BasicInfoConfig { device_name: "Nest Thermostat", sii: Some(6000), ..BasicInfoConfig::new() };
         let comm = BasicCommData {
@@ -418,6 +479,7 @@ mod tests {
         let matter = Matter::new(&info, comm.into(), &TEST_DEV_ATT, 5540);
         assert!(services(&matter).unwrap().is_empty());
         matter.open_basic_comm_window(900, default_crypto(rand::rng(), DAC_PRIVKEY), &Notify).unwrap();
+        assert_eq!(adding(&matter), None, "no controller yet");
         let announced = services(&matter).unwrap();
         assert_eq!(announced.len(), 1);
         assert_eq!(announced[0].kind, "_matterc._udp");
